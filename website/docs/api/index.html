@@ -61,9 +61,9 @@
       </nav>
     </aside>
     <article id="main">
-      <p class="eyebrow">Reference</p>
-      <h1>API &amp; metrics reference</h1>
-      <p class="lead">The self-hosted Bloodfrost binary exposes 25 HTTP paths. Use a virtual key for model and tool calls, and a console session for management requests. Download the machine-readable <a href="/docs/openapi.json">OpenAPI 3.1 spec (<code>openapi.json</code>)</a> to import into Postman, Insomnia, or SDK generators.</p>
+      <p class="eyebrow">Reference · Self-hosted gateway</p>
+      <h1>Gateway API &amp; metrics</h1>
+      <p class="lead">The self-hosted Bloodfrost binary exposes 25 HTTP paths. Use a virtual key for model and tool calls, and a console session for management requests. The machine-readable OpenAPI 3.1 schema lives in <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/docs/openapi.json"><code>docs/openapi.json</code> on GitHub</a>.</p>
       <p>Send JSON bodies with <code>Content-Type: application/json</code>. Replace <code>{id}</code> with the resource’s numeric ID. In stateful mode, pass the appropriate credential as <code>Authorization: Bearer &lt;token&gt;</code>. Stateless mode leaves the proxy and MCP open and omits account and governance APIs.</p>
 
       <h2 id="gateway">Gateway proxy</h2>
