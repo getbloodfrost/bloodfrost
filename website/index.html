@@ -584,7 +584,7 @@ cd ..
           <div class="stat"><strong>Single Binary</strong><span>Zero external runtime dependencies</span></div>
           <div class="stat"><strong>16 MiB Limit</strong><span>Streaming chat &amp; embedding request bodies</span></div>
           <div class="stat"><strong>Argon2id + RBAC</strong><span>Salted KDF, 24h TTL, strict team isolation</span></div>
-          <div class="stat"><strong>M7 Verified</strong><span>Clean-room suite &amp; 0 lint findings (Blood 0.0.25)</span></div>
+          <div class="stat"><strong>M1–M10 Verified</strong><span>41/41 checks · 35/35 tests · 0 lint (Blood 0.0.25)</span></div>
         </div>
       </section>
 
@@ -627,28 +627,28 @@ cd ..
             </thead>
             <tbody>
               <tr>
-                <td>OpenAI Proxy &amp; Streaming</td>
-                <td><code>POST /v1/chat/completions</code>, <code>POST /v1/embeddings</code>, <code>GET /v1/models</code>, <code>GET /health</code></td>
+                <td>OpenAI Proxy &amp; Failover</td>
+                <td><code>POST /v1/chat/completions</code>, <code>POST /v1/embeddings</code>, <code>GET /v1/models</code>, <code>GET /api/providers</code>, <code>GET /health</code></td>
                 <td class="ok">Verified</td>
               </tr>
               <tr>
                 <td>Accounts &amp; Sessions</td>
-                <td><code>POST /api/auth/bootstrap</code>, <code>POST /api/auth/login</code>, <code>POST /api/auth/logout</code>, <code>GET /api/auth/me</code></td>
+                <td><code>POST /api/auth/bootstrap</code>, <code>POST /api/auth/login</code>, <code>POST /api/auth/logout</code>, <code>GET /api/auth/me</code>, <code>POST /api/auth/change-password</code></td>
                 <td class="ok">Verified</td>
               </tr>
               <tr>
                 <td>Users, Teams &amp; Strict RBAC</td>
-                <td><code>POST/GET /api/users</code>, <code>POST/GET /api/teams</code>, <code>POST /api/teams/{id}/members</code></td>
+                <td><code>POST/GET /api/users</code>, <code>PUT /api/users/{id}/status</code>, <code>POST/GET /api/teams</code>, <code>POST /api/teams/{id}/members</code></td>
                 <td class="ok">Verified</td>
               </tr>
               <tr>
-                <td>Virtual Keys &amp; Budgets</td>
-                <td><code>POST/GET /api/virtual-keys</code>, <code>DELETE /api/virtual-keys/{id}</code>, <code>429</code> request caps</td>
+                <td>Virtual Keys, Tokens &amp; RPM</td>
+                <td><code>POST/GET /api/virtual-keys</code>, <code>POST /api/virtual-keys/{id}/rotate</code>, <code>DELETE /api/virtual-keys/{id}</code>, <code>429</code> request/token/RPM caps</td>
                 <td class="ok">Verified</td>
               </tr>
               <tr>
-                <td>Usage &amp; Audit Logs</td>
-                <td><code>GET /api/governance/usage</code>, <code>GET /api/governance/audit-logs</code>, <code>GET /admin</code></td>
+                <td>Usage, Request &amp; Audit Logs</td>
+                <td><code>GET /api/governance/usage</code>, <code>GET /api/governance/logs</code>, <code>GET /api/governance/audit-logs</code>, <code>GET /admin</code></td>
                 <td class="ok">Verified</td>
               </tr>
             </tbody>

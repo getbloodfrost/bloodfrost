@@ -1,0 +1,88 @@
+namespace mini_proxy
+
+@derive(Copy)
+pub struct TokenUsage {
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+}
+
+priv fn usage_counter(usage: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(node) = usage.get(key) else { return .Some(0) }
+    node.as_u64()
+}
+
+priv fn usage_from_json(payload: str) -> Option<TokenUsage> {
+    let doc = std.json.Doc.parse(payload) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    let .Some(usage) = root.get("usage") else { return .None }
+    if usage.kind() != .Object { return .None }
+    let .Some(prompt_tokens) = usage_counter(usage, "prompt_tokens") else { return .None }
+    let .Some(completion_tokens) = usage_counter(usage, "completion_tokens") else { return .None }
+    let .Some(total_tokens) = usage_counter(usage, "total_tokens") else { return .None }
+    .Some(TokenUsage {
+        prompt_tokens: prompt_tokens,
+        completion_tokens: completion_tokens,
+        total_tokens: total_tokens,
+    })
+}
+
+priv fn extract_usage(payload: str) -> Option<TokenUsage> {
+    let latest: Option<TokenUsage> = .None
+    let saw_data = false
+    for line in payload.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("data:") {
+            saw_data = true
+            let data = trimmed[5..].trim()
+            if usage_from_json(data) is .Some(usage) {
+                latest = .Some(usage)
+            }
+        }
+    }
+    if saw_data { return latest }
+    usage_from_json(payload)
+}
+
+priv fn rpm_allows(rpm_limit: u64, window_start: u64, window_count: u64, now_secs: u64) -> (bool, u64, u64) {
+    if rpm_limit == 0 { return (true, window_start, window_count) }
+    if now_secs >= window_start && now_secs - window_start >= 60 { return (true, now_secs, 1) }
+    if window_count < rpm_limit { return (true, window_start, window_count + 1) }
+    (false, window_start, window_count)
+}
+
+test "extract usage from a plain JSON response" {
+    let .Some(usage) = extract_usage("{\"id\":\"chatcmpl-1\",\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}") else {
+        assert false
+        return
+    }
+    assert usage.prompt_tokens == 11
+    assert usage.completion_tokens == 7
+    assert usage.total_tokens == 18
+}
+
+test "extract the last usage object from SSE data lines" {
+    let payload = "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\ndata: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":5,\"total_tokens\":9}}\n\ndata: [DONE]\n"
+    let .Some(usage) = extract_usage(payload) else {
+        assert false
+        return
+    }
+    assert usage.prompt_tokens == 4
+    assert usage.completion_tokens == 5
+    assert usage.total_tokens == 9
+}
+
+test "RPM limit allows requests only below the window count" {
+    assert rpm_allows(0, 100, 9, 100) == (true, 100, 9)
+    assert rpm_allows(2, 100, 0, 100) == (true, 100, 1)
+    assert rpm_allows(2, 100, 1, 100) == (true, 100, 2)
+    assert rpm_allows(2, 100, 2, 100) == (false, 100, 2)
+}
+
+test "RPM window resets after sixty seconds" {
+    assert rpm_allows(2, 100, 2, 159) == (false, 100, 2)
+    assert rpm_allows(2, 100, 2, 160) == (true, 160, 1)
+    assert rpm_allows(2, std.u64.MAX - 30, 2, std.u64.MAX) == (false, std.u64.MAX - 30, 2)
+}

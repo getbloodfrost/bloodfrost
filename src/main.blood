@@ -197,11 +197,19 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
         return
     }
     if request_line == "GET /v1/models HTTP/1.1" {
-        std.sys.Net.send(client, models_response(public_model_aliases(cfg.models)))?
+        std.sys.Net.send(client, models_response(configured_model_aliases(cfg)))?
         return
     }
     let .Some((method, path)) = request_method_and_path(request_line) else {
         reply(client, "404 Not Found")?
+        return
+    }
+    if method == "GET" && path == "/api/providers" {
+        if management_authorized(cfg.state_dir, header) {
+            std.sys.Net.send(client, json_response("200 OK", providers_body(cfg)))?
+        } else {
+            std.sys.Net.send(client, json_error("401 Unauthorized", "unauthorized", "authentication required"))?
+        }
         return
     }
     if path.starts_with("/api/") {
@@ -218,11 +226,12 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
     }
     if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings") {
         let model = model_name(body) ?? ""
-        let .Some(outbound) = rewritten_body(cfg, body, model) else {
+        let targets = configured_targets(cfg, model)
+        if targets.is_empty() {
             reply(client, "404 Not Found")?
             return
         }
-        let access = gateway_access(cfg.state_dir, header, model)
+        let (access, key_id, team_id) = gateway_access_details(cfg.state_dir, header, model)
         if access == 0 {
             reply(client, "401 Unauthorized")?
             return
@@ -235,7 +244,10 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
             std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted"))?
             return
         }
-        forward(client, cfg.upstream, outbound, path)?
+        let (forwarded, status, usage) = forward(client, targets, body, model, path)
+        if forwarded {
+            let _ = record_request(cfg.state_dir, key_id, team_id, model, status, usage)
+        }
         return
     }
     reply(client, "404 Not Found")?
@@ -255,23 +267,29 @@ priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig)
         return
     }
     if request_line == "GET /v1/models HTTP/1.1" {
-        std.sys.Net.send(client, models_response(public_model_aliases(cfg.models)))?
+        std.sys.Net.send(client, models_response(configured_model_aliases(cfg)))?
+        return
+    }
+    if request_line == "GET /api/providers HTTP/1.1" {
+        std.sys.Net.send(client, json_response("200 OK", providers_body(cfg)))?
         return
     }
     let model = model_name(body) ?? ""
-    if !accepts(request_line, model, public_model_aliases(cfg.models)) {
+    let aliases = configured_model_aliases(cfg)
+    if !accepts(request_line, model, aliases) {
         reply(client, "404 Not Found")?
         return
     }
-    let .Some(path) = accepts_path(request_line, model, public_model_aliases(cfg.models)) else {
+    let .Some(path) = accepts_path(request_line, model, aliases) else {
         reply(client, "404 Not Found")?
         return
     }
-    let .Some(outbound) = rewritten_body(cfg, body, model) else {
+    let targets = configured_targets(cfg, model)
+    if targets.is_empty() {
         reply(client, "404 Not Found")?
         return
     }
-    forward(client, cfg.upstream, outbound, path)?
+    let _ = forward(client, targets, body, model, path)
     return
 }
 
@@ -279,10 +297,29 @@ priv fn model_name(body: str) -> str fails { std.json.Bad } {
     std.json.Cursor.new(body).field("model")?.as_str()?
 }
 
-priv fn rewritten_body(cfg: GatewayConfig, body: str, model: str) -> Option<str> {
-    if !accepts_model(model, public_model_aliases(cfg.models)) { return .None }
-    let .Some(upstream_model) = resolve_upstream_model(cfg.models, model) else { return .None }
-    .Some(rewrite_model_field(body, model, upstream_model))
+priv fn configured_model_aliases(cfg: GatewayConfig) -> str {
+    if cfg.config_path.is_empty() {
+        public_model_aliases(cfg.models)
+    } else {
+        config_model_list(cfg.file_config)
+    }
+}
+
+priv fn configured_targets(cfg: GatewayConfig, model: str) -> Vec<(str, str)> {
+    if !cfg.config_path.is_empty() { return resolve_route_targets(cfg.file_config, model) }
+    let targets: Vec<(str, str)> = []
+    if resolve_upstream_model(cfg.models, model) is .Some(upstream_model) {
+        targets.push((cfg.upstream.clone(), upstream_model))
+    }
+    targets
+}
+
+priv fn providers_body(cfg: GatewayConfig) -> str {
+    if cfg.config_path.is_empty() {
+        providers_document_json(legacy_file_config(cfg))
+    } else {
+        providers_document_json(cfg.file_config)
+    }
 }
 
 priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -291,7 +328,8 @@ priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let .Some(cfg) = parse_cli(std.os.args()) else { return 2 }
+        let .Some(parsed) = parse_cli(std.os.args()) else { return 2 }
+        let .Some(cfg) = resolve_gateway_config(parsed) else { return 2 }
         provide { std.tasks.PoolTasks } {
             try {
                 if cfg.state_dir.is_empty() {

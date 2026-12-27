@@ -18,10 +18,10 @@
 ## Features
 
 - **OpenAI-Compatible Streaming Proxy** — `POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /v1/models`, `GET /health` with incremental SSE streaming, exact HTTP/1.1 framing, 16 MiB request body limit, and prompt disconnect cleanup.
-- **Model Alias Rewriting** — Expose clean aliases (e.g. `local/mistral=mistral-5-nano`) and rewrite only the top-level JSON `model` field on upstream requests.
-- **Accounts, Teams & Strict RBAC** — Persistent file-locked state (`--state DIR`), salted Argon2id password hashing, constant-time secret verification, 24h session TTL, team-scoped keys and usage, and admin-only audit logs.
-- **Virtual Keys & Budgets** — `vk_blood_`-prefixed keys (friendly for side-by-side reverse-proxy routing) with per-team model allowlists, confirmation-gated revocation, and `429 Too Many Requests` budget caps.
-- **Embedded Admin Console** — Self-contained dark-mode console at `GET /admin` with zero external CDN requests, strict `.textContent` rendering, HTTP clipboard fallback, native `<dialog>` confirmations, and WCAG AA contrast.
+- **Multi-Upstream Failover & Alias Rewriting** — Configure ordered upstream targets via `--config config.json` (or `--upstream` + `--models local/mistral=mistral-5-nano`) with transparent failover on connect failure / `502`/`503`/`504`, plus `GET /api/providers`.
+- **Accounts, Teams & Strict RBAC** — Persistent file-locked state (`--state DIR`), salted Argon2id password hashing, constant-time secret verification, 24h session TTL, self-service password change, admin user disable/enable, team-scoped keys and logs, and admin-only audit logs.
+- **Virtual Keys, Token Accounting & Rate Limits** — `vk_blood_`-prefixed keys with instant key rotation, revocation, per-team model allowlists, live JSON + SSE token accounting, and `max_requests` / `max_tokens` / `rpm_limit` (`429 Too Many Requests`) enforcement.
+- **Embedded Admin Console** — Self-contained dark-mode console at `GET /admin` covering Overview, Providers & Routing, Virtual Keys, Teams & Models, Users, Usage & Budgets, Request Logs, Audit Logs, and Account Password management with zero external CDN requests.
 - **Apache-2.0 Open-Core** — Independently engineered clean-room open-source gateway in Blood with zero external runtime dependencies.
 
 ## Quickstart
@@ -59,9 +59,9 @@ curl -sS http://127.0.0.1:8081/v1/chat/completions \
 
 | Group | Endpoints |
 |---|---|
-| Gateway | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings` |
-| Auth | `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
-| Governance | `POST/GET /api/users`, `POST/GET /api/teams`, `POST /api/teams/{id}/members`, `POST/GET /api/virtual-keys`, `DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/audit-logs` |
+| Gateway | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /api/providers` |
+| Auth | `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password` |
+| Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `POST/GET /api/teams`, `POST /api/teams/{id}/members`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/audit-logs` |
 | Console | `GET /admin`, `GET /` |
 
 ## Open-Core Licensing Model

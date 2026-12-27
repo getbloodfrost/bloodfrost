@@ -7,6 +7,7 @@ pub struct User {
     pub password_salt: str,
     pub password_hash: str,
     pub role: str,
+    pub disabled: bool = false,
 }
 
 @derive(std.Json)
@@ -39,6 +40,13 @@ pub struct VirtualKey {
     pub revoked: bool,
     pub max_requests: u64 = 0,
     pub requests: u64 = 0,
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub max_tokens: u64 = 0,
+    pub rpm_limit: u64 = 0,
+    pub window_start: u64 = 0,
+    pub window_count: u64 = 0,
 }
 
 @derive(std.Json)
@@ -51,12 +59,26 @@ pub struct AuditEntry {
 }
 
 @derive(std.Json)
+pub struct RequestLog {
+    pub id: u64,
+    pub key_id: u64,
+    pub team_id: u64,
+    pub model: str,
+    pub status: u64,
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub timestamp: u64 = 0,
+}
+
+@derive(std.Json)
 pub struct GatewayState {
     pub users: Vec<User>,
     pub sessions: Vec<Session>,
     pub teams: Vec<Team>,
     pub keys: Vec<VirtualKey>,
     pub audit_logs: Vec<AuditEntry>,
+    pub request_logs: Vec<RequestLog> = [],
     pub next_id: u64 = 1,
 }
 
@@ -83,7 +105,7 @@ pub fn valid_role(role: str) -> bool {
     role == "admin" || role == "member"
 }
 
-priv fn hash_password(password: str, salt: str) -> str {
+pub fn hash_password(password: str, salt: str) -> str {
     let password_bytes = std.bytes.of_str(password)
     let salt_bytes = std.bytes.of_str(salt)
     if salt_bytes.len() < 8 {
@@ -95,7 +117,7 @@ priv fn hash_password(password: str, salt: str) -> str {
     encoded
 }
 
-priv fn hash_secret(secret: str, salt: str) -> str {
+pub fn hash_secret(secret: str, salt: str) -> str {
     let material = "$salt:$secret"
     let bytes = std.bytes.of_str(material)
     std.enc.hex_32(std.hash.blake3(bytes))
@@ -242,6 +264,39 @@ test "password verification uses the stored salt" {
     assert !verify_password(user, "wrong-secret")
 }
 
+test "user disabled defaults to false" {
+    let user = User {
+        id: 1,
+        email: "user@example.test",
+        password_salt: "salt",
+        password_hash: "hash",
+        role: "member",
+    }
+    assert !user.disabled
+    let legacy = "{\"id\":1,\"email\":\"user@example.test\",\"password_salt\":\"salt\",\"password_hash\":\"hash\",\"role\":\"member\"}"
+    let decoded: User = std.json.decode(legacy)?
+    assert !decoded.disabled
+}
+
+test "user disabled JSON round trip preserves fields" {
+    let user = User {
+        id: 1,
+        email: "user@example.test",
+        password_salt: "salt",
+        password_hash: "hash",
+        role: "member",
+        disabled: true,
+    }
+    let encoded = std.json.encode(user)
+    let decoded: User = std.json.decode(encoded)?
+    assert decoded.id == 1
+    assert decoded.email == "user@example.test"
+    assert decoded.password_salt == "salt"
+    assert decoded.password_hash == "hash"
+    assert decoded.role == "member"
+    assert decoded.disabled
+}
+
 test "argon2id prefix and session expiration" {
     let hash = hash_password("secret", "tiny")
     assert hash.starts_with("argon2id$")
@@ -296,6 +351,67 @@ test "gateway state JSON round trip preserves records" {
     assert decoded.keys[0].requests == 0
     assert decoded.audit_logs[0].action == "create"
     assert decoded.next_id == 5
+}
+
+test "virtual key token and RPM defaults are zero" {
+    let key = VirtualKey {
+        id: 1,
+        team_id: 2,
+        name: "key",
+        secret_hash: "hash",
+        revoked: false,
+    }
+    assert key.prompt_tokens == 0
+    assert key.completion_tokens == 0
+    assert key.total_tokens == 0
+    assert key.max_tokens == 0
+    assert key.rpm_limit == 0
+    assert key.window_start == 0
+    assert key.window_count == 0
+}
+
+test "request log JSON round trip preserves usage" {
+    let log = RequestLog {
+        id: 11,
+        key_id: 12,
+        team_id: 13,
+        model: "model-a",
+        status: 200,
+        prompt_tokens: 5,
+        completion_tokens: 7,
+        total_tokens: 12,
+        timestamp: 123,
+    }
+    let encoded = std.json.encode(log)
+    let decoded: RequestLog = std.json.decode(encoded)?
+    assert decoded.id == 11
+    assert decoded.key_id == 12
+    assert decoded.team_id == 13
+    assert decoded.model == "model-a"
+    assert decoded.status == 200
+    assert decoded.prompt_tokens == 5
+    assert decoded.completion_tokens == 7
+    assert decoded.total_tokens == 12
+    assert decoded.timestamp == 123
+}
+
+test "legacy state JSON uses request and usage defaults" {
+    let legacy = "{\"users\":[],\"sessions\":[],\"teams\":[],\"keys\":[{\"id\":3,\"team_id\":2,\"name\":\"legacy\",\"secret_hash\":\"hash\",\"revoked\":false}],\"audit_logs\":[]}"
+    let state: GatewayState = std.json.decode(legacy)?
+    assert state.request_logs.is_empty()
+    assert state.keys[0].prompt_tokens == 0
+    assert state.keys[0].completion_tokens == 0
+    assert state.keys[0].total_tokens == 0
+    assert state.keys[0].max_tokens == 0
+    assert state.keys[0].rpm_limit == 0
+    assert state.keys[0].window_start == 0
+    assert state.keys[0].window_count == 0
+    let legacy_log = "{\"id\":1,\"key_id\":2,\"team_id\":3,\"model\":\"model\",\"status\":200}"
+    let log: RequestLog = std.json.decode(legacy_log)?
+    assert log.prompt_tokens == 0
+    assert log.completion_tokens == 0
+    assert log.total_tokens == 0
+    assert log.timestamp == 0
 }
 
 test "durable state reloads from disk" {

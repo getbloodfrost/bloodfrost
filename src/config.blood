@@ -5,6 +5,10 @@ pub struct GatewayConfig {
     pub upstream: str,
     pub models: str,
     pub state_dir: str,
+    pub config_path: str,
+    pub listen_override: bool,
+    pub state_override: bool,
+    pub file_config: FileGatewayConfig,
 }
 
 priv fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
@@ -19,29 +23,45 @@ priv fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
     allow_zero || port != 0
 }
 
+priv fn empty_file_config(listen: str, state_dir: str) -> FileGatewayConfig {
+    FileGatewayConfig {
+        listen: listen.clone(),
+        state_dir: state_dir.clone(),
+        upstreams: [],
+        routes: [],
+    }
+}
+
 pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     let listen = "127.0.0.1:0"
     let upstream: Option<str> = .None
     let models: Option<str> = .None
     let state_dir = ""
+    let config_path = ""
+    let listen_override = false
+    let state_override = false
     let positional_port: Option<str> = .None
     let positional_models: Option<str> = .None
     let i = 0u64
     while i < args.len() {
         let arg = args[i].clone()
-        if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--state" {
+        if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--state" || arg == "--config" {
             i += 1
             if i >= args.len() { return .None }
             let value = args[i].clone()
             if value.is_empty() || value.starts_with("--") { return .None }
             if arg == "--listen" {
                 listen = value
+                listen_override = true
             } else if arg == "--upstream" {
                 upstream = .Some(value)
             } else if arg == "--models" {
                 models = .Some(value)
-            } else {
+            } else if arg == "--state" {
                 state_dir = value
+                state_override = true
+            } else {
+                config_path = value
             }
         } else if arg.starts_with("--") {
             return .None
@@ -53,6 +73,23 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             return .None
         }
         i += 1
+    }
+
+    if !config_path.is_empty() {
+        if positional_port.is_some() || positional_models.is_some() || upstream.is_some() || models.is_some() {
+            return .None
+        }
+        if !valid_endpoint(listen, true) { return .None }
+        return .Some(GatewayConfig {
+            listen: listen.clone(),
+            upstream: "",
+            models: "",
+            state_dir: state_dir.clone(),
+            config_path: config_path,
+            listen_override: listen_override,
+            state_override: state_override,
+            file_config: empty_file_config(listen, state_dir),
+        })
     }
 
     let positional_upstream = ""
@@ -76,11 +113,62 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     if final_upstream.is_empty() || final_models.is_empty() { return .None }
     if !valid_endpoint(listen, true) || !valid_endpoint(final_upstream, false) { return .None }
     .Some(GatewayConfig {
-        listen: listen,
+        listen: listen.clone(),
         upstream: final_upstream,
         models: final_models,
-        state_dir: state_dir,
+        state_dir: state_dir.clone(),
+        config_path: "",
+        listen_override: listen_override,
+        state_override: state_override,
+        file_config: empty_file_config(listen, state_dir),
     })
+}
+
+pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
+    needs { std.sys.Fs } {
+    if cfg.config_path.is_empty() { return .Some(cfg.clone()) }
+    let resolved = cfg.clone()
+    let loaded = load_gateway_config(cfg.config_path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+        std.json.Bad { .. } => return .None,
+    }
+    let file = loaded
+    if resolved.listen_override { file.listen = resolved.listen.clone() }
+    if resolved.state_override { file.state_dir = resolved.state_dir.clone() }
+    if !valid_endpoint(file.listen, true) { return .None }
+    for i in 0..file.upstreams.len() {
+        if !valid_endpoint(file.upstreams[i].addr, false) { return .None }
+    }
+    resolved.listen = file.listen.clone()
+    resolved.state_dir = file.state_dir.clone()
+    resolved.models = config_model_list(file)
+    resolved.file_config = file
+    .Some(resolved)
+}
+
+pub fn legacy_file_config(cfg: GatewayConfig) -> FileGatewayConfig {
+    let upstreams: Vec<UpstreamDef> = [
+        UpstreamDef { name: "default", addr: cfg.upstream.clone() },
+    ]
+    let routes: Vec<ModelRoute> = []
+    for item in cfg.models.split(",") {
+        let equals = item.find("=") ?? item.len()
+        if equals == 0 { continue }
+        let public = item[0..equals].clone()
+        if resolve_upstream_model(cfg.models, public) is .Some(upstream_model) {
+            routes.push(ModelRoute {
+                model: public,
+                targets: [RouteTarget { upstream: "default", model: upstream_model }],
+            })
+        }
+    }
+    FileGatewayConfig {
+        listen: cfg.listen.clone(),
+        state_dir: cfg.state_dir.clone(),
+        upstreams: upstreams,
+        routes: routes,
+    }
 }
 
 pub fn public_model_aliases(spec: str) -> str {
