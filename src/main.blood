@@ -18,7 +18,7 @@ priv fn request_body_limit(request_line: str) -> u64 {
     let .Some((_, path)) = request_method_and_path(request_line) else {
         return MAX_HEADER_BYTES
     }
-    if path == "/v1/chat/completions" || path == "/v1/embeddings" {
+    if path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/mcp" {
         return MAX_V1_BODY_BYTES
     }
     if path.starts_with("/api/") { return MAX_API_BODY_BYTES }
@@ -107,28 +107,30 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
 // The fixture accepts one HTTP/1.1 request with canonical Content-Length.
 // The parsed configuration supplies listener, upstream, and public model aliases.
 priv fn serve(cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
+    let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
+    defer std.sync.Shared.release_mutex(move cache)
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("$port\n")?
     let _ = all {
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
-        accept_loop(listener, cfg),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache),
     }
 }
 
@@ -136,49 +138,51 @@ priv fn serve_stateful(cfg: GatewayConfig)
     needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
+    let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
+    defer std.sync.Shared.release_mutex(move cache)
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("$port\n")?
     let _ = all {
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
-        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache),
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, cfg: GatewayConfig)
-    needs { std.sys.Net } {
+priv fn accept_loop(listener: std.os.Fd, cfg: GatewayConfig, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>)
+    needs { std.sys.Net, std.sys.Clock } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let client = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => continue
         }
-        handle_client(move client, cfg) catch {
+        handle_client(move client, cfg, cache) catch {
             std.sys.IoError { .. } => continue
         }
     }
 }
 
-priv fn accept_loop_stateful(listener: std.os.Fd, cfg: GatewayConfig)
+priv fn accept_loop_stateful(listener: std.os.Fd, cfg: GatewayConfig, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>)
     needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let client = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => continue
         }
-        handle_client_stateful(move client, cfg) catch {
+        handle_client_stateful(move client, cfg, cache) catch {
             std.sys.IoError { .. } => continue
         }
     }
@@ -188,6 +192,7 @@ priv fn handle_v1_with_plugins(
     client: std.os.Fd,
     cfg: GatewayConfig,
     req: HookRequest,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PluginHost } fails { std.sys.IoError } {
     let targets = configured_targets(cfg, req.model)
     if targets.is_empty() {
@@ -274,7 +279,18 @@ priv fn handle_v1_with_plugins(
         std.sys.Net.send(client, rejection_http_response(rej))?
         return
     }
-    let (forwarded, status, usage) = forward(client, effective_targets, fwd.body, req.model, req.path)
+    let (forwarded, status, usage) = forward_with_cache(
+        client,
+        effective_targets,
+        CacheForwardRequest {
+            path: req.path.clone(),
+            model: req.model.clone(),
+            header_block: req.header_block.clone(),
+            body: fwd.body,
+        },
+        cache,
+        now_epoch_secs(),
+    )
     if forwarded && key_id > 0 {
         let _ = record_request(cfg.state_dir, key_id, team_id, req.model, status, usage)
     }
@@ -289,7 +305,7 @@ priv fn handle_v1_with_plugins(
     }, fwd.executed)
 }
 
-priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
+priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>)
     needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move client)
     let .Some((request_line, header, body)) = read_request(client)? else { return }
@@ -341,6 +357,10 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
         }
         return
     }
+    if method == "POST" && path == "/mcp" {
+        std.sys.Net.send(client, handle_mcp_stateful(cfg, header, body))?
+        return
+    }
     if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings") {
         let model = model_name(body) ?? ""
         if PluginHost.is_active() {
@@ -350,7 +370,7 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
                 header_block: header,
                 body: body,
                 model: model,
-            })?
+            }, cache)?
             return
         }
         let targets = configured_targets(cfg, model)
@@ -371,7 +391,18 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
             std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted"))?
             return
         }
-        let (forwarded, status, usage) = forward(client, targets, body, model, path)
+        let (forwarded, status, usage) = forward_with_cache(
+            client,
+            targets,
+            CacheForwardRequest {
+                path: path,
+                model: model.clone(),
+                header_block: header,
+                body: body,
+            },
+            cache,
+            now_epoch_secs(),
+        )
         if forwarded {
             let _ = record_request(cfg.state_dir, key_id, team_id, model, status, usage)
         }
@@ -381,10 +412,10 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
     return
 }
 
-priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig)
-    needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move client)
-    let .Some((request_line, _header, body)) = read_request(client)? else { return }
+    let .Some((request_line, header, body)) = read_request(client)? else { return }
     if request_line == "GET /admin HTTP/1.1" || request_line == "GET / HTTP/1.1" {
         std.sys.Net.send(client, admin_html_response())?
         return
@@ -399,6 +430,10 @@ priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig)
     }
     if request_line == "GET /api/providers HTTP/1.1" {
         std.sys.Net.send(client, json_response("200 OK", providers_body(cfg)))?
+        return
+    }
+    if request_line == "POST /mcp HTTP/1.1" {
+        std.sys.Net.send(client, handle_mcp_stateless(cfg, body))?
         return
     }
     let model = model_name(body) ?? ""
@@ -416,7 +451,18 @@ priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig)
         reply(client, "404 Not Found")?
         return
     }
-    let _ = forward(client, targets, body, model, path)
+    let _ = forward_with_cache(
+        client,
+        targets,
+        CacheForwardRequest {
+            path: path,
+            model: model,
+            header_block: header,
+            body: body,
+        },
+        cache,
+        now_epoch_secs(),
+    )
     return
 }
 

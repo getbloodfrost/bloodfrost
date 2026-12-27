@@ -1,0 +1,805 @@
+namespace mini_proxy
+
+priv const DEFAULT_CACHE_MAX_ENTRY_BYTES: u64 = 1048576
+priv const MAX_CANON_DEPTH: u64 = 64
+
+@derive(Copy)
+priv struct CacheConfig {
+    max_entries: u64,
+    ttl_secs: u64,
+    max_entry_bytes: u64,
+    default_enabled: bool,
+}
+
+priv struct CacheEntry {
+    key: str,
+    content_type: str,
+    body: str,
+    status: u64,
+    expires_at: u64,
+    last_access: u64,
+}
+
+priv struct ResponseCache {
+    config: CacheConfig,
+    entries: Vec<CacheEntry>,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+priv fn cache_config_from_gateway(cfg: GatewayConfig) -> CacheConfig {
+    CacheConfig {
+        max_entries: cfg.file_config.cache_max_entries,
+        ttl_secs: cfg.file_config.cache_ttl_secs,
+        max_entry_bytes: DEFAULT_CACHE_MAX_ENTRY_BYTES,
+        default_enabled: cfg.file_config.cache_default_enabled,
+    }
+}
+
+priv fn new_response_cache(cfg: CacheConfig) -> ResponseCache {
+    ResponseCache {
+        config: cfg,
+        entries: [],
+        tick: 0,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn canonicalize_node(node: std.json.DocNode, depth: u64, mut out: str) -> bool {
+    if depth > MAX_CANON_DEPTH { return false }
+    let kind = node.kind()
+    if kind == .Null {
+        out.push("null")
+        return true
+    }
+    if kind == .Bool {
+        let b = node.as_bool() ?? false
+        out.push(if b { "true" } else { "false" })
+        return true
+    }
+    if kind == .Str {
+        let .Some(s) = node.as_str() else { return false }
+        out.push(std.json.encode(s))
+        return true
+    }
+    if kind == .Number {
+        if node.as_f64() is .Some(f) {
+            if f == 0.0 {
+                out.push("0")
+                return true
+            }
+        }
+        let raw = std.text.from_utf8_slice(std.bytes.trim_ascii(node.raw_bytes())) catch {
+            std.Malformed { .. } => return false
+        }
+        if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") {
+            if node.as_i64() is .Some(n) {
+                out.push_i64(n)
+                return true
+            }
+        }
+        out.push(raw)
+        return true
+    }
+    if kind == .Array {
+        out.push("[")
+        let it = node.elems()
+        let first = true
+        loop {
+            let .Some(elem) = it.next(node) else { break }
+            if !first { out.push(",") }
+            if !canonicalize_node(elem, depth + 1, mut out) { return false }
+            first = false
+        }
+        out.push("]")
+        return true
+    }
+    if kind == .Object {
+        let pairs: Vec<(str, str)> = []
+        let it = node.fields()
+        loop {
+            let .Some(field) = it.next(node) else { break }
+            let key = field.key_str()
+            let val = ""
+            if !canonicalize_node(field.value, depth + 1, mut val) { return false }
+            let replaced = for i in 0..pairs.len() {
+                if pairs[i].0 == key {
+                    pairs[i].1 = val.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                pairs.push((key, val))
+            }
+        }
+        let i = 1u64
+        while i < pairs.len() {
+            let j = i
+            while j > 0 && pairs[j].0 < pairs[j - 1].0 {
+                pairs.swap(j, j - 1)
+                j -= 1
+            }
+            i += 1
+        }
+        out.push("{")
+        for k in 0..pairs.len() {
+            if k > 0 { out.push(",") }
+            out.push(std.json.encode(pairs[k].0.clone()))
+            out.push(":")
+            out.push(pairs[k].1.clone())
+        }
+        out.push("}")
+        return true
+    }
+    false
+}
+
+priv fn canonicalize_json(body: str) -> Option<str> {
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let out = ""
+    if !canonicalize_node(doc.root(), 0, mut out) { return .None }
+    .Some(out)
+}
+
+priv fn build_cache_key(path: str, model: str, body: str) -> Option<str> {
+    let .Some(canonical) = canonicalize_json(body) else { return .None }
+    let framed = "bloodfrost-cache-v1\n"
+    framed.push_u64(path.len())
+    framed.push(":")
+    framed.push(path)
+    framed.push("\n")
+    framed.push_u64(model.len())
+    framed.push(":")
+    framed.push(model)
+    framed.push("\n")
+    framed.push(canonical)
+    let digest = std.hash.blake3(std.bytes.of_str(framed))
+    .Some(std.enc.hex_32(digest))
+}
+
+priv fn header_has_no_store(header_block: str) -> bool {
+    for line in header_block.split("\n") {
+        let .Ok(field) = try line.split_once(":") else { continue }
+        if !std.text.eq_ignore_ascii_case(field.before.trim(), "cache-control") { continue }
+        for directive in field.after.split(",") {
+            if std.text.eq_ignore_ascii_case(directive.trim(), "no-store") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn header_cache_directive(header_block: str) -> Option<str> {
+    for line in header_block.split("\n") {
+        let .Ok(field) = try line.split_once(":") else { continue }
+        if std.text.eq_ignore_ascii_case(field.before.trim(), "x-bloodfrost-cache") {
+            return .Some(field.after.trim().clone())
+        }
+    }
+    .None
+}
+
+priv fn cache_policy_allows(cfg: CacheConfig, header_block: str, body: str) -> bool {
+    if cfg.max_entries == 0 || cfg.ttl_secs == 0 { return false }
+    if header_has_no_store(header_block) { return false }
+    let explicit_enable = false
+    if header_cache_directive(header_block) is .Some(directive) {
+        if std.text.eq_ignore_ascii_case(directive, "disable") ||
+            std.text.eq_ignore_ascii_case(directive, "bypass") ||
+            std.text.eq_ignore_ascii_case(directive, "off") ||
+            std.text.eq_ignore_ascii_case(directive, "false") ||
+            directive == "0" {
+            return false
+        }
+        if std.text.eq_ignore_ascii_case(directive, "enable") ||
+            std.text.eq_ignore_ascii_case(directive, "true") ||
+            directive == "1" {
+            explicit_enable = true
+        }
+    }
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return false
+    }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    if root.get("stream") is .Some(stream_node) {
+        if stream_node.as_bool() == .Some(true) { return false }
+    }
+    if explicit_enable || cfg.default_enabled { return true }
+    if root.get("temperature") is .Some(temp_node) {
+        if temp_node.as_i64() == .Some(0) { return true }
+        if temp_node.as_f64() is .Some(t) {
+            if t == 0.0 { return true }
+        }
+    }
+    false
+}
+
+priv fn cache_prune_expired(mut cache: ResponseCache, now_secs: u64) {
+    let i = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].expires_at <= now_secs {
+            let _ = cache.entries.swap_remove(i) catch {
+                std.NotFound { .. } => break
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn cache_get(mut cache: ResponseCache, key: str, now_secs: u64) -> Option<CacheEntry> {
+    cache_prune_expired(mut cache, now_secs)
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].key == key {
+            cache.tick += 1
+            cache.entries[i].last_access = cache.tick
+            cache.hits += 1
+            return .Some(cache.entries[i].clone())
+        }
+    }
+    cache.misses += 1
+    .None
+}
+
+priv fn cache_put(mut cache: ResponseCache, move entry: CacheEntry, now_secs: u64) -> bool {
+    if cache.config.max_entries == 0 || cache.config.ttl_secs == 0 { return false }
+    if entry.status != 200 { return false }
+    if entry.body.len() > cache.config.max_entry_bytes { return false }
+    cache_prune_expired(mut cache, now_secs)
+    let expires_at = saturating_add_u64(now_secs, cache.config.ttl_secs)
+    cache.tick += 1
+    let tick = cache.tick
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].key == entry.key {
+            cache.entries[i].content_type = entry.content_type
+            cache.entries[i].body = entry.body
+            cache.entries[i].status = entry.status
+            cache.entries[i].expires_at = expires_at
+            cache.entries[i].last_access = tick
+            return true
+        }
+    }
+    while cache.entries.len() >= cache.config.max_entries {
+        let lru_idx = 0u64
+        let min_access = cache.entries[0].last_access
+        for i in 1..cache.entries.len() {
+            if cache.entries[i].last_access < min_access {
+                min_access = cache.entries[i].last_access
+                lru_idx = i
+            }
+        }
+        let _ = cache.entries.swap_remove(lru_idx) catch {
+            std.NotFound { .. } => break
+        }
+        cache.evictions += 1
+    }
+    let stored = CacheEntry {
+        key: entry.key,
+        content_type: entry.content_type,
+        body: entry.body,
+        status: entry.status,
+        expires_at: expires_at,
+        last_access: tick,
+    }
+    cache.entries.push(move stored)
+    true
+}
+
+priv fn cached_http_response(entry: CacheEntry, cache_status: str) -> str {
+    let ct = if entry.content_type.is_empty() { "application/json" } else { entry.content_type }
+    "HTTP/1.1 200 OK\r\nContent-Type: $ct\r\nContent-Length: ${entry.body.len()}\r\nX-Bloodfrost-Cache: $cache_status\r\nConnection: close\r\n\r\n${entry.body}"
+}
+
+priv fn inject_cache_header(raw_headers: str, cache_status: str) -> str {
+    let out = raw_headers.clone()
+    out.push("\r\nX-Bloodfrost-Cache: ")
+    out.push(cache_status)
+    out.push("\r\n\r\n")
+    out
+}
+
+priv struct UpstreamHttpHeaders {
+    status: u64,
+    content_type: str,
+    content_length: Option<u64>,
+    chunked: bool,
+    is_sse: bool,
+}
+
+priv fn parse_upstream_http_headers(header_text: str) -> UpstreamHttpHeaders {
+    let status = 0u64
+    let content_type = "application/json"
+    let content_length: Option<u64> = .None
+    let chunked = false
+    let is_sse = false
+    let first = true
+    for line in header_text.split("\r\n") {
+        if first {
+            first = false
+            let bytes = std.bytes.of_str(line)
+            status = http_status(bytes.view_of(), bytes.len())
+            continue
+        }
+        let .Ok(field) = try line.split_once(":") else { continue }
+        let name = field.before.trim()
+        let value = field.after.trim()
+        if std.text.eq_ignore_ascii_case(name, "content-type") {
+            content_type = value.clone()
+            let lower = std.text.ascii_lower_str(value)
+            if lower.contains("text/event-stream") {
+                is_sse = true
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "content-length") {
+            let parsed_len: Option<u64> = try std.num.parse_u64(value)
+            if parsed_len is .Some(n) {
+                content_length = .Some(n)
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+            let lower = std.text.ascii_lower_str(value)
+            if lower.contains("chunked") {
+                chunked = true
+            }
+        }
+    }
+    UpstreamHttpHeaders {
+        status: status,
+        content_type: content_type,
+        content_length: content_length,
+        chunked: chunked,
+        is_sse: is_sse,
+    }
+}
+
+priv fn decode_chunked_bytes(raw: [u8], max_bytes: u64) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    let pos = 0u64
+    loop {
+        let crlf = std.bytes.find(raw, pos, raw.len(), "\r\n")
+        if crlf == raw.len() { return .None }
+        let .Some(size) = chunk_size(raw, pos, crlf) else { return .None }
+        pos = crlf + 2
+        if size == 0 {
+            return .Some(out)
+        }
+        if size > max_bytes || out.len() > max_bytes - size { return .None }
+        if pos + size + 2 > raw.len() { return .None }
+        out.push_bytes(raw[pos..pos + size])
+        if raw[pos + size] != '\r' || raw[pos + size + 1] != '\n' { return .None }
+        pos += size + 2
+    }
+}
+
+priv struct UpstreamFetch {
+    retryable: bool,
+    ok: bool,
+    status: u64,
+    content_type: str,
+    body: str,
+    raw_passthrough: Option<std.bytes.Bytes>,
+}
+
+priv fn fetch_upstream_bounded(target: (str, str), path: str, body: str, public_model: str, max_entry_bytes: u64) -> UpstreamFetch
+    needs { std.sys.Net } {
+    let upstream = target.0.clone()
+    let address = std.sys.SocketAddr.parse(upstream) catch {
+        std.Malformed { .. } => return UpstreamFetch {
+            retryable: true,
+            ok: false,
+            status: 502,
+            content_type: "application/json",
+            body: "",
+            raw_passthrough: .None,
+        }
+    }
+    let peer = std.sys.Net.connect(address, .None) catch {
+        std.sys.IoError { .. } => return UpstreamFetch {
+            retryable: true,
+            ok: false,
+            status: 502,
+            content_type: "application/json",
+            body: "",
+            raw_passthrough: .None,
+        }
+    }
+    defer std.sys.Net.close_quiet(move peer)
+
+    let outbound = rewrite_model_field(body, public_model, target.1)
+    let head = "POST $path HTTP/1.1\r\nHost: $upstream\r\nContent-Type: application/json\r\nContent-Length: ${outbound.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(peer, head) catch {
+        std.sys.IoError { .. } => return UpstreamFetch {
+            retryable: true,
+            ok: false,
+            status: 502,
+            content_type: "application/json",
+            body: "",
+            raw_passthrough: .None,
+        }
+    }
+    std.sys.Net.send(peer, outbound) catch {
+        std.sys.IoError { .. } => return UpstreamFetch {
+            retryable: true,
+            ok: false,
+            status: 502,
+            content_type: "application/json",
+            body: "",
+            raw_passthrough: .None,
+        }
+    }
+
+    let incoming = std.bytes.Bytes.new()
+    let header_end = loop {
+        let raw = incoming.view_of()
+        let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+        if end != raw.len() { break end }
+        if raw.len() > MAX_LINE {
+            return UpstreamFetch {
+                retryable: false,
+                ok: false,
+                status: 502,
+                content_type: "application/json",
+                body: "",
+                raw_passthrough: .None,
+            }
+        }
+        let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
+            std.sys.IoError { .. } => return UpstreamFetch {
+                retryable: true,
+                ok: false,
+                status: 502,
+                content_type: "application/json",
+                body: "",
+                raw_passthrough: .None,
+            }
+        }
+        if n == 0 {
+            return UpstreamFetch {
+                retryable: true,
+                ok: false,
+                status: 502,
+                content_type: "application/json",
+                body: "",
+                raw_passthrough: .None,
+            }
+        }
+    }
+
+    let raw_hdr = incoming.view_of()
+    let header_text = std.text.from_utf8_slice(raw_hdr[0..header_end]) catch {
+        std.Malformed { .. } => return UpstreamFetch {
+            retryable: false,
+            ok: false,
+            status: 502,
+            content_type: "application/json",
+            body: "",
+            raw_passthrough: .None,
+        }
+    }
+    let parsed = parse_upstream_http_headers(header_text)
+    if parsed.status == 502 || parsed.status == 503 || parsed.status == 504 {
+        return UpstreamFetch {
+            retryable: true,
+            ok: false,
+            status: parsed.status,
+            content_type: parsed.content_type,
+            body: "",
+            raw_passthrough: .None,
+        }
+    }
+
+    let body_start = header_end + 4
+    let read_limit = saturating_add_u64(max_entry_bytes, 65536)
+    if parsed.content_length is .Some(cl) {
+        while incoming.len() - body_start < cl && incoming.len() - body_start <= read_limit {
+            let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
+                std.sys.IoError { .. } => break
+            }
+            if n == 0 { break }
+        }
+    } else {
+        while incoming.len() - body_start <= read_limit {
+            let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
+                std.sys.IoError { .. } => break
+            }
+            if n == 0 { break }
+        }
+    }
+
+    let raw_all = incoming.view_of()
+    let raw_body_slice = raw_all[body_start..raw_all.len()]
+    let decoded_opt: Option<str> = if parsed.chunked {
+        if decode_chunked_bytes(raw_body_slice, max_entry_bytes) is .Some(decoded) {
+            try std.text.from_utf8_slice(decoded.view_of())
+        } else {
+            .None
+        }
+    } else if raw_body_slice.len() <= max_entry_bytes {
+        try std.text.from_utf8_slice(raw_body_slice)
+    } else {
+        .None
+    }
+
+    let .Some(decoded_body) = decoded_opt else {
+        let passthrough = std.bytes.Bytes.new()
+        passthrough.push_str(inject_cache_header(header_text, "MISS"))
+        passthrough.push_bytes(raw_body_slice)
+        return UpstreamFetch {
+            retryable: false,
+            ok: true,
+            status: parsed.status,
+            content_type: parsed.content_type,
+            body: "",
+            raw_passthrough: .Some(passthrough),
+        }
+    }
+
+    if parsed.is_sse || parsed.status != 200 {
+        let passthrough = std.bytes.Bytes.new()
+        passthrough.push_str(inject_cache_header(header_text, "MISS"))
+        passthrough.push_bytes(raw_body_slice)
+        return UpstreamFetch {
+            retryable: false,
+            ok: true,
+            status: parsed.status,
+            content_type: parsed.content_type,
+            body: decoded_body,
+            raw_passthrough: .Some(passthrough),
+        }
+    }
+
+    UpstreamFetch {
+        retryable: false,
+        ok: true,
+        status: parsed.status,
+        content_type: parsed.content_type,
+        body: decoded_body,
+        raw_passthrough: .None,
+    }
+}
+
+priv struct CacheForwardRequest {
+    path: str,
+    model: str,
+    header_block: str,
+    body: str,
+}
+
+priv fn forward_with_cache(
+    client: std.os.Fd,
+    targets: Vec<(str, str)>,
+    request: CacheForwardRequest,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    now_secs: u64,
+) -> (bool, u64, Option<TokenUsage>)
+    needs { std.sys.Net } {
+    let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config })
+    if !cache_policy_allows(cfg, request.header_block, request.body) {
+        return forward(client, targets, request.body, request.model, request.path)
+    }
+    let .Some(key) = build_cache_key(request.path, request.model, request.body) else {
+        return forward(client, targets, request.body, request.model, request.path)
+    }
+    let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, key.clone(), now_secs) })
+    if hit is .Some(entry) {
+        let response = cached_http_response(entry.clone(), "HIT")
+        std.sys.Net.send(client, response) catch {
+            std.sys.IoError { .. } => return (false, entry.status, .None)
+        }
+        return (true, entry.status, .None)
+    }
+    for i in 0..targets.len() {
+        let fetched = fetch_upstream_bounded(targets[i], request.path, request.body, request.model, cfg.max_entry_bytes)
+        if fetched.retryable && i + 1 < targets.len() {
+            continue
+        }
+        if !fetched.ok {
+            break
+        }
+        let usage = extract_usage(fetched.body)
+        if fetched.raw_passthrough is .Some(raw_bytes) {
+            std.sys.Net.send(client, raw_bytes.view_of()) catch {
+                std.sys.IoError { .. } => return (false, fetched.status, usage)
+            }
+            return (true, fetched.status, usage)
+        }
+        let entry = CacheEntry {
+            key: key.clone(),
+            content_type: fetched.content_type.clone(),
+            body: fetched.body.clone(),
+            status: fetched.status,
+            expires_at: 0,
+            last_access: 0,
+        }
+        let _ = std.sync.Shared.with_mutex(cache, { mut c => cache_put(mut c, move entry.clone(), now_secs) })
+        let response = cached_http_response(entry, "MISS")
+        std.sys.Net.send(client, response) catch {
+            std.sys.IoError { .. } => return (false, fetched.status, usage)
+        }
+        return (true, fetched.status, usage)
+    }
+    reply(client, "502 Bad Gateway") catch {
+        std.sys.IoError { .. } => return (false, 502, .None)
+    }
+    (true, 502, .None)
+}
+
+test "canonical JSON produces identical cache keys across key order and whitespace" {
+    let a = "{ \"model\": \"alpha\", \"temperature\": 0, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}] }"
+    let b = "{\"messages\":[{\"content\":\"hi\",\"role\":\"user\"}],\"temperature\":0.0,\"model\":\"alpha\"}"
+    let .Some(key_a) = build_cache_key("/v1/chat/completions", "alpha", a) else {
+        assert false
+        return
+    }
+    let .Some(key_b) = build_cache_key("/v1/chat/completions", "alpha", b) else {
+        assert false
+        return
+    }
+    assert key_a == key_b
+    assert key_a.len() == 64
+    let .Some(key_other_model) = build_cache_key("/v1/chat/completions", "beta", a) else {
+        assert false
+        return
+    }
+    assert key_a != key_other_model
+    let .Some(key_other_path) = build_cache_key("/v1/embeddings", "alpha", a) else {
+        assert false
+        return
+    }
+    assert key_a != key_other_path
+    assert build_cache_key("/v1/chat/completions", "alpha", "{not valid json").is_none()
+}
+
+test "cache policy requires temperature zero or explicit opt-in and bypasses streaming and no-store" {
+    let cfg = CacheConfig {
+        max_entries: 16,
+        ttl_secs: 60,
+        max_entry_bytes: 1048576,
+        default_enabled: false,
+    }
+    assert cache_policy_allows(cfg, "Host: localhost\r\n", "{\"model\":\"a\",\"temperature\":0}")
+    assert cache_policy_allows(cfg, "Host: localhost\r\n", "{\"model\":\"a\",\"temperature\":0.0}")
+    assert !cache_policy_allows(cfg, "Host: localhost\r\n", "{\"model\":\"a\",\"temperature\":0.7}")
+    assert !cache_policy_allows(cfg, "Host: localhost\r\n", "{\"model\":\"a\"}")
+    assert cache_policy_allows(cfg, "Host: localhost\r\nX-Bloodfrost-Cache: enable\r\n", "{\"model\":\"a\",\"temperature\":0.7}")
+    assert !cache_policy_allows(cfg, "Host: localhost\r\nCache-Control: private, no-store\r\n", "{\"model\":\"a\",\"temperature\":0}")
+    assert !cache_policy_allows(cfg, "Host: localhost\r\nX-Bloodfrost-Cache: enable\r\nCache-Control: NO-STORE\r\n", "{\"model\":\"a\",\"temperature\":0}")
+    assert !cache_policy_allows(cfg, "Host: localhost\r\nX-Bloodfrost-Cache: enable\r\n", "{\"model\":\"a\",\"temperature\":0,\"stream\":true}")
+    assert !cache_policy_allows(cfg, "Host: localhost\r\nX-Bloodfrost-Cache: disable\r\n", "{\"model\":\"a\",\"temperature\":0}")
+
+    let opt_in_cfg = CacheConfig {
+        max_entries: 16,
+        ttl_secs: 60,
+        max_entry_bytes: 1048576,
+        default_enabled: true,
+    }
+    assert cache_policy_allows(opt_in_cfg, "Host: localhost\r\n", "{\"model\":\"a\"}")
+    assert !cache_policy_allows(opt_in_cfg, "Host: localhost\r\n", "{\"model\":\"a\",\"stream\":true}")
+    assert !cache_policy_allows(opt_in_cfg, "Host: localhost\r\nCache-Control: no-store\r\n", "{\"model\":\"a\"}")
+}
+
+test "bounded LRU cache evicts least recently used entries and expires on TTL" {
+    let cfg = CacheConfig {
+        max_entries: 2,
+        ttl_secs: 30,
+        max_entry_bytes: 1024,
+        default_enabled: false,
+    }
+    let cache = new_response_cache(cfg)
+    assert cache_put(mut cache, CacheEntry {
+        key: "k1",
+        content_type: "application/json",
+        body: "{\"id\":\"1\"}",
+        status: 200,
+        expires_at: 0,
+        last_access: 0,
+    }, 100)
+    assert cache_put(mut cache, CacheEntry {
+        key: "k2",
+        content_type: "application/json",
+        body: "{\"id\":\"2\"}",
+        status: 200,
+        expires_at: 0,
+        last_access: 0,
+    }, 101)
+
+    let .Some(hit1) = cache_get(mut cache, "k1", 105) else {
+        assert false
+        return
+    }
+    assert hit1.body == "{\"id\":\"1\"}"
+
+    assert cache_put(mut cache, CacheEntry {
+        key: "k3",
+        content_type: "application/json",
+        body: "{\"id\":\"3\"}",
+        status: 200,
+        expires_at: 0,
+        last_access: 0,
+    }, 106)
+    assert cache.entries.len() == 2
+    assert cache.evictions == 1
+    assert cache_get(mut cache, "k2", 107).is_none()
+    assert cache_get(mut cache, "k1", 107).is_some()
+    assert cache_get(mut cache, "k3", 107).is_some()
+
+    assert cache_get(mut cache, "k1", 129).is_some()
+    assert cache_get(mut cache, "k1", 130).is_none()
+    assert cache_get(mut cache, "k3", 135).is_some()
+    assert cache_get(mut cache, "k3", 136).is_none()
+    assert cache.entries.is_empty()
+}
+
+test "cache enforces per-entry byte cap and bounded entry cap under churn" {
+    let cfg = CacheConfig {
+        max_entries: 4,
+        ttl_secs: 60,
+        max_entry_bytes: 16,
+        default_enabled: false,
+    }
+    let cache = new_response_cache(cfg)
+    assert !cache_put(mut cache, CacheEntry {
+        key: "too-big",
+        content_type: "application/json",
+        body: "0123456789abcdefX",
+        status: 200,
+        expires_at: 0,
+        last_access: 0,
+    }, 10)
+    assert cache.entries.is_empty()
+
+    for i in 0u64..100u64 {
+        let key = "key-"
+        key.push_u64(i)
+        let _ = cache_put(mut cache, CacheEntry {
+            key: key,
+            content_type: "application/json",
+            body: "{\"ok\":true}",
+            status: 200,
+            expires_at: 0,
+            last_access: 0,
+        }, 10 + i)
+        assert cache.entries.len() <= 4
+    }
+    assert cache.entries.len() == 4
+}
+
+test "cached HTTP response includes exact framing and X-Bloodfrost-Cache header" {
+    let entry = CacheEntry {
+        key: "k1",
+        content_type: "application/json",
+        body: "{\"ok\":true}",
+        status: 200,
+        expires_at: 200,
+        last_access: 1,
+    }
+    let hit = cached_http_response(entry, "HIT")
+    assert hit.contains("HTTP/1.1 200 OK\r\n")
+    assert hit.contains("X-Bloodfrost-Cache: HIT\r\n")
+    assert hit.contains("Content-Length: 11\r\n")
+    assert hit.ends_with("\r\n\r\n{\"ok\":true}")
+    let miss = cached_http_response(entry, "MISS")
+    assert miss.contains("X-Bloodfrost-Cache: MISS\r\n")
+}
+
+test "chunked body decoder reconstructs payload and rejects oversized chunks" {
+    let chunked = std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let .Some(decoded) = decode_chunked_bytes(chunked.view_of(), 64) else {
+        assert false
+        return
+    }
+    assert std.text.from_utf8_slice(decoded.view_of())? == "hello world"
+    assert decode_chunked_bytes(chunked.view_of(), 8).is_none()
+}

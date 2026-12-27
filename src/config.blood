@@ -140,6 +140,11 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     for i in 0..file.upstreams.len() {
         if !valid_endpoint(file.upstreams[i].addr, false) { return .None }
     }
+    for i in 0..file.mcp_servers.len() {
+        if file.mcp_servers[i].name.is_empty() || !valid_endpoint(file.mcp_servers[i].addr, false) {
+            return .None
+        }
+    }
     resolved.listen = file.listen.clone()
     resolved.state_dir = file.state_dir.clone()
     resolved.models = config_model_list(file)

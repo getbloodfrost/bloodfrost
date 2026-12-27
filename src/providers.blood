@@ -19,11 +19,24 @@ pub struct ModelRoute {
 }
 
 @derive(std.Json)
+pub struct McpServerDef {
+    pub name: str,
+    pub addr: str,
+    pub prefix: str = "",
+    pub path: str = "/mcp",
+    pub allowed_teams: Vec<str> = [],
+}
+
+@derive(std.Json)
 pub struct FileGatewayConfig {
     pub listen: str = "127.0.0.1:0",
     pub state_dir: str = "",
-    pub upstreams: Vec<UpstreamDef>,
-    pub routes: Vec<ModelRoute>,
+    pub upstreams: Vec<UpstreamDef> = [],
+    pub routes: Vec<ModelRoute> = [],
+    pub cache_max_entries: u64 = 0,
+    pub cache_ttl_secs: u64 = 300,
+    pub cache_default_enabled: bool = false,
+    pub mcp_servers: Vec<McpServerDef> = [],
 }
 
 pub fn load_gateway_config(path: str) -> FileGatewayConfig
@@ -114,4 +127,20 @@ test "route targets and model list preserve configuration order" {
     assert resolved[1].1 == "org/one"
     assert resolve_route_targets(cfg, "missing").is_empty()
     assert config_model_list(cfg) == "public,other"
+}
+
+test "gateway config loads cache settings and mcp_servers defaults" {
+    provide { std.sys.MemFs } {
+        let text = r#"{"cache_max_entries":128,"cache_ttl_secs":90,"cache_default_enabled":true,"mcp_servers":[{"name":"github","addr":"127.0.0.1:9101","prefix":"gh"},{"name":"docs","addr":"127.0.0.1:9102"}]}"#
+        std.sys.Fs.write("/mcp_cache.json", std.bytes.of_str(text))?
+        let cfg = load_gateway_config("/mcp_cache.json")?
+        assert cfg.cache_max_entries == 128
+        assert cfg.cache_ttl_secs == 90
+        assert cfg.cache_default_enabled
+        assert cfg.mcp_servers.len() == 2
+        assert cfg.mcp_servers[0].name == "github"
+        assert cfg.mcp_servers[0].prefix == "gh"
+        assert cfg.mcp_servers[0].path == "/mcp"
+        assert cfg.mcp_servers[1].prefix == ""
+    }
 }
