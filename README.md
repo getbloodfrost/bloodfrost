@@ -18,7 +18,7 @@ A clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway writt
 Requires **Blood 0.0.25** (Linux x86_64 or macOS).
 
 ```sh
-git clone https://github.com/rodzillr/bloodfrost.git
+git clone https://github.com/getbloodfrost/bloodfrost.git
 cd bloodfrost/src
 TERM=dumb blood check && TERM=dumb blood --json lint && TERM=dumb blood test
 blood build --release -o ../bloodfrost
