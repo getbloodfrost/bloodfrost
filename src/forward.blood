@@ -1,0 +1,317 @@
+namespace mini_proxy
+
+priv const HEADERS: u64 = 0
+priv const LENGTH: u64 = 1
+priv const CHUNK_SIZE: u64 = 2
+priv const CHUNK_DATA: u64 = 3
+priv const CHUNK_CR: u64 = 4
+priv const CHUNK_LF: u64 = 5
+priv const TRAILERS: u64 = 6
+priv const UNFRAMED: u64 = 7
+priv const DONE: u64 = 8
+priv const MAX_LINE: u64 = 65536
+
+@derive(Copy)
+priv struct Response {
+    state: u64,
+    remaining: u64,
+    length: u64,
+    has_length: bool,
+    has_te: bool,
+    chunked: bool,
+    invalid: bool,
+    first_line: bool,
+    no_body: bool,
+}
+
+priv fn skip_ows(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (bytes[i] == ' ' || bytes[i] == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn trim_ows(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start && (bytes[i - 1] == ' ' || bytes[i - 1] == '\t') {
+        i -= 1
+    }
+    i
+}
+
+priv fn token_equals(bytes: [u8], start: u64, end: u64, literal: str) -> bool {
+    let a = skip_ows(bytes, start, end)
+    let b = trim_ows(bytes, a, end)
+    b - a == literal.len() && std.bytes.eq_ignore_ascii_case(bytes, a, b, literal)
+}
+
+priv fn chunked_value(bytes: [u8], start: u64, end: u64) -> bool {
+    let token = start
+    let i = start
+    while i < end {
+        if bytes[i] == ',' {
+            if token_equals(bytes, token, i, "chunked") { return true }
+            token = i + 1
+        }
+        i += 1
+    }
+    token_equals(bytes, token, end, "chunked")
+}
+
+priv fn length_value(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    let a = skip_ows(bytes, start, end)
+    let b = trim_ows(bytes, a, end)
+    if a == b { return .None }
+    let value = 0u64
+    let i = a
+    while i < b {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return .None }
+        let digit = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return .None }
+        value = value * 10 + digit
+        i += 1
+    }
+    .Some(value)
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a' + 10).to_u64()
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A' + 10).to_u64()
+    } else {
+        16
+    }
+}
+
+priv fn chunk_size(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    let i = skip_ows(bytes, start, end)
+    let value = 0u64
+    let digits = 0u64
+    let at = i
+    while at < end {
+        let digit = hex_digit(bytes[at])
+        if digit == 16 { break }
+        if value > (std.u64.MAX - digit) / 16 { return .None }
+        value = value * 16 + digit
+        digits += 1
+        at += 1
+    }
+    if digits == 0 { return .None }
+    let tail = skip_ows(bytes, at, end)
+    if tail == end || bytes[tail] == ';' { .Some(value) } else { .None }
+}
+
+priv fn status_has_no_body(bytes: [u8], end: u64) -> bool {
+    let space = std.bytes.find_byte(bytes, 0, end, ' ')
+    if space == end || space + 4 > end { return false }
+    let start = space + 1
+    let a = bytes[start]
+    let b = bytes[start + 1]
+    let c = bytes[start + 2]
+    if a < '0' || a > '9' || b < '0' || b > '9' || c < '0' || c > '9' { return false }
+    if start + 3 < end && bytes[start + 3] != ' ' { return false }
+    let status = (a - '0').to_u64() * 100 + (b - '0').to_u64() * 10 + (c - '0').to_u64()
+    status == 204 || status == 304
+}
+
+priv fn finish_headers(mut response: Response) {
+    if response.no_body {
+        response.state = DONE
+    } else if response.chunked {
+        response.state = CHUNK_SIZE
+    } else if response.has_te || response.invalid {
+        response.state = UNFRAMED
+    } else if response.has_length {
+        response.remaining = response.length
+        if response.remaining == 0 {
+            response.state = DONE
+        } else {
+            response.state = LENGTH
+        }
+    } else {
+        response.state = UNFRAMED
+    }
+}
+
+priv fn parse_header(mut response: Response, bytes: [u8], end: u64) {
+    if response.first_line {
+        response.first_line = false
+        response.no_body = status_has_no_body(bytes, end)
+        return
+    }
+    if end == 0 {
+        finish_headers(mut response)
+        return
+    }
+    let colon = std.bytes.find_byte(bytes, 0, end, ':')
+    if colon == end {
+        response.invalid = true
+        return
+    }
+    if std.bytes.eq_ignore_ascii_case(bytes, 0, colon, "content-length") {
+        let parsed = length_value(bytes, colon + 1, end)
+        if parsed is .Some(value) {
+            if response.has_length && response.length != value {
+                response.invalid = true
+            } else {
+                response.length = value
+                response.has_length = true
+            }
+        } else {
+            response.invalid = true
+        }
+    } else if std.bytes.eq_ignore_ascii_case(bytes, 0, colon, "transfer-encoding") {
+        response.has_te = true
+        if chunked_value(bytes, colon + 1, end) { response.chunked = true }
+    }
+}
+
+priv fn append_line(mut response: Response, mut line: std.bytes.Bytes, c: u8) -> bool {
+    if line.len() >= MAX_LINE {
+        response.state = UNFRAMED
+        line.clear()
+        return false
+    }
+    line.push_byte(c)
+    c == '\n' && line.len() >= 2 && line.byte(line.len() - 2) == '\r'
+}
+
+priv fn consume(mut response: Response, mut line: std.bytes.Bytes, data: [u8]) -> (u64, bool) {
+    for i in 0..data.len() {
+        let c = data[i]
+        let state = response.state
+        if state == HEADERS || state == TRAILERS || state == CHUNK_SIZE {
+            if append_line(mut response, mut line, c) {
+                let end = line.len() - 2
+                if state == HEADERS {
+                    parse_header(mut response, line.view_of(), end)
+                } else if state == TRAILERS {
+                    if end == 0 { response.state = DONE }
+                } else {
+                    let size = chunk_size(line.view_of(), 0, end)
+                    if size is .Some(n) {
+                        if n == 0 {
+                            response.state = TRAILERS
+                        } else {
+                            response.remaining = n
+                            response.state = CHUNK_DATA
+                        }
+                    } else {
+                        response.state = UNFRAMED
+                    }
+                }
+                line.clear()
+            }
+        } else if state == LENGTH {
+            if response.remaining > 0 { response.remaining -= 1 }
+            if response.remaining == 0 { response.state = DONE }
+        } else if state == CHUNK_DATA {
+            if response.remaining > 0 { response.remaining -= 1 }
+            if response.remaining == 0 { response.state = CHUNK_CR }
+        } else if state == CHUNK_CR {
+            if c == '\r' {
+                response.state = CHUNK_LF
+            } else {
+                response.state = UNFRAMED
+            }
+        } else if state == CHUNK_LF {
+            if c == '\n' {
+                response.state = CHUNK_SIZE
+            } else {
+                response.state = UNFRAMED
+            }
+        }
+        if response.state == DONE { return (i + 1, true) }
+    }
+    (data.len(), false)
+}
+
+// Forward each read immediately; only response metadata is retained for framing.
+priv fn forward(client: std.os.Fd, upstream: str, body: str, path: str)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.parse(upstream) catch {
+        std.Malformed { .. } => {
+            reply(client, "502 Bad Gateway") catch {
+                std.sys.IoError { .. } => return
+            }
+            return
+        }
+    }
+    let peer = std.sys.Net.connect(address, .None) catch {
+        std.sys.IoError { .. } => {
+            reply(client, "502 Bad Gateway") catch {
+                std.sys.IoError { .. } => return
+            }
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move peer)
+    let head = "POST $path HTTP/1.1\r\nHost: $upstream\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(peer, head)?
+    std.sys.Net.send(peer, body)?
+    let incoming = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let response = Response {
+        state: HEADERS,
+        remaining: 0,
+        length: 0,
+        has_length: false,
+        has_te: false,
+        chunked: false,
+        invalid: false,
+        first_line: true,
+        no_body: false,
+    }
+    provide { std.sys.Poll.Live } {
+        let poller = std.sys.Poll.open() catch {
+            std.sys.IoError { .. } => return
+        }
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => return
+        }
+        std.sys.Poll.register_fd(mut poller, peer.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => return
+        }
+        let events = Vec.new<std.sys.PollEvent>()
+        while true {
+            let peer_event = false
+            while !peer_event {
+                let ready = std.sys.Poll.wait(mut poller, mut events, .Some(50000000)) catch {
+                    std.sys.IoError { .. } => return
+                }
+                if ready == 0 { continue }
+                for event in events {
+                    if event.token.raw == 0 && (event.hangup || event.error) { return }
+                }
+                for event in events {
+                    if event.token.raw == 0 && event.readable {
+                        let probe = std.bytes.Bytes.new()
+                        let count = std.sys.Net.recv_upto(client, mut probe, 1) catch {
+                            std.sys.IoError { .. } => return
+                        }
+                        if count == 0 { return }
+                    }
+                }
+                for event in events {
+                    if event.token.raw == 1 { peer_event = true }
+                }
+            }
+            let count = std.sys.Net.recv_upto(peer, mut incoming, 4096)?
+            if count == 0 { return }
+            let start = incoming.len() - count
+            let bytes = incoming.view_range(start, incoming.len())
+            let (forward_len, done) = consume(mut response, mut line, bytes)
+            std.sys.Net.send(client, bytes[0..forward_len]) catch {
+                std.sys.IoError { .. } => return
+            }
+            if done { return }
+            incoming.clear()
+        }
+    }
+}

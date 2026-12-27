@@ -1,0 +1,9 @@
+blood-gateway
+proxy
+*.tmp
+.DS_Store
+__pycache__/
+*.pyc
+.ruff_cache/
+.blood/
+state/

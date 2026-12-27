@@ -1,0 +1,48 @@
+namespace mini_proxy
+
+pub fn json_response(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+pub fn json_error(status: str, kind: str, msg: str) -> str {
+    let encoded_kind = std.json.encode(kind)
+    let encoded_msg = std.json.encode(msg)
+    json_response(status, "{\"error\":{\"type\":$encoded_kind,\"message\":$encoded_msg}}")
+}
+
+pub fn health_response() -> str {
+    json_response("200 OK", "{\"status\":\"ok\"}")
+}
+
+pub fn models_response(aliases: str) -> str {
+    let body = "{\"object\":\"list\",\"data\":["
+    let first = true
+    for alias in aliases.split(",") {
+        if !alias.is_empty() {
+            if !first { body.push(",") }
+            body.push("{\"id\":")
+            body.push(std.json.encode(alias))
+            body.push(",\"object\":\"model\"}")
+            first = false
+        }
+    }
+    body.push("]}")
+    json_response("200 OK", body)
+}
+
+test "health response has exact JSON and HTTP framing" {
+    assert health_response() == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+}
+
+test "models response lists aliases in order and skips empty entries" {
+    let body = "{\"object\":\"list\",\"data\":[{\"id\":\"alpha\",\"object\":\"model\"},{\"id\":\"beta\",\"object\":\"model\"}]}"
+    assert models_response("alpha,,beta") == json_response("200 OK", body)
+}
+
+namespace mini_proxy.api
+pub fn main() -> u8 {
+    let _ = mini_proxy.json_error("500 Internal Server Error", "error", "error")
+    let _ = mini_proxy.health_response()
+    let _ = mini_proxy.models_response("")
+    0
+}

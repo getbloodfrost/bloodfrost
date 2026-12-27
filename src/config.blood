@@ -1,0 +1,205 @@
+namespace mini_proxy
+
+pub struct GatewayConfig {
+    pub listen: str,
+    pub upstream: str,
+    pub models: str,
+    pub state_dir: str,
+}
+
+priv fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
+    let .Ok(parts) = try endpoint.rsplit_once(":") else { return false }
+    if parts.before.is_empty() { return false }
+    let port = try {
+        std.num.parse_u16(parts.after)?
+    } catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    allow_zero || port != 0
+}
+
+pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
+    let listen = "127.0.0.1:0"
+    let upstream: Option<str> = .None
+    let models: Option<str> = .None
+    let state_dir = ""
+    let positional_port: Option<str> = .None
+    let positional_models: Option<str> = .None
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--state" {
+            i += 1
+            if i >= args.len() { return .None }
+            let value = args[i].clone()
+            if value.is_empty() || value.starts_with("--") { return .None }
+            if arg == "--listen" {
+                listen = value
+            } else if arg == "--upstream" {
+                upstream = .Some(value)
+            } else if arg == "--models" {
+                models = .Some(value)
+            } else {
+                state_dir = value
+            }
+        } else if arg.starts_with("--") {
+            return .None
+        } else if positional_port is .None {
+            positional_port = .Some(arg)
+        } else if positional_models is .None {
+            positional_models = .Some(arg)
+        } else {
+            return .None
+        }
+        i += 1
+    }
+
+    let positional_upstream = ""
+    if positional_port is .Some(port_text) {
+        let port = std.num.parse_u16(port_text) ?? 0
+        if port == 0 { return .None }
+        positional_upstream = "127.0.0.1:$port"
+    }
+    let final_upstream = if upstream is .Some(value) {
+        value
+    } else {
+        positional_upstream
+    }
+    let final_models = if models is .Some(value) {
+        value
+    } else if positional_models is .Some(value) {
+        value
+    } else {
+        return .None
+    }
+    if final_upstream.is_empty() || final_models.is_empty() { return .None }
+    if !valid_endpoint(listen, true) || !valid_endpoint(final_upstream, false) { return .None }
+    .Some(GatewayConfig {
+        listen: listen,
+        upstream: final_upstream,
+        models: final_models,
+        state_dir: state_dir,
+    })
+}
+
+pub fn public_model_aliases(spec: str) -> str {
+    let aliases = ""
+    for item in spec.split(",") {
+        let equals = item.find("=") ?? item.len()
+        if equals == 0 { continue }
+        if !aliases.is_empty() { aliases.push(",") }
+        aliases.push(item[0..equals].clone())
+    }
+    aliases
+}
+
+pub fn resolve_upstream_model(spec: str, public_alias: str) -> Option<str> {
+    for item in spec.split(",") {
+        let equals = item.find("=") ?? item.len()
+        if equals == 0 { continue }
+        if item[0..equals] != public_alias { continue }
+        if equals == item.len() { return .Some(item.clone()) }
+        let upstream = item[equals + 1..].clone()
+        if upstream.is_empty() { return .None }
+        return .Some(upstream)
+    }
+    .None
+}
+
+priv fn rewrite_model(body: str, upstream_model: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let validation = std.json.Cursor.new(bytes.view_of())
+    validation.skip_value()?
+    if !validation.at_end() { return body.clone() }
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    while true {
+        let is_model = false
+        let is_string = false
+        let value_len = 0u64
+        {
+            let .Some(field) = cursor.next_field()? else { break }
+            is_model = field.key_eq("model")
+            if is_model {
+                is_string = field.value.kind()? == .Str
+                value_len = field.value.raw()?.len()
+            }
+        }
+        if is_model {
+            if !is_string { return body.clone() }
+            let end = std.json.Cursor.offset(cursor)
+            let start = end - value_len
+            let out = body[0..start].clone()
+            out.push(std.json.encode(upstream_model))
+            out.push(body[end..].clone())
+            return out
+        }
+    }
+    body.clone()
+}
+
+pub fn rewrite_model_field(body: str, public_alias: str, upstream_model: str) -> str {
+    if public_alias == upstream_model { return body.clone() }
+    rewrite_model(body, upstream_model) catch {
+        std.json.Bad { .. } => body.clone()
+    }
+}
+
+test "parse legacy and flag CLI forms" {
+    let .Some(legacy) = parse_cli(["8000", "alpha,beta=org/beta", "--state", "/tmp/state"]) else {
+        assert false
+        return
+    }
+    assert legacy.listen == "127.0.0.1:0"
+    assert legacy.upstream == "127.0.0.1:8000"
+    assert legacy.models == "alpha,beta=org/beta"
+    assert legacy.state_dir == "/tmp/state"
+
+    let .Some(flags) = parse_cli(["--models", "alpha", "--state", "/tmp/flags", "--upstream", "localhost:9000", "--listen", "0.0.0.0:8080"]) else {
+        assert false
+        return
+    }
+    assert flags.listen == "0.0.0.0:8080"
+    assert flags.upstream == "localhost:9000"
+    assert flags.models == "alpha"
+    assert flags.state_dir == "/tmp/flags"
+    assert parse_cli(["--listen", "127.0.0.1:0"]).is_none()
+}
+
+test "model specs expose public aliases and resolve exact upstream names" {
+    let spec = "alpha,beta=org/beta,gamma=org/gamma"
+    assert public_model_aliases(spec) == "alpha,beta,gamma"
+    assert resolve_upstream_model(spec, "alpha") == .Some("alpha")
+    assert resolve_upstream_model(spec, "beta") == .Some("org/beta")
+    assert resolve_upstream_model(spec, "bet") == .None
+    assert resolve_upstream_model(spec, "missing") == .None
+    assert resolve_upstream_model("", "") == .None
+    assert resolve_upstream_model("=upstream", "") == .None
+}
+
+test "rewrite changes only the top-level model string value" {
+    let body = "{ \"model\" : \"public\", \"messages\" : [{\"content\":\"public\"}], \"nested\":{\"model\":\"public\"} }"
+    let expected = "{ \"model\" : \"upstream/model\", \"messages\" : [{\"content\":\"public\"}], \"nested\":{\"model\":\"public\"} }"
+    assert rewrite_model_field(body, "public", "upstream/model") == expected
+    let reordered = "{\"messages\":[{\"content\":\"public\"}], \"model\" : \"public\"  , \"nested\":{\"model\":\"public\"}}"
+    let reordered_expected = "{\"messages\":[{\"content\":\"public\"}], \"model\" : \"upstream/model\"  , \"nested\":{\"model\":\"public\"}}"
+    assert rewrite_model_field(reordered, "public", "upstream/model") == reordered_expected
+    let trailing = "{\"model\":\"public\"} trailing"
+    assert rewrite_model_field(trailing, "public", "upstream/model") == trailing
+}
+
+test "rewrite leaves identical aliases and malformed JSON unchanged" {
+    let body = "{\"model\":\"public\",\"content\":\"public\"}"
+    assert rewrite_model_field(body, "public", "public") == body
+    assert rewrite_model_field("not json", "public", "upstream") == "not json"
+}
+
+namespace mini_proxy.config
+
+pub fn main() -> u8 {
+    let _ = mini_proxy.parse_cli([])
+    let _ = mini_proxy.public_model_aliases("")
+    let _ = mini_proxy.resolve_upstream_model("", "")
+    let _ = mini_proxy.rewrite_model_field("", "", "")
+    0
+}

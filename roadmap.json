@@ -1,0 +1,398 @@
+{
+  "project": {
+    "id": "blood-gateway",
+    "title": "Blood Gateway"
+  },
+  "source": "src",
+  "seed": "~/.local/state/fx-runner/gateway-m1-20261225/verified",
+  "runner_dir": "~/dev/fx-runner",
+  "parity": {
+    "inventory": "parity/bifrost.json",
+    "command": [
+      "python3",
+      "parity/inventory.py",
+      "--against",
+      "{inventory}",
+      "--out",
+      "{out}"
+    ]
+  },
+  "defaults": {
+    "seconds": 7200
+  },
+  "milestones": [
+    {
+      "id": "m1b-hardening",
+      "title": "M1b · Hardening & Review Fixes",
+      "phase": 1,
+      "depends_on": [],
+      "seconds": 3600,
+      "operations": [
+        "POST /v1/chat/completions"
+      ],
+      "baseline_pass": [
+        "build",
+        "route",
+        "forward",
+        "errors",
+        "stream",
+        "disconnect",
+        "repeat",
+        "recovery",
+        "parallel",
+        "length",
+        "chunked"
+      ],
+      "baseline_fail": [
+        "slow_clients",
+        "exact_length",
+        "idle_rst"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m1b-hardening",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m2-openai-api",
+      "title": "M2 · OpenAI API, Health & Multi-Model",
+      "phase": 2,
+      "depends_on": [
+        "m1b-hardening"
+      ],
+      "seconds": 3600,
+      "operations": [
+        "GET /health",
+        "GET /v1/models",
+        "POST /v1/embeddings"
+      ],
+      "baseline_pass": [
+        "build",
+        "route",
+        "forward",
+        "stream",
+        "slow_clients",
+        "exact_length",
+        "idle_rst"
+      ],
+      "baseline_fail": [
+        "health",
+        "models",
+        "multi_model",
+        "embeddings"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m2-openai-api",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m3-accounts-rbac",
+      "title": "M3 · Accounts, Sessions, Teams, RBAC & Keys",
+      "phase": 3,
+      "depends_on": [
+        "m2-openai-api"
+      ],
+      "account_scope": true,
+      "seconds": 14400,
+      "operations": [
+        "POST /api/auth/bootstrap",
+        "POST /api/auth/login",
+        "POST /api/auth/logout",
+        "GET /api/auth/me",
+        "POST /api/users",
+        "GET /api/users",
+        "POST /api/teams",
+        "GET /api/teams",
+        "POST /api/teams/{id}/members",
+        "POST /api/virtual-keys",
+        "GET /api/virtual-keys",
+        "DELETE /api/virtual-keys/{id}",
+        "GET /api/governance/audit-logs"
+      ],
+      "baseline_pass": [
+        "build",
+        "route",
+        "health",
+        "models",
+        "multi_model",
+        "embeddings"
+      ],
+      "baseline_fail": [
+        "accounts_auth",
+        "teams_rbac",
+        "virtual_keys",
+        "audit_persist"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m3-accounts-rbac",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m4-usage-admin",
+      "title": "M4 · Usage Budgets & Admin UI",
+      "phase": 4,
+      "depends_on": [
+        "m3-accounts-rbac"
+      ],
+      "account_scope": true,
+      "seconds": 7200,
+      "operations": [
+        "GET /api/governance/usage",
+        "GET /admin"
+      ],
+      "baseline_pass": [
+        "build",
+        "accounts_auth",
+        "teams_rbac",
+        "virtual_keys",
+        "audit_persist"
+      ],
+      "baseline_fail": [
+        "usage_budget",
+        "admin_ui"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m4-usage-admin",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m5-deploy-ready",
+      "title": "M5 · Deploy Flags, Remote Upstream & Model Rewrite",
+      "phase": 5,
+      "depends_on": [
+        "m4-usage-admin"
+      ],
+      "seconds": 5400,
+      "operations": [
+        "POST /v1/chat/completions (mapped)",
+        "GET /v1/models (aliases)"
+      ],
+      "baseline_pass": [
+        "build",
+        "route",
+        "health",
+        "models",
+        "accounts_auth",
+        "virtual_keys",
+        "usage_budget",
+        "admin_ui"
+      ],
+      "baseline_fail": [
+        "deploy_flags",
+        "key_prefix",
+        "model_rewrite"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m5-deploy-ready",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m6-security-hardening",
+      "title": "M6 · Security Hardening & 16 MiB Bodies",
+      "phase": 6,
+      "depends_on": [
+        "m5-deploy-ready"
+      ],
+      "account_scope": true,
+      "seconds": 7200,
+      "operations": [
+        "POST /v1/chat/completions (16 MiB)",
+        "GET /api/teams (scoped)",
+        "GET /api/governance/audit-logs (admin)",
+        "POST /api/auth/login (Argon2id + TTL)"
+      ],
+      "baseline_pass": [
+        "build",
+        "route",
+        "deploy_flags",
+        "key_prefix",
+        "model_rewrite",
+        "accounts_auth",
+        "teams_rbac",
+        "virtual_keys",
+        "usage_budget",
+        "admin_ui"
+      ],
+      "baseline_fail": [
+        "large_body",
+        "rbac_strict",
+        "argon2_auth",
+        "clean_poll"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m6-security-hardening",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m7-blood-025-upgrade",
+      "title": "M7 · Blood 0.0.25 Upgrade & Zero-Advice Lint",
+      "phase": 7,
+      "depends_on": [
+        "m6-security-hardening"
+      ],
+      "env": {
+        "BLOOD_HOME_DIR": "~/.blood/toolchains/v0.0.25"
+      },
+      "seconds": 3600,
+      "operations": [
+        "Blood 0.0.25 toolchain & zero-advice lint"
+      ],
+      "baseline_pass": [],
+      "baseline_fail": [
+        "blood_025_clean"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m7-blood-025-upgrade",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m8-multi-upstream",
+      "title": "M8 · Multi-Upstream Routing & Failover",
+      "phase": 8,
+      "depends_on": [
+        "m7-blood-025-upgrade"
+      ],
+      "env": {
+        "BLOOD_HOME_DIR": "~/.blood/toolchains/v0.0.25"
+      },
+      "seconds": 7200,
+      "operations": [
+        "GET /api/providers",
+        "POST /v1/chat/completions (multi-upstream failover)"
+      ],
+      "baseline_pass": [
+        "build",
+        "route",
+        "deploy_flags",
+        "model_rewrite",
+        "large_body",
+        "rbac_strict",
+        "argon2_auth",
+        "blood_025_clean"
+      ],
+      "baseline_fail": [
+        "multi_upstream_config",
+        "failover_offline",
+        "failover_503"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m8-multi-upstream",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m9-tokens-ratelimit",
+      "title": "M9 · Token Accounting, RPM Limits & Logs",
+      "phase": 9,
+      "depends_on": [
+        "m8-multi-upstream"
+      ],
+      "account_scope": true,
+      "env": {
+        "BLOOD_HOME_DIR": "~/.blood/toolchains/v0.0.25"
+      },
+      "seconds": 9000,
+      "operations": [
+        "GET /api/governance/logs",
+        "GET /api/governance/usage (tokens)",
+        "POST /v1/chat/completions (RPM & token limits)"
+      ],
+      "baseline_pass": [
+        "build",
+        "multi_upstream_config",
+        "failover_503",
+        "blood_025_clean"
+      ],
+      "baseline_fail": [
+        "token_accounting",
+        "rpm_limit",
+        "request_logs"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m9-tokens-ratelimit",
+        "{out}",
+        "{source}"
+      ]
+    },
+    {
+      "id": "m10-admin-console",
+      "title": "M10 · Lifecycle APIs & Tabbed Admin Console",
+      "phase": 10,
+      "depends_on": [
+        "m9-tokens-ratelimit"
+      ],
+      "account_scope": true,
+      "env": {
+        "BLOOD_HOME_DIR": "~/.blood/toolchains/v0.0.25"
+      },
+      "seconds": 7200,
+      "operations": [
+        "POST /api/auth/change-password",
+        "PUT /api/users/{id}/status",
+        "POST /api/virtual-keys/{id}/rotate",
+        "GET /admin (console v2)"
+      ],
+      "baseline_pass": [
+        "build",
+        "token_accounting",
+        "rpm_limit",
+        "request_logs",
+        "blood_025_clean"
+      ],
+      "baseline_fail": [
+        "user_lifecycle",
+        "key_rotation",
+        "admin_console_v2"
+      ],
+      "prepare": [
+        "python3",
+        "milestones/prepare.py",
+        "--milestone",
+        "m10-admin-console",
+        "{out}",
+        "{source}"
+      ]
+    }
+  ]
+}

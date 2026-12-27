@@ -1,0 +1,312 @@
+namespace mini_proxy
+
+@derive(std.Json)
+pub struct User {
+    pub id: u64,
+    pub email: str,
+    pub password_salt: str,
+    pub password_hash: str,
+    pub role: str,
+}
+
+@derive(std.Json)
+pub struct Session {
+    pub token: str,
+    pub user_id: u64,
+    pub expires_at: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct TeamMember {
+    pub user_id: u64,
+    pub role: str,
+}
+
+@derive(std.Json)
+pub struct Team {
+    pub id: u64,
+    pub name: str,
+    pub allowed_models: Vec<str>,
+    pub members: Vec<TeamMember>,
+}
+
+@derive(std.Json)
+pub struct VirtualKey {
+    pub id: u64,
+    pub team_id: u64,
+    pub name: str,
+    pub secret_hash: str,
+    pub revoked: bool,
+    pub max_requests: u64 = 0,
+    pub requests: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct AuditEntry {
+    pub id: u64,
+    pub actor: str,
+    pub action: str,
+    pub target: str,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct GatewayState {
+    pub users: Vec<User>,
+    pub sessions: Vec<Session>,
+    pub teams: Vec<Team>,
+    pub keys: Vec<VirtualKey>,
+    pub audit_logs: Vec<AuditEntry>,
+    pub next_id: u64 = 1,
+}
+
+priv fn empty_state() -> GatewayState {
+    GatewayState {
+        users: [],
+        sessions: [],
+        teams: [],
+        keys: [],
+        audit_logs: [],
+        next_id: 1,
+    }
+}
+
+priv fn state_file(dir: str) -> str {
+    std.path.join(dir, "state.json")
+}
+
+priv fn lock_file(dir: str) -> str {
+    std.path.join(dir, "state.lock")
+}
+
+pub fn valid_role(role: str) -> bool {
+    role == "admin" || role == "member"
+}
+
+priv fn hash_password(password: str, salt: str) -> str {
+    let password_bytes = std.bytes.of_str(password)
+    let salt_bytes = std.bytes.of_str(salt)
+    if salt_bytes.len() < 8 {
+        salt_bytes.resize_u8(8, 0u8)
+    }
+    let tag: Vec<u8> = std.crypto.argon2id(password_bytes, salt_bytes, 16384u32, 2u32, 1u32, 32u64) ?? []
+    let encoded = "argon2id$"
+    encoded.push(std.enc.hex_str(tag))
+    encoded
+}
+
+priv fn hash_secret(secret: str, salt: str) -> str {
+    let material = "$salt:$secret"
+    let bytes = std.bytes.of_str(material)
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+pub fn random_hex(byte_count: u64) -> str
+    needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(byte_count)?
+    std.enc.hex_str(bytes)
+}
+
+pub fn new_session(user_id: u64) -> Session
+    needs { std.sys.Random } fails { std.os.Errno } {
+    let token_bytes = std.sys.Random.bytes(24)?
+    Session {
+        token: std.enc.hex_str(token_bytes),
+        user_id: user_id,
+    }
+}
+
+priv fn session_active(session: Session, now_secs: u64) -> bool {
+    session.expires_at == 0 || now_secs < session.expires_at
+}
+
+pub fn make_virtual_key(id: u64, team_id: u64, name: str, secret: str) -> VirtualKey {
+    VirtualKey {
+        id: id,
+        team_id: team_id,
+        name: name.clone(),
+        secret_hash: hash_secret(secret, id_text(id)),
+        revoked: false,
+    }
+}
+
+pub fn verify_password(user: User, password: str) -> bool {
+    let candidate = hash_password(password, user.password_salt)
+    std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(user.password_hash))
+}
+
+pub struct NewUser {
+    pub email: str,
+    pub password: str,
+    pub role: str,
+}
+
+pub fn make_user(id: u64, move request: NewUser, salt: str) -> User {
+    let NewUser { email, password, role } = request
+    User {
+        id: id,
+        email: email,
+        password_salt: salt.clone(),
+        password_hash: hash_password(password, salt),
+        role: role,
+    }
+}
+
+priv fn id_text(id: u64) -> str {
+    let text = ""
+    text.push_u64(id)
+    text
+}
+
+pub fn verify_secret(key: VirtualKey, secret: str) -> bool {
+    if key.revoked { return false }
+    let candidate = hash_secret(secret, id_text(key.id))
+    std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(key.secret_hash))
+}
+
+priv fn read_state_file(dir: str) -> GatewayState
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = state_file(dir)
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path)?
+        std.json.decode(text)?
+    } else {
+        empty_state()
+    }
+}
+
+priv fn write_state_file(dir: str, state: GatewayState)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = std.json.encode(state)
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_durable(state_file(dir), bytes, .Stable)?
+}
+
+pub fn load_state(dir: str) -> GatewayState
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.with_lock(lock_file(dir), .Shared, { =>
+        read_state_file(dir)?
+    })?
+}
+
+priv fn save_state(dir: str, state: GatewayState)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+        write_state_file(dir, state)?
+    })?
+}
+
+priv fn update_locked(dir: str, f: (mut GatewayState) -> () from { f })
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = read_state_file(dir)?
+    f(mut state)
+    write_state_file(dir, state)?
+}
+
+pub fn update_state(dir: str, f: (mut GatewayState) -> () from { f })
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+        update_locked(dir, f)?
+    })?
+}
+
+pub fn transact(dir: str, f: (mut GatewayState) -> str from { f }) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+        let state = read_state_file(dir)?
+        let result = f(mut state)
+        write_state_file(dir, state)?
+        result
+    })?
+}
+
+test "password hashing does not contain plaintext" {
+    let hash = hash_password("plaintext-secret", "test-salt")
+    assert !hash.contains("plaintext-secret")
+    assert hash.len() == 73
+}
+
+test "password verification uses the stored salt" {
+    let user = User {
+        id: 1,
+        email: "user@example.test",
+        password_salt: "test-salt",
+        password_hash: hash_password("correct-secret", "test-salt"),
+        role: "member",
+    }
+    assert verify_password(user, "correct-secret")
+    assert !verify_password(user, "wrong-secret")
+}
+
+test "argon2id prefix and session expiration" {
+    let hash = hash_password("secret", "tiny")
+    assert hash.starts_with("argon2id$")
+    assert hash.len() == 73
+    let session = Session { token: "token", user_id: 1, expires_at: 100 }
+    assert session_active(session, 99)
+    assert !session_active(session, 100)
+    assert session_active(Session { token: "legacy", user_id: 1 }, 100)
+}
+
+test "gateway state JSON round trip preserves records" {
+    let state = GatewayState {
+        users: [User {
+            id: 1,
+            email: "user@example.test",
+            password_salt: "salt",
+            password_hash: hash_password("secret", "salt"),
+            role: "admin",
+        }],
+        sessions: [Session { token: "token", user_id: 1 }],
+        teams: [Team {
+            id: 2,
+            name: "team",
+            allowed_models: ["model-a", "model-b"],
+            members: [TeamMember { user_id: 1, role: "admin" }],
+        }],
+        keys: [VirtualKey {
+            id: 3,
+            team_id: 2,
+            name: "key",
+            secret_hash: hash_secret("secret", "3"),
+            revoked: false,
+        }],
+        audit_logs: [AuditEntry {
+            id: 4,
+            actor: "user@example.test",
+            action: "create",
+            target: "team",
+            detail: "detail",
+        }],
+        next_id: 5,
+    }
+    let encoded = std.json.encode(state)
+    let decoded: GatewayState = std.json.decode(encoded)?
+    assert decoded.users.len() == 1
+    assert decoded.users[0].id == 1
+    assert decoded.users[0].password_hash == hash_password("secret", "salt")
+    assert decoded.sessions[0].token == "token"
+    assert decoded.teams[0].allowed_models.len() == 2
+    assert decoded.teams[0].members[0].user_id == 1
+    assert decoded.keys[0].max_requests == 0
+    assert decoded.keys[0].requests == 0
+    assert decoded.audit_logs[0].action == "create"
+    assert decoded.next_id == 5
+}
+
+test "durable state reloads from disk" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_store", { dir =>
+            let state = empty_state()
+            save_state(dir, state)?
+            let loaded = load_state(dir)?
+            assert loaded.next_id == 1
+            assert loaded.users.is_empty()
+        })?
+    }
+}
+

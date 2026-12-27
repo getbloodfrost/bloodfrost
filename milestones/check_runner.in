@@ -1,0 +1,190 @@
+# Embedded into each pinned executable by milestones/prepare.py.
+umask 077
+infra() { echo "gateway checker: $*" >&2; exit 2; }
+[[ $# == 2 && $1 == /* && $2 == /* && -d $1 ]] || infra "expected tree and feedback paths"
+tree=$1
+feedback=$2
+[[ $(uname -s) == Linux ]] || infra "Linux with Bubblewrap is required"
+for dep in bwrap timeout /usr/bin/python3 /usr/bin/jq; do command -v "$dep" >/dev/null || infra "missing $dep"; done
+[[ $(TERM=dumb "$toolchain/blood" --version) == "$version" ]] || infra "compiler changed"
+for f in package main public route forward; do
+    if [[ ! -f $tree/$f.blood || -L $tree/$f.blood ]]; then
+        echo "Missing required file $f.blood" >"$feedback" || exit 2
+        exit 1
+    fi
+done
+for f in "$tree"/*.blood; do
+    if [[ -L $f ]]; then
+        echo "Symlink not allowed: $f" >"$feedback" || exit 2
+        exit 1
+    fi
+done
+tmp=$(mktemp -d) || exit 2
+trap 'rm -rf "$tmp"' EXIT
+oracle > "$tmp/accept.py"
+cat >"$tmp/check" <<'END_CHECK'
+set -eu
+ulimit -t 150
+ulimit -f 65536
+mkdir /tmp/case
+cd /tmp/case
+cp /source/*.blood .
+run_lint() {
+    blood check || exit 10
+    blood --json lint >lint.json || { cat lint.json; exit 10; }
+    jq -e '.warnings == 0' lint.json >/dev/null || { cat lint.json; exit 10; }
+}
+run_tests_min() {
+    local min=$1
+    blood --json test >tests.json || { jq -r '.choices[]? | select(.observation.stop != "Complete") | [.name,.observation.detail] | join(" ")' tests.json; exit 10; }
+    jq -e --argjson min "$min" '.ok and .skipped == 0 and .refused == 0 and .executed >= $min' tests.json >/dev/null || {
+        echo "Expected all tests to pass with at least $min executed tests"
+        cat tests.json
+        exit 10
+    }
+}
+case "$1" in
+    build)
+        run_lint
+        blood build --release -o proxy || exit 10
+        exit 0
+        ;;
+    m2_routing_unit)
+        grep -q 'accepts_model' route.blood || { echo "route.blood missing accepts_model"; exit 10; }
+        grep -q 'accepts_path' route.blood || { echo "route.blood missing accepts_path"; exit 10; }
+        run_lint
+        run_tests_min 5
+        exit 0
+        ;;
+    m2_endpoints_unit)
+        [[ -f api.blood ]] || { echo "Missing api.blood"; exit 10; }
+        grep -q 'health_response' api.blood || { echo "api.blood missing health_response"; exit 10; }
+        grep -q 'models_response' api.blood || { echo "api.blood missing models_response"; exit 10; }
+        run_lint
+        run_tests_min 5
+        exit 0
+        ;;
+    m3_store_unit)
+        [[ -f store.blood ]] || { echo "Missing store.blood"; exit 10; }
+        run_lint
+        run_tests_min 7
+        exit 0
+        ;;
+    m3_rbac_unit)
+        [[ -f rbac.blood ]] || { echo "Missing rbac.blood"; exit 10; }
+        run_lint
+        run_tests_min 7
+        exit 0
+        ;;
+    m4_admin_unit)
+        [[ -f admin_ui.blood ]] || { echo "Missing admin_ui.blood"; exit 10; }
+        grep -q 'admin_html_response' admin_ui.blood || { echo "admin_ui.blood missing admin_html_response"; exit 10; }
+        run_lint
+        run_tests_min 9
+        exit 0
+        ;;
+    m5_config_unit)
+        [[ -f config.blood ]] || { echo "Missing config.blood"; exit 10; }
+        grep -q 'rewrite_model_field' config.blood || { echo "config.blood missing rewrite_model_field"; exit 10; }
+        run_lint
+        run_tests_min 19
+        exit 0
+        ;;
+    clean_poll)
+        if grep -q 'pub fn main' rbac.blood admin_ui.blood; then
+            echo "Remove leftover dummy main() from rbac.blood / admin_ui.blood"
+            exit 10
+        fi
+        if grep -q 'priv fn peer_ready' forward.blood; then
+            echo "Reuse a single std.sys.Poll per forward() connection instead of opening a new Poll per chunk in peer_ready"
+            exit 10
+        fi
+        grep -q 'std.sys.Poll.open' forward.blood || { echo "forward.blood must still use std.sys.Poll for idle RST cleanup"; exit 10; }
+        run_lint
+        blood build --release -o proxy || exit 10
+        exec /usr/bin/python3 -I -B /accept.py idle_rst
+        ;;
+    m6_store_kdf_unit)
+        grep -q 'argon2id' store.blood || { echo "store.blood must hash passwords with std.crypto.argon2id"; exit 10; }
+        grep -q 'expires_at' store.blood || { echo "store.blood Session must include expires_at field"; exit 10; }
+        run_lint
+        run_tests_min 22
+        exit 0
+        ;;
+    blood_025_clean)
+        [[ $(TERM=dumb blood --version) == "blood 0.0.25 "* ]] || { echo "Expected blood 0.0.25"; exit 10; }
+        rw=$(TERM=dumb blood rewrite --to 0.0.25 --from 0.0.21 --allow-dirty 2>&1 || true)
+        echo "$rw" | grep -q '0 files would change' || { echo "Pending blood rewrite --to 0.0.25 changes: $rw"; exit 10; }
+        for pass in namespace-semicolon explicit-visibility bare-match-variant leading-dot callable-type attribute-syntax; do
+            prw=$(TERM=dumb blood rewrite --pass "$pass" --allow-dirty 2>&1 || true)
+            echo "$prw" | grep -q '0 files would change' || { echo "Pending blood rewrite --pass $pass changes: $prw"; exit 10; }
+        done
+        blood check || exit 10
+        blood --json lint >lint.json || { cat lint.json; exit 10; }
+        jq -e '.count == 0 and .errors == 0 and .warnings == 0 and .advice == 0' lint.json >/dev/null || { cat lint.json; exit 10; }
+        run_tests_min 22
+        blood build --release -o proxy || exit 10
+        exit 0
+        ;;
+    m8_providers_unit)
+        [[ -f providers.blood ]] || { echo "Missing providers.blood"; exit 10; }
+        grep -q 'load_gateway_config' providers.blood || { echo "providers.blood missing load_gateway_config"; exit 10; }
+        blood check || exit 10
+        blood --json lint >lint.json || { cat lint.json; exit 10; }
+        jq -e '.errors == 0 and .warnings == 0' lint.json >/dev/null || { cat lint.json; exit 10; }
+        run_tests_min 24
+        exit 0
+        ;;
+    m9_usage_unit)
+        [[ -f usage.blood ]] || { echo "Missing usage.blood"; exit 10; }
+        grep -q 'extract_usage' usage.blood || { echo "usage.blood missing extract_usage"; exit 10; }
+        blood check || exit 10
+        blood --json lint >lint.json || { cat lint.json; exit 10; }
+        jq -e '.errors == 0 and .warnings == 0' lint.json >/dev/null || { cat lint.json; exit 10; }
+        run_tests_min 26
+        exit 0
+        ;;
+    m9_store_unit)
+        grep -q 'max_tokens' store.blood || { echo "store.blood missing max_tokens"; exit 10; }
+        grep -q 'rpm_limit' store.blood || { echo "store.blood missing rpm_limit"; exit 10; }
+        grep -q 'RequestLog' store.blood || { echo "store.blood missing RequestLog"; exit 10; }
+        blood check || exit 10
+        blood --json lint >lint.json || { cat lint.json; exit 10; }
+        jq -e '.errors == 0 and .warnings == 0' lint.json >/dev/null || { cat lint.json; exit 10; }
+        run_tests_min 25
+        exit 0
+        ;;
+    m10_lifecycle_unit)
+        grep -q 'disabled' store.blood || { echo "store.blood User missing disabled field"; exit 10; }
+        blood check || exit 10
+        blood --json lint >lint.json || { cat lint.json; exit 10; }
+        jq -e '.errors == 0 and .warnings == 0' lint.json >/dev/null || { cat lint.json; exit 10; }
+        run_tests_min 28
+        exit 0
+        ;;
+esac
+blood build --release -o proxy || exit 10
+if [[ $1 == route ]]; then
+    blood --json test >tests.json || { jq -r '.choices[]? | select(.observation.stop != "Complete") | [.name,.observation.detail] | join(" ")' tests.json; exit 10; }
+    jq -e '.ok and .skipped == 0 and .refused == 0 and .executed >= 3 and
+        (["mini_proxy.model names must match exactly","mini_proxy.reject a different method","mini_proxy.the configured model can use chat"] -
+           [.choices[] | select(.observation.stop == "Complete" and .observation.ran > 0) | .name]) == []' tests.json >/dev/null ||
+        { echo "Expected all public tests to run"; exit 10; }
+fi
+exec /usr/bin/python3 -I -B /accept.py "$1"
+END_CHECK
+code=0
+timeout -k 2 60 bwrap --die-with-parent --unshare-all --new-session --clearenv \
+    --setenv HOME /tmp --setenv PATH /blood:/usr/bin --setenv TERM dumb \
+    --setenv BLOOD_OFFLINE 1 --setenv BLOOD_NO_VERDICT_CACHE 1 \
+    --dev /dev --proc /proc --tmpfs /tmp \
+    --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/bin /bin \
+    --ro-bind "$toolchain" /blood --ro-bind "$tree" /source --ro-bind "$tmp/check" /check \
+    --ro-bind "$tmp/accept.py" /accept.py \
+    --chdir /tmp /bin/bash /check "$mode" </dev/null >"$tmp/log" 2>&1 || code=$?
+case $code in
+    124|137|152) echo "Gateway $mode check timed out" > "$feedback"; exit 1 ;;
+    0) exit 0 ;;
+    10) tail -c 2000 "$tmp/log" >"$feedback" || exit 2; exit 1 ;;
+    *) tail -c 1000 "$tmp/log" >&2; infra "sandbox or verifier failed ($code)" ;;
+esac

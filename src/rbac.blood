@@ -1,0 +1,64 @@
+namespace mini_proxy
+
+pub fn is_admin(role: str) -> bool {
+    role == "admin"
+}
+
+priv fn can_manage_team(user_role: str, is_member: bool) -> bool {
+    is_admin(user_role) || is_member
+}
+
+pub fn team_allows_model(allowed_models: Vec<str>, model: str) -> bool {
+    allowed_models.contains(model)
+}
+
+pub fn extract_bearer(header_block: str) -> Option<str> {
+    for line in header_block.split("\n") {
+        let .Ok(header) = try line.split_once(":") else { continue }
+        if !std.text.eq_ignore_ascii_case(header.before.trim(), "authorization") { continue }
+        let value = header.after.trim()
+        let parts = value.split_whitespace()
+        if parts.len() != 2 || !std.text.eq_ignore_ascii_case(parts[0], "bearer") { continue }
+        return .Some(parts[1].clone())
+    }
+    .None
+}
+
+pub fn request_method_and_path(request_line: str) -> Option<(str, str)> {
+    let parts = request_line.split(" ")
+    if parts.len() != 3 || parts[2] != "HTTP/1.1" || parts[0].is_empty() || parts[1].is_empty() {
+        return .None
+    }
+    .Some((parts[0].clone(), parts[1].clone()))
+}
+
+test "admins can manage other teams but nonmembers cannot" {
+    assert is_admin("admin")
+    assert !is_admin("member")
+    assert can_manage_team("admin", false)
+    assert can_manage_team("member", true)
+    assert !can_manage_team("member", false)
+}
+
+test "team model allowlists require an exact model name" {
+    let allowed: Vec<str> = ["alpha", "beta"]
+    assert team_allows_model(allowed, "alpha")
+    assert team_allows_model(allowed, "beta")
+    assert !team_allows_model(allowed, "alph")
+    assert !team_allows_model([], "alpha")
+}
+
+test "bearer extraction accepts case insensitive authorization headers" {
+    assert extract_bearer("Host: example\r\nAuthorization: Bearer abc123\r\nX-Test: yes") == .Some("abc123")
+    assert extract_bearer("authorization: bearer token") == .Some("token")
+    assert extract_bearer("Authorization: Basic abc123") == .None
+    assert extract_bearer("X-Authorization: Bearer abc123") == .None
+    assert extract_bearer("Authorization: Bearer") == .None
+}
+
+test "request parsing returns method and path only for HTTP 1.1" {
+    assert request_method_and_path("POST /v1/chat/completions HTTP/1.1") == .Some(("POST", "/v1/chat/completions"))
+    assert request_method_and_path("GET /v1/models HTTP/1.0") == .None
+    assert request_method_and_path("GET /v1/models HTTP/2") == .None
+    assert request_method_and_path("GET /v1/models") == .None
+}

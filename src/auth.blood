@@ -1,0 +1,708 @@
+namespace mini_proxy
+
+@derive(std.Json)
+pub struct CredentialsRequest {
+    pub email: str,
+    pub password: str,
+}
+
+@derive(std.Json)
+pub struct UserRequest {
+    pub email: str,
+    pub password: str,
+    pub role: str,
+}
+
+@derive(std.Json)
+pub struct TeamRequest {
+    pub name: str,
+    pub allowed_models: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct MemberRequest {
+    pub user_id: u64,
+    pub role: str,
+}
+
+@derive(std.Json)
+pub struct VirtualKeyRequest {
+    pub team_id: u64,
+    pub name: str,
+    pub max_requests: u64 = 0,
+}
+
+priv fn allocate_id(mut state: GatewayState) -> u64 {
+    let id = state.next_id
+    state.next_id += 1
+    id
+}
+
+priv struct AuditDetails {
+    actor: str,
+    action: str,
+    target: str,
+    detail: str,
+}
+
+priv fn add_audit(mut state: GatewayState, move audit: AuditDetails) {
+    let AuditDetails { actor, action, target, detail } = audit
+    let id = allocate_id(mut state)
+    state.audit_logs.push(AuditEntry {
+        id: id,
+        actor: actor,
+        action: action,
+        target: target,
+        detail: detail,
+    })
+}
+
+priv fn user_json(user: User) -> str {
+    let body = "{\"id\":"
+    body.push_u64(user.id)
+    body.push(",\"email\":")
+    body.push(std.json.encode(user.email.clone()))
+    body.push(",\"role\":")
+    body.push(std.json.encode(user.role.clone()))
+    body.push("}")
+    body
+}
+
+priv fn allowed_models_json(models: Vec<str>) -> str {
+    let body = "["
+    for i in 0..models.len() {
+        if i > 0 { body.push(",") }
+        body.push(std.json.encode(models[i].clone()))
+    }
+    body.push("]")
+    body
+}
+
+priv fn team_json(team: Team) -> str {
+    let body = "{\"id\":"
+    body.push_u64(team.id)
+    body.push(",\"name\":")
+    body.push(std.json.encode(team.name.clone()))
+    body.push(",\"allowed_models\":")
+    body.push(allowed_models_json(team.allowed_models))
+    body.push("}")
+    body
+}
+
+priv fn member_json(member: TeamMember) -> str {
+    let body = "{\"user_id\":"
+    body.push_u64(member.user_id)
+    body.push(",\"role\":")
+    body.push(std.json.encode(member.role.clone()))
+    body.push("}")
+    body
+}
+
+priv fn key_json(key: VirtualKey) -> str {
+    let body = "{\"id\":"
+    body.push_u64(key.id)
+    body.push(",\"team_id\":")
+    body.push_u64(key.team_id)
+    body.push(",\"name\":")
+    body.push(std.json.encode(key.name.clone()))
+    body.push(",\"revoked\":")
+    body.push(if key.revoked { "true" } else { "false" })
+    body.push("}")
+    body
+}
+
+priv fn audit_json(entry: AuditEntry) -> str {
+    let body = "{\"actor\":"
+    body.push(std.json.encode(entry.actor.clone()))
+    body.push(",\"action\":")
+    body.push(std.json.encode(entry.action.clone()))
+    body.push(",\"target\":")
+    body.push(std.json.encode(entry.target.clone()))
+    body.push(",\"detail\":")
+    body.push(std.json.encode(entry.detail.clone()))
+    body.push("}")
+    body
+}
+
+priv fn now_epoch_secs() -> u64
+    needs { std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    if now_ns <= 0 { 0 } else { (now_ns / 1000000000).to_u64() }
+}
+
+priv fn principal(state: GatewayState, token: str) -> Option<User>
+    needs { std.sys.Clock } {
+    let now_secs = now_epoch_secs()
+    for i in 0..state.sessions.len() {
+        if state.sessions[i].token == token && session_active(state.sessions[i], now_secs) {
+            for j in 0..state.users.len() {
+                if state.users[j].id == state.sessions[i].user_id {
+                    return .Some(state.users[j].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn team_has_member(team: Team, user_id: u64) -> bool {
+    for i in 0..team.members.len() {
+        if team.members[i].user_id == user_id { return true }
+    }
+    false
+}
+
+priv fn team_index(state: GatewayState, id: u64) -> Option<u64> {
+    for i in 0..state.teams.len() {
+        if state.teams[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn key_index(state: GatewayState, id: u64) -> Option<u64> {
+    for i in 0..state.keys.len() {
+        if state.keys[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn unauthorized() -> str {
+    json_error("401 Unauthorized", "unauthorized", "authentication required")
+}
+
+priv fn forbidden() -> str {
+    json_error("403 Forbidden", "forbidden", "insufficient role")
+}
+
+priv fn bootstrap(dir: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let request: CredentialsRequest = std.json.decode(body)?
+    let salt = random_hex(16)?
+    transact(dir, { mut state =>
+        if !state.users.is_empty() {
+            json_error("409 Conflict", "conflict", "bootstrap already completed")
+        } else {
+            let id = allocate_id(mut state)
+            let user = make_user(id, NewUser {
+                email: request.email.clone(),
+                password: request.password.clone(),
+                role: "admin",
+            }, salt)
+            let response = user_json(user)
+            state.users.push(user)
+            add_audit(mut state, AuditDetails {
+                actor: request.email.clone(),
+                action: "user.create",
+                target: request.email.clone(),
+                detail: "admin",
+            })
+            json_response("201 Created", response)
+        }
+    })?
+}
+
+priv fn login(dir: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let request: CredentialsRequest = std.json.decode(body)?
+    let token = random_hex(24)?
+    let expires_at = now_epoch_secs() + 86400u64
+    transact(dir, { mut state =>
+        let found: Option<u64> = .None
+        for i in 0..state.users.len() {
+            if state.users[i].email == request.email && verify_password(state.users[i], request.password) {
+                found = .Some(state.users[i].id)
+            }
+        }
+        if found is .Some(user_id) {
+            state.sessions.push(Session { token: token.clone(), user_id: user_id, expires_at: expires_at })
+            let response = "{\"token\":"
+            response.push(std.json.encode(token.clone()))
+            response.push("}")
+            json_response("200 OK", response)
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn logout(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let token = extract_bearer(header_block) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(_) {
+            let kept: Vec<Session> = []
+            for i in 0..state.sessions.len() {
+                if state.sessions[i].token != token {
+                    kept.push(state.sessions[i].clone())
+                }
+            }
+            state.sessions = kept
+            json_response("200 OK", "{\"ok\":true}")
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn me(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = extract_bearer(header_block) ?? ""
+    if principal(state, token) is .Some(user) {
+        json_response("200 OK", user_json(user))
+    } else {
+        unauthorized()
+    }
+}
+
+priv fn create_user(dir: str, header_block: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let request: UserRequest = std.json.decode(body)?
+    let token = extract_bearer(header_block) ?? ""
+    let salt = random_hex(16)?
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if !is_admin(actor.role) {
+                forbidden()
+            } else if !valid_role(request.role) {
+                json_error("400 Bad Request", "invalid_role", "role must be admin or member")
+            } else {
+                let duplicate = false
+                for i in 0..state.users.len() {
+                    if state.users[i].email == request.email { duplicate = true }
+                }
+                if duplicate {
+                    json_error("409 Conflict", "conflict", "user already exists")
+                } else {
+                    let id = allocate_id(mut state)
+                    let user = make_user(id, NewUser {
+                        email: request.email.clone(),
+                        password: request.password.clone(),
+                        role: request.role.clone(),
+                    }, salt)
+                    let response = user_json(user)
+                    state.users.push(user)
+                    add_audit(mut state, AuditDetails {
+                        actor: actor.email.clone(),
+                        action: "user.create",
+                        target: request.email.clone(),
+                        detail: request.role.clone(),
+                    })
+                    json_response("201 Created", response)
+                }
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn list_users(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = extract_bearer(header_block) ?? ""
+    if principal(state, token) is .Some(actor) {
+        if !is_admin(actor.role) { return forbidden() }
+        let body = "{\"users\":["
+        for i in 0..state.users.len() {
+            if i > 0 { body.push(",") }
+            body.push(user_json(state.users[i]))
+        }
+        body.push("]}")
+        json_response("200 OK", body)
+    } else {
+        unauthorized()
+    }
+}
+
+priv fn create_team(dir: str, header_block: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let request: TeamRequest = std.json.decode(body)?
+    let token = extract_bearer(header_block) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if !is_admin(actor.role) {
+                forbidden()
+            } else {
+                let id = allocate_id(mut state)
+                let team = Team {
+                    id: id,
+                    name: request.name.clone(),
+                    allowed_models: request.allowed_models.clone(),
+                    members: [],
+                }
+                let response = team_json(team)
+                state.teams.push(team)
+                add_audit(mut state, AuditDetails {
+                    actor: actor.email.clone(),
+                    action: "team.create",
+                    target: request.name.clone(),
+                    detail: request.name.clone(),
+                })
+                json_response("201 Created", response)
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn list_teams(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = extract_bearer(header_block) ?? ""
+    if principal(state, token) is .Some(actor) {
+        let admin = is_admin(actor.role)
+        let body = "{\"teams\":["
+        let first = true
+        for i in 0..state.teams.len() {
+            if admin || team_has_member(state.teams[i], actor.id) {
+                if !first { body.push(",") }
+                body.push(team_json(state.teams[i]))
+                first = false
+            }
+        }
+        body.push("]}")
+        json_response("200 OK", body)
+    } else {
+        unauthorized()
+    }
+}
+
+priv fn decimal(id: u64) -> str {
+    let text = ""
+    text.push_u64(id)
+    text
+}
+
+priv fn add_member(dir: str, header_block: str, body: str, team_id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let request: MemberRequest = std.json.decode(body)?
+    let token = extract_bearer(header_block) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if !is_admin(actor.role) {
+                forbidden()
+            } else if !valid_role(request.role) {
+                json_error("400 Bad Request", "invalid_role", "role must be admin or member")
+            } else if team_index(state, team_id) is .Some(team_at) {
+                let user_exists = false
+                for i in 0..state.users.len() {
+                    if state.users[i].id == request.user_id { user_exists = true }
+                }
+                if !user_exists {
+                    json_error("404 Not Found", "not_found", "user not found")
+                } else {
+                    let existing: Option<u64> = .None
+                    for i in 0..state.teams[team_at].members.len() {
+                        if state.teams[team_at].members[i].user_id == request.user_id {
+                            existing = .Some(i)
+                        }
+                    }
+                    if existing is .Some(member_at) {
+                        state.teams[team_at].members[member_at].role = request.role.clone()
+                        add_audit(mut state, AuditDetails {
+                            actor: actor.email.clone(),
+                            action: "team.member.update",
+                            target: decimal(request.user_id),
+                            detail: request.role.clone(),
+                        })
+                        json_response("200 OK", member_json(TeamMember { user_id: request.user_id, role: request.role.clone() }))
+                    } else {
+                        let member = TeamMember { user_id: request.user_id, role: request.role.clone() }
+                        let response = member_json(member)
+                        state.teams[team_at].members.push(member)
+                        add_audit(mut state, AuditDetails {
+                            actor: actor.email.clone(),
+                            action: "team.member.add",
+                            target: decimal(request.user_id),
+                            detail: request.role.clone(),
+                        })
+                        json_response("201 Created", response)
+                    }
+                }
+            } else {
+                json_error("404 Not Found", "not_found", "team not found")
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn create_key(dir: str, header_block: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let request: VirtualKeyRequest = std.json.decode(body)?
+    let token = extract_bearer(header_block) ?? ""
+    let secret = "vk_blood_"
+    secret.push(random_hex(24)?)
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if team_index(state, request.team_id) is .Some(team_at) {
+                if is_admin(actor.role) || team_has_member(state.teams[team_at], actor.id) {
+                    let id = allocate_id(mut state)
+                    let key = make_virtual_key(id, request.team_id, request.name, secret)
+                    key.max_requests = request.max_requests
+                    let response = "{\"id\":"
+                    response.push_u64(id)
+                    response.push(",\"team_id\":")
+                    response.push_u64(request.team_id)
+                    response.push(",\"name\":")
+                    response.push(std.json.encode(request.name.clone()))
+                    response.push(",\"key\":")
+                    response.push(std.json.encode(secret.clone()))
+                    response.push("}")
+                    state.keys.push(key)
+                    add_audit(mut state, AuditDetails {
+                        actor: actor.email.clone(),
+                        action: "key.create",
+                        target: decimal(id),
+                        detail: request.name.clone(),
+                    })
+                    json_response("201 Created", response)
+                } else {
+                    forbidden()
+                }
+            } else {
+                json_error("404 Not Found", "not_found", "team not found")
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn list_keys(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = extract_bearer(header_block) ?? ""
+    if principal(state, token) is .Some(actor) {
+        let body = "{\"keys\":["
+        let first = true
+        for i in 0..state.keys.len() {
+            let include = is_admin(actor.role)
+            if !include {
+                if team_index(state, state.keys[i].team_id) is .Some(team_at) {
+                    include = team_has_member(state.teams[team_at], actor.id)
+                }
+            }
+            if include {
+                if !first { body.push(",") }
+                body.push(key_json(state.keys[i]))
+                first = false
+            }
+        }
+        body.push("]}")
+        json_response("200 OK", body)
+    } else {
+        unauthorized()
+    }
+}
+
+priv fn usage_json(key: VirtualKey) -> str {
+    let body = "{\"key_id\":"
+    body.push_u64(key.id)
+    body.push(",\"team_id\":")
+    body.push_u64(key.team_id)
+    body.push(",\"requests\":")
+    body.push_u64(key.requests)
+    body.push(",\"max_requests\":")
+    body.push_u64(key.max_requests)
+    body.push("}")
+    body
+}
+
+priv fn list_usage(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = extract_bearer(header_block) ?? ""
+    if principal(state, token) is .Some(actor) {
+        let body = "{\"usage\":["
+        let first = true
+        for i in 0..state.keys.len() {
+            let include = is_admin(actor.role)
+            if !include {
+                if team_index(state, state.keys[i].team_id) is .Some(team_at) {
+                    include = team_has_member(state.teams[team_at], actor.id)
+                }
+            }
+            if include {
+                if !first { body.push(",") }
+                body.push(usage_json(state.keys[i]))
+                first = false
+            }
+        }
+        body.push("]}")
+        json_response("200 OK", body)
+    } else {
+        unauthorized()
+    }
+}
+
+priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let token = extract_bearer(header_block) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if key_index(state, key_id) is .Some(key_at) {
+                let allowed = is_admin(actor.role)
+                if !allowed {
+                    if team_index(state, state.keys[key_at].team_id) is .Some(team_at) {
+                        allowed = team_has_member(state.teams[team_at], actor.id)
+                    }
+                }
+                if !allowed {
+                    forbidden()
+                } else {
+                    state.keys[key_at].revoked = true
+                    let response = key_json(state.keys[key_at])
+                    add_audit(mut state, AuditDetails {
+                        actor: actor.email.clone(),
+                        action: "key.revoke",
+                        target: decimal(key_id),
+                        detail: state.keys[key_at].name.clone(),
+                    })
+                    json_response("200 OK", response)
+                }
+            } else {
+                json_error("404 Not Found", "not_found", "key not found")
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn list_audit(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = extract_bearer(header_block) ?? ""
+    if principal(state, token) is .Some(actor) {
+        if !is_admin(actor.role) { return forbidden() }
+        let body = "{\"logs\":["
+        for i in 0..state.audit_logs.len() {
+            if i > 0 { body.push(",") }
+            body.push(audit_json(state.audit_logs[i]))
+        }
+        body.push("]}")
+        json_response("200 OK", body)
+    } else {
+        unauthorized()
+    }
+}
+
+priv fn id_after(path: str, prefix: str) -> Option<u64> {
+    if !path.starts_with(prefix) { return .None }
+    let tail = path[prefix.len()..]
+    if tail.is_empty() || tail.contains("/") { return .None }
+    let id = std.num.parse_u64(tail) ?? 0
+    if id == 0 { .None } else { .Some(id) }
+}
+
+priv fn member_team_id(path: str) -> Option<u64> {
+    let prefix = "/api/teams/"
+    let suffix = "/members"
+    if !path.starts_with(prefix) || !path.ends_with(suffix) { return .None }
+    let end = path.len() - suffix.len()
+    if end <= prefix.len() { return .None }
+    let tail = path[prefix.len()..end]
+    if tail.contains("/") { return .None }
+    let id = std.num.parse_u64(tail) ?? 0
+    if id == 0 { .None } else { .Some(id) }
+}
+
+pub struct ManagementRequest {
+    pub request_line: str,
+    pub header_block: str,
+    pub body: str,
+}
+
+pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let ManagementRequest { request_line, header_block, body } = request
+    let .Some((method, path)) = request_method_and_path(request_line) else { return .None }
+    let response: Option<str> = try {
+        if method == "POST" && path == "/api/auth/bootstrap" {
+            .Some(bootstrap(dir, body)?)
+        } else if method == "POST" && path == "/api/auth/login" {
+            .Some(login(dir, body)?)
+        } else if method == "POST" && path == "/api/auth/logout" {
+            .Some(logout(dir, header_block)?)
+        } else if method == "GET" && path == "/api/auth/me" {
+            .Some(me(dir, header_block)?)
+        } else if method == "POST" && path == "/api/users" {
+            .Some(create_user(dir, header_block, body)?)
+        } else if method == "GET" && path == "/api/users" {
+            .Some(list_users(dir, header_block)?)
+        } else if method == "POST" && path == "/api/teams" {
+            .Some(create_team(dir, header_block, body)?)
+        } else if method == "GET" && path == "/api/teams" {
+            .Some(list_teams(dir, header_block)?)
+        } else if method == "POST" && path.starts_with("/api/teams/") && path.ends_with("/members") {
+            if member_team_id(path) is .Some(team_id) {
+                .Some(add_member(dir, header_block, body, team_id)?)
+            } else {
+                .Some(json_error("404 Not Found", "not_found", "team not found"))
+            }
+        } else if method == "POST" && path == "/api/virtual-keys" {
+            .Some(create_key(dir, header_block, body)?)
+        } else if method == "GET" && path == "/api/virtual-keys" {
+            .Some(list_keys(dir, header_block)?)
+        } else if method == "DELETE" && path.starts_with("/api/virtual-keys/") {
+            if id_after(path, "/api/virtual-keys/") is .Some(key_id) {
+                .Some(revoke_key(dir, header_block, key_id)?)
+            } else {
+                .Some(json_error("404 Not Found", "not_found", "key not found"))
+            }
+        } else if method == "GET" && path == "/api/governance/usage" {
+            .Some(list_usage(dir, header_block)?)
+        } else if method == "GET" && path == "/api/governance/audit-logs" {
+            .Some(list_audit(dir, header_block)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .Some(json_error("400 Bad Request", "invalid_json", "malformed JSON body")),
+        std.Malformed { .. } => .Some(json_error("400 Bad Request", "invalid_request", "malformed request")),
+        std.sys.IoError { .. } => .Some(json_error("500 Internal Server Error", "error", "state I/O failed")),
+        std.os.Errno { .. } => .Some(json_error("500 Internal Server Error", "error", "randomness failed"))
+    };
+    response
+}
+
+pub fn gateway_access(dir: str, header_block: str, model: str) -> u64
+    needs { std.sys.Fs } {
+    let token = extract_bearer(header_block) ?? ""
+    let access = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+            let state = read_state_file(dir)?
+            let result = 0u64
+            for i in 0..state.keys.len() {
+                if result == 0 && verify_secret(state.keys[i], token) {
+                    if team_index(state, state.keys[i].team_id) is .Some(team_at) {
+                        if team_allows_model(state.teams[team_at].allowed_models, model) {
+                            if state.keys[i].max_requests > 0 && state.keys[i].requests >= state.keys[i].max_requests {
+                                result = 3
+                            } else {
+                                state.keys[i].requests += 1
+                                write_state_file(dir, state)?
+                                result = 1
+                            }
+                        } else {
+                            result = 2
+                        }
+                    } else {
+                        result = 2
+                    }
+                }
+            }
+            result
+        })?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+        std.Malformed { .. } => return 0,
+        std.json.Bad { .. } => return 0
+    }
+    access
+}

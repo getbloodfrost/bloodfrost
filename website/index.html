@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood Gateway — Native OpenAI-Compatible LLM Gateway</title>
+<meta name="description" content="One native Blood binary for OpenAI-compatible LLM routing, streaming SSE, Argon2id accounts, team RBAC, virtual keys, budgets, and an embedded admin console.">
+<style>
+  :root {
+    --bg: #090b10;
+    --surface: #10141e;
+    --surface-2: #151b28;
+    --border: #222b3e;
+    --control-border: #62728e;
+    --text: #eef2f8;
+    --muted: #8b98b2;
+    --code-muted: #8b98b2;
+    --accent: #ef4444;
+    --primary: #cf3036;
+    --primary-hover: #b91c1c;
+    --focus: #93c5fd;
+    --accent-soft: rgba(239, 68, 68, 0.14);
+    --green: #22c55e;
+    --green-soft: rgba(34, 197, 94, 0.14);
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at 18% 0%, rgba(239, 68, 68, 0.12), transparent 44%), var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+  }
+  button { font-family: inherit; }
+  :where(a, button):focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 3px;
+  }
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    background: var(--primary);
+    color: #fff;
+    padding: 8px 14px;
+    border-radius: 8px;
+    font-weight: 600;
+    text-decoration: none;
+    z-index: 50;
+  }
+  .skip-link:focus { left: 12px; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding: 20px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 1.05rem;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--text);
+    text-decoration: none;
+  }
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--accent);
+    box-shadow: 0 0 10px rgba(239, 68, 68, 0.7);
+  }
+  nav { display: flex; flex-wrap: wrap; gap: 18px; font-size: 0.92rem; }
+  nav a { color: var(--muted); text-decoration: none; font-weight: 500; }
+  nav a:hover { color: var(--text); }
+
+  .hero { padding: 56px 0 48px; }
+  .hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 28px;
+    align-items: center;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    background: var(--accent-soft);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    margin-bottom: 18px;
+  }
+  h1 {
+    font-size: clamp(2rem, 4.4vw, 3.2rem);
+    line-height: 1.08;
+    letter-spacing: -0.035em;
+    margin: 0 0 16px;
+  }
+  .lead {
+    font-size: 1.08rem;
+    color: var(--muted);
+    max-width: 54ch;
+    margin: 0 0 26px;
+  }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 42px;
+    padding: 10px 18px;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 0.94rem;
+    text-decoration: none;
+    border: 1px solid var(--control-border);
+    color: var(--text);
+    background: var(--surface-2);
+    cursor: pointer;
+    transition: background .12s ease, border-color .12s ease;
+  }
+  .btn:hover { background: #1a2233; border-color: #8b98b2; }
+  .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .btn.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+  .btn.sm { min-height: 32px; padding: 4px 10px; font-size: 0.8rem; }
+
+  .code-shell {
+    min-width: 0;
+    background: #0c0f17;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 0.8rem;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .code-card {
+    margin: 0;
+    padding: 18px 20px;
+    white-space: pre;
+    overflow-x: auto;
+    line-height: 1.65;
+    tab-size: 2;
+    font-family: var(--mono);
+    font-size: 0.85rem;
+    color: #dbe5f5;
+  }
+  .code-card .dim { color: var(--code-muted); }
+
+  .flow {
+    margin-top: 32px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.3fr) auto minmax(0, 1fr);
+    gap: 12px;
+    align-items: center;
+  }
+  .flow-node {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .flow-node.center {
+    border-color: rgba(239, 68, 68, 0.45);
+    background: linear-gradient(180deg, rgba(239, 68, 68, 0.08), rgba(16, 20, 30, 0.9));
+  }
+  .flow-node strong { display: block; font-size: 0.92rem; margin-bottom: 3px; }
+  .flow-node span { display: block; font-size: 0.82rem; color: var(--muted); font-family: var(--mono); }
+  .flow-arrow { color: var(--muted); font-family: var(--mono); font-weight: 700; text-align: center; }
+
+  .notice {
+    margin: 28px 0 36px;
+    padding: 14px 18px;
+    border-radius: 10px;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    background: var(--amber-soft);
+    color: #fde68a;
+    font-size: 0.88rem;
+  }
+  .notice a { color: #fff; }
+
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+    gap: 14px;
+    margin: 0 0 56px;
+  }
+  .stat {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+  }
+  .stat strong {
+    display: block;
+    font-size: 1.35rem;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+  .stat span { color: var(--muted); font-size: 0.86rem; }
+
+  section { margin-bottom: 64px; }
+  h2 { font-size: 1.55rem; letter-spacing: -0.025em; margin: 0 0 18px; }
+  .section-lead { color: var(--muted); margin: -8px 0 22px; max-width: 64ch; font-size: 0.96rem; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+    gap: 16px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 1.02rem; }
+  .card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+  code { font-family: var(--mono); font-size: 0.86em; }
+
+  .table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; min-width: 620px; }
+  th, td { text-align: left; padding: 13px 16px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; background: rgba(255,255,255,0.02); }
+  tr:last-child td { border-bottom: none; }
+  .ok { color: #86efac; font-weight: 600; white-space: nowrap; }
+
+  .steps {
+    display: grid;
+    gap: 16px;
+  }
+  .step-title {
+    margin: 0 0 8px;
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .step-note {
+    margin: 8px 0 0;
+    font-size: 0.88rem;
+    color: var(--muted);
+  }
+
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 26px 0 44px;
+    color: var(--muted);
+    font-size: 0.88rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  footer a { color: var(--text); text-decoration: none; }
+  footer a:hover { text-decoration: underline; }
+  .footer-links { display: flex; flex-wrap: wrap; gap: 16px; }
+
+  @media (max-width: 860px) {
+    .hero-grid { grid-template-columns: 1fr; }
+    .flow { grid-template-columns: 1fr; }
+    .flow-arrow { transform: rotate(90deg); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; scroll-behavior: auto !important; }
+  }
+</style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="#"><span class="dot" aria-hidden="true"></span> Blood Gateway</a>
+      <nav aria-label="Primary navigation">
+        <a href="#features">Features</a>
+        <a href="#endpoints">API Endpoints</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="https://github.com/rodrigoehlers/blood-gateway">GitHub</a>
+      </nav>
+    </header>
+
+    <main id="main-content">
+      <section class="hero">
+        <div class="hero-grid">
+          <div>
+            <div class="pill">Apache-2.0 · Blood 0.0.25 · Single Native Binary</div>
+            <h1>One gateway for your LLM infrastructure.</h1>
+            <p class="lead">
+              Route OpenAI-compatible requests to your models, issue team-scoped <code>vk_blood_</code> keys, and enforce request budgets from a single native binary — no runtime or database required.
+            </p>
+            <div class="actions">
+              <a class="btn primary" href="#quickstart">Run locally</a>
+              <a class="btn" href="#endpoints">Explore the API</a>
+            </div>
+          </div>
+
+          <div class="code-shell">
+            <div class="code-bar">
+              <span>build &amp; launch</span>
+              <button class="btn sm" type="button" data-copy="hero-code">Copy</button>
+            </div>
+            <pre class="code-card"><code id="hero-code"><span class="dim"># Requires Blood 0.0.25</span>
+cd src
+blood build --release -o ../blood-gateway
+
+cd ..
+./blood-gateway \
+  --listen 127.0.0.1:8081 \
+  --upstream 127.0.0.1:8000 \
+  --models local/mistral=mistral-5-nano \
+  --state ~/.local/state/blood-gateway</code></pre>
+          </div>
+        </div>
+
+        <div class="flow" aria-label="Request flow diagram">
+          <div class="flow-node">
+            <strong>Any OpenAI Client</strong>
+            <span>Authorization: Bearer vk_blood_...</span>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">-&gt;</div>
+          <div class="flow-node center">
+            <strong>Blood Gateway (:8081)</strong>
+            <span>Argon2id RBAC · Budgets · Model Rewrite · SSE</span>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">-&gt;</div>
+          <div class="flow-node">
+            <strong>Upstream Inference</strong>
+            <span>vLLM / OpenAI-compatible backends</span>
+          </div>
+        </div>
+
+        <div class="notice">
+          <strong>Pre-alpha notice:</strong> Blood Gateway is built on Blood 0.0.25 (pre-alpha) whose standard-library cryptography is unaudited. Terminate TLS in a hardened reverse proxy and bind management APIs to loopback or a private mesh — see <a href="https://github.com/rodrigoehlers/blood-gateway/blob/main/SECURITY.md">SECURITY.md</a>.
+        </div>
+
+        <div class="stats">
+          <div class="stat"><strong>Single Binary</strong><span>Zero external runtime dependencies</span></div>
+          <div class="stat"><strong>16 MiB Limit</strong><span>Streaming chat &amp; embedding request bodies</span></div>
+          <div class="stat"><strong>Argon2id + RBAC</strong><span>Salted KDF, 24h TTL, strict team isolation</span></div>
+          <div class="stat"><strong>M7 Verified</strong><span>Clean-room suite &amp; 0 lint findings (Blood 0.0.25)</span></div>
+        </div>
+      </section>
+
+      <section id="features">
+        <h2>Engineered for real inference workloads</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>Incremental SSE &amp; Exact Framing</h3>
+            <p>Streams every upstream chunk immediately, handles exact Content-Length and chunked transfer encoding, and detects downstream disconnects promptly via a single reused poller.</p>
+          </div>
+          <div class="card">
+            <h3>Model Alias Rewriting</h3>
+            <p>Expose clean provider-prefixed names like <code>local/mistral</code> while rewriting only the top-level JSON <code>model</code> field for upstream vLLM engines.</p>
+          </div>
+          <div class="card">
+            <h3>Key-Prefix Coexistence</h3>
+            <p>Virtual keys use the <code>vk_blood_</code> prefix so any reverse proxy can route traffic side-by-side with existing gateways for zero-downtime migration.</p>
+          </div>
+          <div class="card">
+            <h3>Teams, RBAC &amp; Audit Trails</h3>
+            <p>Bootstrap administrators, isolate teams by allowed models, enforce cross-team key privacy, and record attributed admin actions durably across restarts.</p>
+          </div>
+          <div class="card">
+            <h3>Durable Local State</h3>
+            <p>Atomic file-locked JSON persistence with fsync durability — no external Postgres or Redis required to get started.</p>
+          </div>
+          <div class="card">
+            <h3>Embedded Admin Console</h3>
+            <p>Self-contained management console at <code>/admin</code> with zero external CDN requests, confirmation dialogs, and strict text-only DOM rendering.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="endpoints">
+        <h2>Supported API endpoints</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Capability</th><th scope="col">Endpoints</th><th scope="col">Status</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>OpenAI Proxy &amp; Streaming</td>
+                <td><code>POST /v1/chat/completions</code>, <code>POST /v1/embeddings</code>, <code>GET /v1/models</code>, <code>GET /health</code></td>
+                <td class="ok">Verified</td>
+              </tr>
+              <tr>
+                <td>Accounts &amp; Sessions</td>
+                <td><code>POST /api/auth/bootstrap</code>, <code>POST /api/auth/login</code>, <code>POST /api/auth/logout</code>, <code>GET /api/auth/me</code></td>
+                <td class="ok">Verified</td>
+              </tr>
+              <tr>
+                <td>Users, Teams &amp; Strict RBAC</td>
+                <td><code>POST/GET /api/users</code>, <code>POST/GET /api/teams</code>, <code>POST /api/teams/{id}/members</code></td>
+                <td class="ok">Verified</td>
+              </tr>
+              <tr>
+                <td>Virtual Keys &amp; Budgets</td>
+                <td><code>POST/GET /api/virtual-keys</code>, <code>DELETE /api/virtual-keys/{id}</code>, <code>429</code> request caps</td>
+                <td class="ok">Verified</td>
+              </tr>
+              <tr>
+                <td>Usage &amp; Audit Logs</td>
+                <td><code>GET /api/governance/usage</code>, <code>GET /api/governance/audit-logs</code>, <code>GET /admin</code></td>
+                <td class="ok">Verified</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="quickstart">
+        <h2>Quickstart</h2>
+        <p class="section-lead">
+          Build from source with <strong>Blood 0.0.25</strong>, point <code>--upstream</code> at your local (<code>127.0.0.1:8000</code>) or remote OpenAI-compatible engine, and bootstrap your first admin inside the embedded console.
+        </p>
+
+        <div class="steps">
+          <div class="card">
+            <h3 class="step-title">1. Clone, verify, and build the binary</h3>
+            <div class="code-shell">
+              <div class="code-bar">
+                <span>build</span>
+                <button class="btn sm" type="button" data-copy="qs-build">Copy</button>
+              </div>
+              <pre class="code-card"><code id="qs-build">git clone https://github.com/rodrigoehlers/blood-gateway.git
+cd blood-gateway/src
+blood check &amp;&amp; blood --json lint &amp;&amp; blood test
+blood build --release -o ../blood-gateway</code></pre>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="step-title">2. Start the gateway with durable state</h3>
+            <div class="code-shell">
+              <div class="code-bar">
+                <span>run</span>
+                <button class="btn sm" type="button" data-copy="qs-run">Copy</button>
+              </div>
+              <pre class="code-card"><code id="qs-run">cd ..
+./blood-gateway \
+  --listen 127.0.0.1:8081 \
+  --upstream 127.0.0.1:8000 \
+  --models local/mistral=mistral-5-nano \
+  --state ~/.local/state/blood-gateway</code></pre>
+            </div>
+            <p class="step-note">Replace <code>127.0.0.1:8000</code> with any reachable host:port serving an OpenAI-compatible API.</p>
+          </div>
+
+          <div class="card">
+            <h3 class="step-title">3. Bootstrap in the console and send your first request</h3>
+            <p class="step-note" style="margin-top:0;margin-bottom:12px;">
+              Open <code>http://127.0.0.1:8081/admin</code> in your browser, choose <strong>First-run setup</strong> to create your admin account with a strong password, create a team with an allowed model, and issue a <code>vk_blood_</code> key.
+            </p>
+            <div class="code-shell">
+              <div class="code-bar">
+                <span>first request</span>
+                <button class="btn sm" type="button" data-copy="qs-curl">Copy</button>
+              </div>
+              <pre class="code-card"><code id="qs-curl">curl -sS http://127.0.0.1:8081/v1/chat/completions \
+  -H 'Authorization: Bearer vk_blood_YOUR_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local/mistral","messages":[{"role":"user","content":"Hello"}]}'</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>Blood Gateway · Apache-2.0 License · Built natively in Blood 0.0.25</span>
+      <div class="footer-links">
+        <a href="https://github.com/rodrigoehlers/blood-gateway">Repository</a>
+        <a href="https://github.com/rodrigoehlers/blood-gateway/blob/main/LICENSE">License</a>
+        <a href="https://github.com/rodrigoehlers/blood-gateway/blob/main/CONTRIBUTING.md">Contributing</a>
+        <a href="https://github.com/rodrigoehlers/blood-gateway/blob/main/SECURITY.md">Security</a>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+  document.querySelectorAll("[data-copy]").forEach(btn => {
+    btn.onclick = async () => {
+      const target = document.getElementById(btn.dataset.copy);
+      if (!target) return;
+      const text = target.textContent;
+      const done = () => {
+        const prev = btn.textContent;
+        btn.textContent = "Copied";
+        setTimeout(() => { if (btn.textContent === "Copied") btn.textContent = prev; }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try { await navigator.clipboard.writeText(text); done(); return; } catch (_) {}
+      }
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { if (document.execCommand("copy")) done(); } catch (_) {}
+      document.body.removeChild(ta);
+    };
+  });
+  </script>
+</body>
+</html>
