@@ -1,3 +1,11 @@
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="website/assets/bloodfrost-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="website/assets/bloodfrost-logo-light.svg">
+    <img alt="Bloodfrost" src="website/assets/bloodfrost-logo-dark.svg" height="44">
+  </picture>
+</p>
+
 # Bloodfrost
 
 A clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** with streaming SSE, model alias rewriting, Argon2id accounts, teams & strict RBAC, `vk_blood_` virtual keys, request budgets, audit logs, and an embedded admin console.
