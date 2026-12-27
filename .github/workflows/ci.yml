@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  conventional-commits:
+    name: Conventional Commit Check
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Validate PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          title = os.environ["PR_TITLE"].strip()
+          pattern = r"^(feat|fix|docs|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: [a-z0-9].{1,70}[^.]$"
+          if not re.match(pattern, title):
+              print(f"ERROR: PR title does not follow Conventional Commits: {title!r}")
+              print("Expected: <type>(<optional-scope>): <lowercase imperative summary without trailing period>")
+              sys.exit(1)
+          print(f"OK: {title}")
+          PY
+
+  hygiene:
+    name: Repo & UI Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Python scripts compile
+        run: python3 -m py_compile milestones/prepare.py milestones/accept_suite.py parity/inventory.py
+      - name: Check admin_ui self-containment and security invariants
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          src = pathlib.Path("src/admin_ui.blood").read_text(encoding="utf-8")
+          for forbidden in ["http://", "https://", "innerHTML"]:
+              if forbidden in src:
+                  print(f"ERROR: forbidden token {forbidden!r} found in src/admin_ui.blood")
+                  sys.exit(1)
+          for required in ["resetSessionUI", "confirm-dialog", "Content-Length"]:
+              if required not in src:
+                  print(f"ERROR: required marker {required!r} missing from src/admin_ui.blood")
+                  sys.exit(1)
+          print("OK: admin_ui.blood hygiene checks passed")
+          PY
+      - name: Check website landing page uses semantic pre/code blocks
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          html = pathlib.Path("website/index.html").read_text(encoding="utf-8")
+          assert "<pre class=\"code-card\">" in html, "missing semantic <pre class=\"code-card\">"
+          assert "<main" in html, "missing <main> landmark"
+          assert not re.search(r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b", html), "private CGNAT IP leaked into website/index.html"
+          print("OK: website/index.html hygiene checks passed")
+          PY

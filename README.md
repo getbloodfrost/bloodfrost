@@ -1,0 +1,70 @@
+# Blood Gateway
+
+A clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** with streaming SSE, model alias rewriting, Argon2id accounts, teams & strict RBAC, `vk_blood_` virtual keys, request budgets, audit logs, and an embedded admin console.
+
+> **Pre-alpha security notice:** Blood Gateway is built on Blood 0.0.25, a pre-alpha toolchain whose standard-library cryptography (`std.crypto`) is unaudited. Terminate TLS in a hardened reverse proxy and bind management endpoints to loopback or a private mesh — see [SECURITY.md](SECURITY.md).
+
+## Features
+
+- **OpenAI-Compatible Streaming Proxy** — `POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /v1/models`, `GET /health` with incremental SSE streaming, exact HTTP/1.1 framing, 16 MiB request body limit, and prompt disconnect cleanup.
+- **Model Alias Rewriting** — Expose clean aliases (e.g. `local/mistral=mistral-5-nano`) and rewrite only the top-level JSON `model` field on upstream requests.
+- **Accounts, Teams & Strict RBAC** — Persistent file-locked state (`--state DIR`), salted Argon2id password hashing, constant-time secret verification, 24h session TTL, team-scoped keys and usage, and admin-only audit logs.
+- **Virtual Keys & Budgets** — `vk_blood_`-prefixed keys (friendly for side-by-side reverse-proxy routing) with per-team model allowlists, confirmation-gated revocation, and `429 Too Many Requests` budget caps.
+- **Embedded Admin Console** — Self-contained dark-mode console at `GET /admin` with zero external CDN requests, strict `.textContent` rendering, HTTP clipboard fallback, native `<dialog>` confirmations, and WCAG AA contrast.
+- **Open Source (Apache-2.0)** — Independently engineered in Blood with zero external runtime dependencies.
+
+## Quickstart
+
+Requires **Blood 0.0.25** (Linux x86_64 or macOS).
+
+```sh
+git clone https://github.com/rodrigoehlers/blood-gateway.git
+cd blood-gateway/src
+TERM=dumb blood check && TERM=dumb blood --json lint && TERM=dumb blood test
+blood build --release -o ../blood-gateway
+```
+
+Start the gateway pointing at a local or remote OpenAI-compatible inference engine (e.g. `vLLM` on `127.0.0.1:8000`):
+
+```sh
+cd ..
+./blood-gateway \
+  --listen 127.0.0.1:8081 \
+  --upstream 127.0.0.1:8000 \
+  --models local/mistral=mistral-5-nano \
+  --state ~/.local/state/blood-gateway
+```
+
+Open `http://127.0.0.1:8081/admin` in your browser, select **First-run setup** to bootstrap the initial administrator, create a team with an allowed model, and issue a `vk_blood_` virtual key. Then send your first request:
+
+```sh
+curl -sS http://127.0.0.1:8081/v1/chat/completions \
+  -H 'Authorization: Bearer vk_blood_YOUR_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local/mistral","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+## Supported API Endpoints
+
+| Group | Endpoints |
+|---|---|
+| Gateway | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings` |
+| Auth | `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
+| Governance | `POST/GET /api/users`, `POST/GET /api/teams`, `POST /api/teams/{id}/members`, `POST/GET /api/virtual-keys`, `DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/audit-logs` |
+| Console | `GET /admin`, `GET /` |
+
+## Project Layout
+
+- `src/` — Blood 0.0.25 gateway source & unit tests
+- `website/` — Self-contained static landing page (`website/index.html`)
+- `milestones/` — Black-box Linux/Bubblewrap acceptance suite & milestone specifications
+- `parity/` — Read-only OpenAPI compatibility inventory scanner
+- `AGENTS.md` — Engineering, security, and Conventional Commits guidelines
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). All commits and pull request titles follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/).
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).
