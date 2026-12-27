@@ -1,18 +1,61 @@
 name: Feature Request
-description: Propose a new OpenAI/gateway capability or governance feature
+description: Propose a gateway, governance, or compatibility change with a concrete use case
+title: "[feat]: "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before filing. Describe the workflow you cannot complete today.
+        Pull requests are restricted to repository maintainers and invited collaborators; land the idea here first.
+  - type: input
+    id: blood_version
+    attributes:
+      label: Blood version (optional)
+      description: Output of `TERM=dumb blood --version`, if you are already building Bloodfrost from source.
+      placeholder: "blood 0.0.25"
+    validations:
+      required: false
+  - type: input
+    id: bloodfrost_ref
+    attributes:
+      label: Bloodfrost revision (optional)
+      description: Git commit SHA, release tag, or `main` plus the date you evaluated, if applicable.
+      placeholder: "72c6e53 or v0.1.0"
+    validations:
+      required: false
   - type: textarea
     id: problem
     attributes:
       label: Problem or use case
-      description: What workflow or endpoint compatibility gap does this solve?
+      description: What workflow, OpenAI-compatible endpoint, or governance gap is blocked today? Include who is affected.
     validations:
       required: true
+      min_length: 40
   - type: textarea
     id: proposal
     attributes:
       label: Proposed behavior
-      description: Endpoints, CLI/config schema, and acceptance criteria.
+      description: Endpoints, CLI or config schema, and acceptance criteria a maintainer could verify.
     validations:
       required: true
+      min_length: 40
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you already tried, including reverse-proxy or client-side options.
+    validations:
+      required: true
+      min_length: 20
+  - type: checkboxes
+    id: acknowledgements
+    attributes:
+      label: Acknowledgements
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: This request is scoped to Bloodfrost and does not copy a third-party gateway implementation.
+          required: true
+        - label: I understand Bloodfrost is issues-first and that pull requests are restricted to maintainers and invited collaborators.
+          required: true
