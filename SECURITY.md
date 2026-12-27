@@ -6,4 +6,4 @@ Bloodfrost is built on Blood 0.0.25, a pre-alpha toolchain whose standard-librar
 
 ## Reporting a Vulnerability
 
-Please report security issues privately to the repository maintainers before opening a public issue. Include reproduction steps, affected endpoints, and expected vs. actual behavior.
+Please report security issues privately to [security@bloodfrost.ai](mailto:security@bloodfrost.ai) before opening a public issue. Include reproduction steps, affected endpoints, and expected vs. actual behavior.
