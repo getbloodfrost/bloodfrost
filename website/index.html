@@ -528,7 +528,7 @@
             <div class="pill">Apache-2.0 · Blood 0.0.25 · Single Native Binary</div>
             <h1>One gateway for your LLM infrastructure.</h1>
             <p class="lead">
-              Route OpenAI-compatible requests to your models, issue team-scoped <code>vk_blood_</code> keys, and enforce request budgets from a single native binary — no runtime or database required.
+              Route OpenAI-compatible requests to your models, issue team-scoped <code>bfrost_</code> keys, and enforce request budgets from a single native binary — no runtime or database required.
             </p>
             <div class="actions">
               <a class="btn primary" href="#quickstart">Run locally</a>
@@ -557,7 +557,7 @@ cd ..
         <div class="flow" aria-label="Request flow diagram">
           <div class="flow-node">
             <strong>Any OpenAI Client</strong>
-            <span>Authorization: Bearer vk_blood_...</span>
+            <span>Authorization: Bearer bfrost_...</span>
           </div>
           <div class="flow-arrow" aria-hidden="true">-&gt;</div>
           <div class="flow-node center">
@@ -594,7 +594,7 @@ cd ..
                 <div class="cp-kpi"><span>Requests</span><strong>18,420</strong></div>
               </div>
               <div class="cp-row">
-                <span><strong>fx-workstation</strong> · <code>vk_blood_••••••••</code></span>
+                <span><strong>fx-workstation</strong> · <code>bfrost_••••••••</code></span>
                 <span><span class="cp-pill frost">local/mistral</span> <span class="cp-pill">Active</span></span>
               </div>
             </div>
@@ -626,7 +626,7 @@ cd ..
           </div>
           <div class="card">
             <h3>Key-Prefix Coexistence</h3>
-            <p>Virtual keys use the <code>vk_blood_</code> prefix so any reverse proxy can route traffic side-by-side with existing gateways for zero-downtime migration.</p>
+            <p>Virtual keys use the <code>bfrost_</code> prefix so any reverse proxy can route traffic side-by-side with existing gateways for zero-downtime migration.</p>
           </div>
           <div class="card">
             <h3>Teams, RBAC &amp; Audit Trails</h3>
@@ -660,7 +660,7 @@ cd ..
               <li>Single native Blood binary — zero Postgres, Redis, or runtime overhead</li>
               <li>Free multi-user Argon2id accounts, teams &amp; strict RBAC</li>
               <li>OpenAI-compatible SSE streaming, failover &amp; model alias rewriting</li>
-              <li><code>vk_blood_</code> virtual keys, token accounting, RPM/budget caps &amp; embedded <code>/admin</code></li>
+              <li><code>bfrost_</code> virtual keys, token accounting, RPM/budget caps &amp; embedded <code>/admin</code></li>
               <li>Durable atomic file-locked state &amp; attributed admin audit logs</li>
             </ul>
             <div class="tier-foot">
@@ -842,7 +842,7 @@ blood build --release -o ../bloodfrost</code></pre>
           <div class="card">
             <h3 class="step-title">3. Bootstrap in the console and send your first request</h3>
             <p class="step-note" style="margin-top:0;margin-bottom:12px;">
-              Open <code>http://127.0.0.1:8081/admin</code> in your browser, choose <strong>First-run setup</strong> to create your admin account with a strong password, create a team with an allowed model, and issue a <code>vk_blood_</code> key.
+              Open <code>http://127.0.0.1:8081/admin</code> in your browser, choose <strong>First-run setup</strong> to create your admin account with a strong password, create a team with an allowed model, and issue a <code>bfrost_</code> key.
             </p>
             <div class="code-shell">
               <div class="code-bar">
@@ -850,7 +850,7 @@ blood build --release -o ../bloodfrost</code></pre>
                 <button class="btn sm" type="button" data-copy="qs-curl">Copy</button>
               </div>
               <pre class="code-card"><code id="qs-curl">curl -sS http://127.0.0.1:8081/v1/chat/completions \
-  -H 'Authorization: Bearer vk_blood_YOUR_KEY' \
+  -H 'Authorization: Bearer bfrost_YOUR_KEY' \
   -H 'Content-Type: application/json' \
   -d '{"model":"local/mistral","messages":[{"role":"user","content":"Hello"}]}'</code></pre>
             </div>

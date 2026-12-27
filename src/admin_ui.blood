@@ -195,7 +195,7 @@ pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: a
 </section>
 <section id="view-keys" class="view" aria-labelledby="keys-heading" hidden>
 <div class="section-heading"><h2 id="keys-heading">Virtual Keys</h2><button id="load-keys" type="button">Refresh keys</button></div>
-<div class="panel"><h3>Create virtual key</h3><form id="key-form">
+<div class="panel"><h3>Create virtual key</h3><p class="muted">New virtual keys use the <code>bfrost_</code> prefix.</p><form id="key-form">
 <div class="form-grid">
 <label for="key-team">Team ID <input id="key-team" type="number" min="1" step="1" required></label>
 <label for="key-name">Name <input id="key-name" required></label>
@@ -962,6 +962,7 @@ test "admin console includes hardened lifecycle and management endpoints" {
         "/api/users",
         "/v1/models",
         "/api/providers",
+        "bfrost_",
         "/api/governance/logs",
         "max_requests",
         "max_tokens",

@@ -91,7 +91,7 @@ test "bearer extraction accepts case insensitive authorization headers" {
 }
 
 test "gateway key extraction accepts x-bf-vk and falls back to bearer" {
-    assert extract_gateway_key("Host: example\r\nAuthorization: Bearer vk_blood_1") == .Some("vk_blood_1")
+    assert extract_gateway_key("Host: example\r\nAuthorization: Bearer bfrost_1") == .Some("bfrost_1")
     assert extract_gateway_key("Host: example\r\nx-bf-vk: sk-bf-123\r\n") == .Some("sk-bf-123")
     assert extract_gateway_key("X-BF-VK: sk-bf-upper") == .Some("sk-bf-upper")
     assert extract_gateway_key("Authorization: Bearer dummy\r\nx-bf-vk: sk-bf-real") == .Some("sk-bf-real")
