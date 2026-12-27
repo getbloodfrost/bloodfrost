@@ -94,17 +94,6 @@ python3 tools/extract_bifrost.py \
 
 ## Open-Core, Enterprise Plugins & Cloud
 
-<p align="center">
-  <img src="website/assets/bloodfrost-oss-logo-dark.svg#gh-dark-mode-only" alt="Bloodfrost OSS" height="56">
-  <img src="website/assets/bloodfrost-oss-logo-light.svg#gh-light-mode-only" alt="Bloodfrost OSS" height="56">
-  &emsp;&emsp;
-  <img src="website/assets/bloodfrost-enterprise-logo-dark.svg#gh-dark-mode-only" alt="Bloodfrost Enterprise" height="56">
-  <img src="website/assets/bloodfrost-enterprise-logo-light.svg#gh-light-mode-only" alt="Bloodfrost Enterprise" height="56">
-  &emsp;&emsp;
-  <img src="website/assets/bloodfrost-cloud-logo-dark.svg#gh-dark-mode-only" alt="Bloodfrost Cloud" height="56">
-  <img src="website/assets/bloodfrost-cloud-logo-light.svg#gh-light-mode-only" alt="Bloodfrost Cloud" height="56">
-</p>
-
 Bloodfrost follows a three-repository open-core model: **100% Apache-2.0** for the core gateway and governance console in this repository, commercial Enterprise plugins in private `getbloodfrost/bloodfrost-enterprise` built against [`src/plugin.blood`](src/plugin.blood), and EU-sovereign multi-tenant managed hosting in private `getbloodfrost/bloodfrost-cloud`.
 
 | Capability | Bloodfrost OSS (`Apache-2.0`) | Bloodfrost Enterprise (`Commercial`) |
