@@ -10,3 +10,6 @@ __pycache__/
 state/
 .vercel
 .env*
+web/node_modules/
+web/dist/
+

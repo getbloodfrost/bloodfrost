@@ -43,6 +43,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Verify web/ console typecheck, bundle, and embedded sync
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          git diff --exit-code ../src/admin_ui.blood
+
       - name: Check Python tools and scripts compile and pass tests
         run: |
           python3 -m py_compile scripts/integration_test.py tools/extract_bifrost.py tools/test_extract_bifrost.py
@@ -58,17 +71,32 @@ jobs:
               print("ERROR: could not extract embedded HTML body from src/admin_ui.blood")
               sys.exit(1)
           body = m.group(1)
-          for forbidden in ["http://", "https://", "innerHTML"]:
-              if forbidden in body:
-                  print(f"ERROR: forbidden token {forbidden!r} found in embedded admin HTML")
-                  sys.exit(1)
+          if re.search(r"<script[^>]+src=", body, re.I):
+              print("ERROR: external <script src=...> found in embedded admin HTML")
+              sys.exit(1)
+          if re.search(r'<link[^>]+href=["\']https?:', body, re.I):
+              print("ERROR: external <link href=http(s):...> found in embedded admin HTML")
+              sys.exit(1)
+          if re.search(r'@import\s+url\(["\']?https?:', body, re.I):
+              print("ERROR: external CSS @import URL found in embedded admin HTML")
+              sys.exit(1)
           for required in ["resetSessionUI", "confirm-dialog"]:
               if required not in body:
                   print(f"ERROR: required marker {required!r} missing from embedded admin HTML")
                   sys.exit(1)
+          # Source-level XSS & external URL audit across web/src and web/index.html
+          web_files = [pathlib.Path("web/index.html"), *sorted(pathlib.Path("web/src").rglob("*"))]
+          for wf in web_files:
+              if not wf.is_file() or wf.suffix not in {".ts", ".tsx", ".css", ".html"}:
+                  continue
+              text = wf.read_text(encoding="utf-8")
+              for forbidden in ["dangerouslySetInnerHTML", "innerHTML", "outerHTML", "insertAdjacentHTML", "http://", "https://"]:
+                  if forbidden in text:
+                      print(f"ERROR: forbidden token {forbidden!r} found in {wf}")
+                      sys.exit(1)
           assert "Content-Length" in src, "missing Content-Length framing in admin_ui.blood"
           assert "pub fn main" not in src, "unexpected dummy pub fn main in src/admin_ui.blood"
-          print("OK: admin_ui.blood hygiene checks passed")
+          print("OK: admin_ui.blood and web/src hygiene checks passed")
           PY
 
       - name: Check transport and module architecture invariants

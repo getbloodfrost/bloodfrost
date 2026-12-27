@@ -383,20 +383,29 @@ pub fn register_plugin(mut pipeline: PluginPipeline, move plugin: Plugin) -> Reg
 /// Returns true for core Apache-2.0 gateway and local auth paths that `custom_routes`
 /// plugins are not permitted to hijack.
 pub fn is_reserved_oss_route(path: str) -> bool {
-    path == "/"
-        || path == "/admin"
-        || path == "/health"
-        || path == "/metrics"
-        || path == "/v1/models"
-        || path == "/v1/chat/completions"
-        || path == "/v1/embeddings"
-        || path == "/v1/messages"
-        || path == "/api/providers"
-        || path == "/api/auth/bootstrap"
-        || path == "/api/auth/login"
-        || path == "/api/auth/logout"
-        || path == "/api/auth/me"
-        || path == "/api/auth/change-password"
+    let question = path.find("?") ?? path.len()
+    let clean = if question == path.len() { path.clone() } else { path[0..question].clone() }
+    clean == "/"
+        || clean == "/admin"
+        || clean == "/health"
+        || clean == "/metrics"
+        || clean == "/v1/models"
+        || clean == "/v1/chat/completions"
+        || clean == "/v1/embeddings"
+        || clean == "/v1/messages"
+        || clean == "/api/providers"
+        || clean == "/api/auth/bootstrap"
+        || clean == "/api/auth/login"
+        || clean == "/api/auth/logout"
+        || clean == "/api/auth/me"
+        || clean == "/api/auth/change-password"
+        || clean == "/api/auth/status"
+        || clean == "/api/auth/invite"
+        || clean == "/api/auth/accept-invite"
+        || clean == "/api/auth/signup"
+        || clean == "/api/invitations"
+        || clean.starts_with("/api/invitations/")
+        || clean.starts_with("/invite/")
 }
 
 /// Formats a plugin `HookRejection` as a framed HTTP/1.1 JSON error response.
@@ -1026,6 +1035,13 @@ test "on_audit collects exports and custom_routes protects reserved OSS paths" {
     assert is_reserved_oss_route("/api/providers")
     assert is_reserved_oss_route("/api/auth/login")
     assert is_reserved_oss_route("/api/auth/change-password")
+    assert is_reserved_oss_route("/api/auth/status")
+    assert is_reserved_oss_route("/api/auth/invite?token=abc")
+    assert is_reserved_oss_route("/api/auth/accept-invite")
+    assert is_reserved_oss_route("/api/auth/signup")
+    assert is_reserved_oss_route("/api/invitations")
+    assert is_reserved_oss_route("/api/invitations/12")
+    assert is_reserved_oss_route("/invite/abc?from=admin")
     assert !is_reserved_oss_route("/api/enterprise/license")
     assert !is_reserved_oss_route("/scim/v2/Users")
 

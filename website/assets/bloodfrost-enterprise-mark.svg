@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Bloodfrost Enterprise">
+  <path fill="#ef4444" d="M32 2 58 13 57 20H26L39 36 23 56 15 50 9 39 6 13Z"/>
+  <path fill="#cf3036" d="M6 13 26 20 39 36 23 56 15 50 9 39Z"/>
+  <path fill="#a81f32" d="M26 20 39 36 23 56Z"/>
+  <path fill="#93c5fd" d="M38 25H56.5L55 39 49 50 32 63 28 60 47 36Z"/>
+  <path fill="#cbd5e1" d="M38 25H56.5L47 36Z"/>
+  <path fill="#64748b" d="M47 36 49 50 32 63 28 60Z"/>
+  <path fill="#334155" d="M47 36 32 63 28 60Z"/>
+</svg>

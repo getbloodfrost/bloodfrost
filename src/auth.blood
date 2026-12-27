@@ -7,6 +7,72 @@ pub struct CredentialsRequest {
 }
 
 @derive(std.Json)
+pub struct InvitationCreateRequest {
+    pub email: str,
+    pub role: str = "member",
+    pub team_ids: Vec<u64> = [],
+    pub expires_in_hours: u64 = 72,
+}
+
+@derive(std.Json)
+pub struct AcceptInviteRequest {
+    pub token: str,
+    pub password: str,
+}
+
+priv fn split_path_query(path: str) -> (str, str) {
+    let question = path.find("?") ?? path.len()
+    if question == path.len() {
+        (path.clone(), "")
+    } else {
+        (path[0..question].clone(), path[question + 1..].clone())
+    }
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10u8)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn percent_decode(value: str) -> Option<str> {
+    let decoded = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < value.len() {
+        if value.byte(i) == '%' {
+            if i + 2 >= value.len() { return .None }
+            let .Some(high) = hex_value(value.byte(i + 1)) else { return .None }
+            let .Some(low) = hex_value(value.byte(i + 2)) else { return .None }
+            decoded.push_byte(high * 16u8 + low)
+            i += 3u64
+        } else {
+            decoded.push_byte(value.byte(i))
+            i += 1u64
+        }
+    }
+    let text = decoded.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn query_param(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        let .Ok(field) = try pair.split_once("=") else { continue }
+        if percent_decode(field.before) is .Some(key) {
+            if key == name { return percent_decode(field.after) }
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
 pub struct PasswordRequest {
     pub current_password: str,
     pub new_password: str,
@@ -179,6 +245,136 @@ priv fn now_epoch_secs() -> u64
     if now_ns <= 0 { 0 } else { (now_ns / 1000000000).to_u64() }
 }
 
+priv fn u64_ids_json(ids: Vec<u64>) -> str {
+    let body = "["
+    for i in 0..ids.len() {
+        if i > 0 { body.push(",") }
+        body.push_u64(ids[i])
+    }
+    body.push("]")
+    body
+}
+
+priv fn invitation_team_names_json(state: GatewayState, ids: Vec<u64>) -> str {
+    let body = "["
+    let first = true
+    for id in ids {
+        if team_index(state, id) is .Some(team_at) {
+            if !first { body.push(",") }
+            body.push(std.json.encode(state.teams[team_at].name.clone()))
+            first = false
+        }
+    }
+    body.push("]")
+    body
+}
+
+priv fn invitation_status(inv: Invitation, now_secs: u64) -> str {
+    if inv.revoked { return "revoked" }
+    if inv.accepted_at > 0 { return "accepted" }
+    if inv.expires_at > 0 && now_secs >= inv.expires_at { return "expired" }
+    "pending"
+}
+
+priv fn invitation_json(state: GatewayState, inv: Invitation, now_secs: u64, raw_token: str) -> str {
+    let body = "{\"id\":"
+    body.push_u64(inv.id)
+    body.push(",\"email\":")
+    body.push(std.json.encode(inv.email.clone()))
+    body.push(",\"role\":")
+    body.push(std.json.encode(inv.role.clone()))
+    body.push(",\"team_ids\":")
+    body.push(u64_ids_json(inv.team_ids))
+    body.push(",\"team_names\":")
+    body.push(invitation_team_names_json(state, inv.team_ids))
+    body.push(",\"created_by\":")
+    body.push(std.json.encode(inv.created_by.clone()))
+    body.push(",\"created_at\":")
+    body.push_u64(inv.created_at)
+    body.push(",\"expires_at\":")
+    body.push_u64(inv.expires_at)
+    body.push(",\"accepted_at\":")
+    body.push_u64(inv.accepted_at)
+    body.push(",\"revoked\":")
+    body.push(if inv.revoked { "true" } else { "false" })
+    body.push(",\"status\":")
+    body.push(std.json.encode(invitation_status(inv, now_secs)))
+    if !raw_token.is_empty() {
+        body.push(",\"token\":")
+        body.push(std.json.encode(raw_token.clone()))
+        let invite_path = "/?invite="
+        invite_path.push(raw_token)
+        body.push(",\"invite_path\":")
+        body.push(std.json.encode(invite_path))
+    }
+    body.push("}")
+    body
+}
+
+priv fn invite_lookup_json(state: GatewayState, inv: Invitation) -> str {
+    let body = "{\"email\":"
+    body.push(std.json.encode(inv.email.clone()))
+    body.push(",\"role\":")
+    body.push(std.json.encode(inv.role.clone()))
+    body.push(",\"team_ids\":")
+    body.push(u64_ids_json(inv.team_ids))
+    body.push(",\"team_names\":")
+    body.push(invitation_team_names_json(state, inv.team_ids))
+    body.push(",\"expires_at\":")
+    body.push_u64(inv.expires_at)
+    body.push("}")
+    body
+}
+
+priv fn find_invitation(state: GatewayState, token: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..state.invitations.len() {
+        if verify_invitation_token(state.invitations[i].clone(), token) {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn invitation_team_ids(state: GatewayState, requested: Vec<u64>) -> Option<Vec<u64>> {
+    let normalized: Vec<u64> = []
+    for id in requested {
+        if team_index(state, id).is_none() { return .None }
+        if !normalized.contains(id) { normalized.push(id) }
+    }
+    .Some(normalized)
+}
+
+priv fn add_user_to_invitation_teams(mut state: GatewayState, user_id: u64, ids: Vec<u64>) {
+    for i in 0..state.teams.len() {
+        if ids.contains(state.teams[i].id) && !team_has_member(state.teams[i].clone(), user_id) {
+            state.teams[i].members.push(TeamMember { user_id: user_id, role: "member" })
+        }
+    }
+}
+
+priv fn selected_signup_team_ids(state: GatewayState, ids: Vec<u64>, name: str) -> Vec<u64> {
+    let selected: Vec<u64> = []
+    let trimmed_name = name.trim()
+    for i in 0..state.teams.len() {
+        let by_id = ids.contains(state.teams[i].id)
+        let by_name = !trimmed_name.is_empty() && state.teams[i].name == trimmed_name
+        if (by_id || by_name) && !selected.contains(state.teams[i].id) {
+            selected.push(state.teams[i].id)
+        }
+    }
+    selected
+}
+
+priv fn session_response_json(token: str, user: User) -> str {
+    let body = "{\"token\":"
+    body.push(std.json.encode(token))
+    body.push(",\"user\":")
+    body.push(user_json(user))
+    body.push("}")
+    body
+}
+
 priv fn principal(state: GatewayState, token: str) -> Option<User>
     needs { std.sys.Clock } {
     let now_secs = now_epoch_secs()
@@ -200,6 +396,10 @@ priv fn team_member_role(team: Team, user_id: u64) -> Option<str> {
         if team.members[i].user_id == user_id { return .Some(team.members[i].role.clone()) }
     }
     .None
+}
+
+priv fn team_has_member(team: Team, user_id: u64) -> bool {
+    team_member_role(team, user_id).is_some()
 }
 
 priv fn can_access_key(actor: User, state: GatewayState, key: VirtualKey) -> bool {
@@ -233,11 +433,13 @@ priv fn forbidden() -> str {
     json_error("403 Forbidden", "forbidden", "insufficient role")
 }
 
-priv fn auth_status(dir: str) -> str
+priv fn auth_status(dir: str, allow_signup: bool) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
     let body = "{\"bootstrapped\":"
     body.push(if !state.users.is_empty() { "true" } else { "false" })
+    body.push(",\"signup_enabled\":")
+    body.push(if allow_signup { "true" } else { "false" })
     body.push("}")
     json_response("200 OK", body)
 }
@@ -975,6 +1177,261 @@ priv fn list_audit(dir: str, header_block: str) -> str
     }
 }
 
+priv fn create_invitation(dir: str, header_block: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let request: InvitationCreateRequest = std.json.decode(body)?
+    let token = extract_bearer(header_block) ?? ""
+    let raw_token = "bfinv_"
+    raw_token.push(random_hex(24)?)
+    let email = request.email.trim()
+    let hours = if request.expires_in_hours == 0 {
+        72u64
+    } else if request.expires_in_hours > 8760u64 {
+        8760u64
+    } else {
+        request.expires_in_hours
+    }
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if !is_admin(actor.role) {
+                forbidden()
+            } else if email.is_empty() || !email.contains("@") {
+                json_error("400 Bad Request", "invalid_email", "email must contain @")
+            } else if !valid_role(request.role) {
+                json_error("400 Bad Request", "invalid_role", "role must be admin or member")
+            } else {
+                let duplicate = false
+                for i in 0..state.users.len() {
+                    if state.users[i].email == email { duplicate = true }
+                }
+                if duplicate {
+                    json_error("409 Conflict", "conflict", "user already exists")
+                } else if invitation_team_ids(state, request.team_ids.clone()) is .Some(team_ids) {
+                    let now_secs = now_epoch_secs()
+                    let id = allocate_id(mut state)
+                    let invitation = Invitation {
+                        id: id,
+                        email: email.clone(),
+                        role: request.role.clone(),
+                        team_ids: team_ids,
+                        token_hash: hash_secret(raw_token.clone(), decimal(id)),
+                        created_by: actor.email.clone(),
+                        created_at: now_secs,
+                        expires_at: now_secs + hours * 3600u64,
+                        accepted_at: 0,
+                        revoked: false,
+                    }
+                    state.invitations.push(invitation.clone())
+                    let response = invitation_json(state, invitation, now_secs, raw_token.clone())
+                    add_audit(mut state, AuditDetails {
+                        actor: actor.email.clone(),
+                        action: "invitation.create",
+                        target: email.clone(),
+                        detail: request.role.clone(),
+                    })
+                    json_response("201 Created", response)
+                } else {
+                    json_error("404 Not Found", "not_found", "team not found")
+                }
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn list_invitations(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = extract_bearer(header_block) ?? ""
+    if principal(state, token) is .Some(actor) {
+        if !is_admin(actor.role) { return forbidden() }
+        let now_secs = now_epoch_secs()
+        let body = "{\"invitations\":["
+        for i in 0..state.invitations.len() {
+            if i > 0 { body.push(",") }
+            body.push(invitation_json(state, state.invitations[i].clone(), now_secs, ""))
+        }
+        body.push("]}")
+        json_response("200 OK", body)
+    } else {
+        unauthorized()
+    }
+}
+
+priv fn revoke_invitation(dir: str, header_block: str, invitation_id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let token = extract_bearer(header_block) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if !is_admin(actor.role) {
+                forbidden()
+            } else {
+                let invitation_at: Option<u64> = .None
+                for i in 0..state.invitations.len() {
+                    if state.invitations[i].id == invitation_id { invitation_at = .Some(i) }
+                }
+                if invitation_at is .Some(at) {
+                    if state.invitations[at].accepted_at > 0 {
+                        json_error("409 Conflict", "conflict", "invitation already accepted")
+                    } else {
+                        state.invitations[at].revoked = true
+                        let now_secs = now_epoch_secs()
+                        let response = invitation_json(state, state.invitations[at].clone(), now_secs, "")
+                        add_audit(mut state, AuditDetails {
+                            actor: actor.email.clone(),
+                            action: "invitation.revoke",
+                            target: decimal(invitation_id),
+                            detail: "revoked",
+                        })
+                        json_response("200 OK", response)
+                    }
+                } else {
+                    json_error("404 Not Found", "not_found", "invitation not found")
+                }
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn get_invitation(dir: str, path: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let (_, query) = split_path_query(path)
+    let token = query_param(query, "token") ?? ""
+    if token.is_empty() {
+        return json_error("400 Bad Request", "invalid_token", "invitation token is required")
+    }
+    let state = load_state(dir)?
+    if find_invitation(state, token) is .Some(at) {
+        let invitation = state.invitations[at].clone()
+        let now_secs = now_epoch_secs()
+        if invitation.revoked {
+            json_error("410 Gone", "invite_revoked", "invitation has been revoked")
+        } else if invitation.accepted_at > 0 {
+            json_error("410 Gone", "invite_used", "invitation has already been used")
+        } else if invitation.expires_at > 0 && now_secs >= invitation.expires_at {
+            json_error("410 Gone", "invite_expired", "invitation has expired")
+        } else {
+            json_response("200 OK", invite_lookup_json(state, invitation))
+        }
+    } else {
+        json_error("404 Not Found", "invite_not_found", "invitation not found")
+    }
+}
+
+priv fn accept_invitation(dir: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let request: AcceptInviteRequest = std.json.decode(body)?
+    if request.token.is_empty() || request.password.len() < 8 {
+        return json_error("400 Bad Request", "invalid_invitation", "token and a password of at least 8 characters are required")
+    }
+    let salt = random_hex(16)?
+    let session_token = random_hex(24)?
+    transact(dir, { mut state =>
+        if find_invitation(state, request.token.clone()) is .Some(at) {
+            let invitation = state.invitations[at].clone()
+            let now_secs = now_epoch_secs()
+            if invitation.revoked {
+                json_error("410 Gone", "invite_revoked", "invitation has been revoked")
+            } else if invitation.accepted_at > 0 {
+                json_error("410 Gone", "invite_used", "invitation has already been used")
+            } else if invitation.expires_at > 0 && now_secs >= invitation.expires_at {
+                json_error("410 Gone", "invite_expired", "invitation has expired")
+            } else {
+                let duplicate = false
+                for i in 0..state.users.len() {
+                    if state.users[i].email == invitation.email { duplicate = true }
+                }
+                if duplicate {
+                    json_error("409 Conflict", "conflict", "user already exists")
+                } else {
+                    let user_id = allocate_id(mut state)
+                    let user = make_user(user_id, NewUser {
+                        email: invitation.email.clone(),
+                        password: request.password.clone(),
+                        role: invitation.role.clone(),
+                    }, salt.clone())
+                    state.users.push(user.clone())
+                    add_user_to_invitation_teams(mut state, user_id, invitation.team_ids)
+                    state.invitations[at].accepted_at = now_secs
+                    state.sessions.push(Session {
+                        token: session_token.clone(),
+                        user_id: user_id,
+                        expires_at: now_secs + 86400u64,
+                    })
+                    add_audit(mut state, AuditDetails {
+                        actor: invitation.email.clone(),
+                        action: "invitation.accept",
+                        target: invitation.email.clone(),
+                        detail: "accepted",
+                    })
+                    json_response("201 Created", session_response_json(session_token.clone(), user))
+                }
+            }
+        } else {
+            json_error("404 Not Found", "invite_not_found", "invitation not found")
+        }
+    })?
+}
+
+priv fn signup(
+    dir: str,
+    body: str,
+    allow_signup: bool,
+    default_signup_team_ids: Vec<u64>,
+    default_signup_team: str,
+) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    if !allow_signup {
+        return json_error("403 Forbidden", "signup_disabled", "self-serve signup is disabled")
+    }
+    let request: CredentialsRequest = std.json.decode(body)?
+    let email = request.email.trim()
+    if email.is_empty() || !email.contains("@") || request.password.len() < 8 {
+        return json_error("400 Bad Request", "invalid_signup", "valid email and a password of at least 8 characters are required")
+    }
+    let salt = random_hex(16)?
+    let session_token = random_hex(24)?
+    transact(dir, { mut state =>
+        if state.users.is_empty() {
+            json_error("409 Conflict", "not_bootstrapped", "bootstrap an administrator first")
+        } else {
+            let duplicate = false
+            for i in 0..state.users.len() {
+                if state.users[i].email == email { duplicate = true }
+            }
+            if duplicate {
+                json_error("409 Conflict", "conflict", "user already exists")
+            } else {
+                let user_id = allocate_id(mut state)
+                let user = make_user(user_id, NewUser {
+                    email: email.clone(),
+                    password: request.password.clone(),
+                    role: "member",
+                }, salt.clone())
+                let team_ids = selected_signup_team_ids(state, default_signup_team_ids.clone(), default_signup_team.clone())
+                state.users.push(user.clone())
+                add_user_to_invitation_teams(mut state, user_id, team_ids)
+                let now_secs = now_epoch_secs()
+                state.sessions.push(Session {
+                    token: session_token.clone(),
+                    user_id: user_id,
+                    expires_at: now_secs + 86400u64,
+                })
+                add_audit(mut state, AuditDetails {
+                    actor: email.clone(),
+                    action: "user.signup",
+                    target: email.clone(),
+                    detail: "member",
+                })
+                json_response("201 Created", session_response_json(session_token.clone(), user))
+            }
+        }
+    })?
+}
+
 priv fn id_after(path: str, prefix: str) -> Option<u64> {
     if !path.starts_with(prefix) { return .None }
     let tail = path[prefix.len()..]
@@ -1022,15 +1479,42 @@ pub struct ManagementRequest {
     pub request_line: str,
     pub header_block: str,
     pub body: str,
+    pub allow_signup: bool = false,
+    pub default_signup_team_ids: Vec<u64> = [],
+    pub default_signup_team: str = "",
 }
 
 pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let ManagementRequest { request_line, header_block, body } = request
-    let .Some((method, path)) = request_method_and_path(request_line) else { return .None }
+    let ManagementRequest {
+        request_line,
+        header_block,
+        body,
+        allow_signup,
+        default_signup_team_ids,
+        default_signup_team,
+    } = request
+    let .Some((method, raw_path)) = request_method_and_path(request_line) else { return .None }
+    let (path, _) = split_path_query(raw_path)
     let response: Option<str> = try {
         if method == "GET" && path == "/api/auth/status" {
-            .Some(auth_status(dir)?)
+            .Some(auth_status(dir, allow_signup)?)
+        } else if method == "GET" && path == "/api/auth/invite" {
+            .Some(get_invitation(dir, raw_path)?)
+        } else if method == "POST" && path == "/api/auth/accept-invite" {
+            .Some(accept_invitation(dir, body)?)
+        } else if method == "POST" && path == "/api/auth/signup" {
+            .Some(signup(dir, body, allow_signup, default_signup_team_ids, default_signup_team)?)
+        } else if method == "POST" && path == "/api/invitations" {
+            .Some(create_invitation(dir, header_block, body)?)
+        } else if method == "GET" && path == "/api/invitations" {
+            .Some(list_invitations(dir, header_block)?)
+        } else if method == "DELETE" && path.starts_with("/api/invitations/") {
+            if id_after(path, "/api/invitations/") is .Some(invitation_id) {
+                .Some(revoke_invitation(dir, header_block, invitation_id)?)
+            } else {
+                .Some(json_error("404 Not Found", "not_found", "invitation not found"))
+            }
         } else if method == "POST" && path == "/api/auth/bootstrap" {
             .Some(bootstrap(dir, body)?)
         } else if method == "POST" && path == "/api/auth/login" {
@@ -1455,4 +1939,277 @@ test "team model updates member removal and auth status work end to end" {
             assert del_again.starts_with("HTTP/1.1 404 Not Found")
         })?
     }
+}
+
+test "invitation lifecycle hides secrets accepts users and isolates keys" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_invitation_lifecycle", { dir =>
+            let state = GatewayState {
+                users: [User {
+                    id: 1,
+                    email: "admin@example.test",
+                    password_salt: "salt",
+                    password_hash: "hash",
+                    role: "admin",
+                }],
+                sessions: [Session { token: "admin-token", user_id: 1 }],
+                teams: [
+                    Team { id: 10, name: "alpha", allowed_models: ["model"], members: [] },
+                    Team { id: 11, name: "beta", allowed_models: ["model"], members: [] },
+                ],
+                keys: [],
+                audit_logs: [],
+                next_id: 100,
+            }
+            save_state(dir, state)?
+            let admin_header = "Authorization: Bearer admin-token\r\n"
+            let created = create_invitation(dir, admin_header, "{\"email\":\"invited@example.test\",\"role\":\"member\",\"team_ids\":[10,11,10]}")?
+            assert created.starts_with("HTTP/1.1 201 Created")
+            assert created.contains("\"status\":\"pending\"")
+            assert created.contains("\"invite_path\":\"/?invite=bfinv_")
+            let created_doc = std.json.Doc.parse(created.split("\r\n\r\n")[1].clone())?
+            let .Some(token_value) = created_doc.root().get("token") else { assert false; return }
+            let .Some(invite_token) = token_value.as_str() else { assert false; return }
+            let .Some(id_value) = created_doc.root().get("id") else { assert false; return }
+            let .Some(invite_id) = id_value.as_u64() else { assert false; return }
+
+            let listed = list_invitations(dir, admin_header)?
+            assert listed.starts_with("HTTP/1.1 200 OK")
+            assert listed.contains("\"team_names\":[\"alpha\",\"beta\"]")
+            assert !listed.contains("\"token\":")
+            assert !listed.contains("token_hash")
+
+            let lookup = get_invitation(dir, "/api/auth/invite?token=$invite_token")?
+            assert lookup.starts_with("HTTP/1.1 200 OK")
+            assert lookup.contains("\"email\":\"invited@example.test\"")
+            assert lookup.contains("\"role\":\"member\"")
+            assert lookup.contains("\"team_names\":[\"alpha\",\"beta\"]")
+
+            let accepted = accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"invitedpass123\"}")?
+            assert accepted.starts_with("HTTP/1.1 201 Created")
+            let accepted_doc = std.json.Doc.parse(accepted.split("\r\n\r\n")[1].clone())?
+            let .Some(session_value) = accepted_doc.root().get("token") else { assert false; return }
+            let .Some(session_token) = session_value.as_str() else { assert false; return }
+            let invited_header = "Authorization: Bearer $session_token\r\n"
+            let invited_state = load_state(dir)?
+            assert invited_state.users.len() == 2
+            assert invited_state.users[1].email == "invited@example.test"
+            assert invited_state.users[1].role == "member"
+            let invited_id = invited_state.users[1].id
+            assert team_has_member(invited_state.teams[0].clone(), invited_id)
+            assert team_has_member(invited_state.teams[1].clone(), invited_id)
+            assert invited_state.invitations[0].accepted_at > 0
+            assert invited_state.audit_logs[invited_state.audit_logs.len() - 1].action == "invitation.accept"
+
+            let admin_key = create_key(dir, admin_header, "{\"team_id\":10,\"name\":\"admin-key\"}")?
+            assert admin_key.starts_with("HTTP/1.1 201 Created")
+            let invited_key = create_key(dir, invited_header, "{\"team_id\":10,\"name\":\"invited-key\"}")?
+            assert invited_key.starts_with("HTTP/1.1 201 Created")
+            assert invited_key.contains("\"key\":\"bfrost_")
+            let invited_keys = list_keys(dir, invited_header)?
+            assert invited_keys.contains("invited-key")
+            assert !invited_keys.contains("admin-key")
+
+            let reused_lookup = get_invitation(dir, "/api/auth/invite?token=$invite_token")?
+            assert reused_lookup.starts_with("HTTP/1.1 410 Gone")
+            assert reused_lookup.contains("invite_used")
+            let reused_accept = accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"invitedpass123\"}")?
+            assert reused_accept.starts_with("HTTP/1.1 410 Gone")
+            assert revoke_invitation(dir, admin_header, invite_id)?.starts_with("HTTP/1.1 409 Conflict")
+        })?
+    }
+}
+
+test "invitation validation revocation expiration and admin authorization" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_invitation_guards", { dir =>
+            let state = GatewayState {
+                users: [
+                    User { id: 1, email: "admin@example.test", password_salt: "salt", password_hash: "hash", role: "admin" },
+                    User { id: 2, email: "member@example.test", password_salt: "salt", password_hash: "hash", role: "member" },
+                ],
+                sessions: [
+                    Session { token: "admin-token", user_id: 1 },
+                    Session { token: "member-token", user_id: 2 },
+                ],
+                teams: [Team { id: 10, name: "alpha", allowed_models: ["model"], members: [] }],
+                keys: [],
+                audit_logs: [],
+                next_id: 100,
+            }
+            save_state(dir, state)?
+            let admin_header = "Authorization: Bearer admin-token\r\n"
+            let member_header = "Authorization: Bearer member-token\r\n"
+            let valid_body = "{\"email\":\"new@example.test\",\"team_ids\":[10]}"
+
+            assert create_invitation(dir, admin_header, "{\"email\":\"bad\",\"team_ids\":[10]}")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert create_invitation(dir, admin_header, "{\"email\":\"new@example.test\",\"role\":\"owner\"}")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert create_invitation(dir, admin_header, "{\"email\":\"new@example.test\",\"team_ids\":[999]}")?.starts_with("HTTP/1.1 404 Not Found")
+            assert create_invitation(dir, admin_header, "{\"email\":\"admin@example.test\"}")?.starts_with("HTTP/1.1 409 Conflict")
+
+            let created = create_invitation(dir, admin_header, valid_body)?
+            let created_doc = std.json.Doc.parse(created.split("\r\n\r\n")[1].clone())?
+            let .Some(token_value) = created_doc.root().get("token") else { assert false; return }
+            let .Some(invite_token) = token_value.as_str() else { assert false; return }
+            let .Some(id_value) = created_doc.root().get("id") else { assert false; return }
+            let .Some(invite_id) = id_value.as_u64() else { assert false; return }
+
+            let denied_create = management_response(dir, ManagementRequest {
+                request_line: "POST /api/invitations HTTP/1.1",
+                header_block: member_header.clone(),
+                body: valid_body.clone(),
+            }) ?? ""
+            assert denied_create.starts_with("HTTP/1.1 403 Forbidden")
+            let denied_list = management_response(dir, ManagementRequest {
+                request_line: "GET /api/invitations HTTP/1.1",
+                header_block: member_header.clone(),
+                body: "",
+            }) ?? ""
+            assert denied_list.starts_with("HTTP/1.1 403 Forbidden")
+            let denied_delete = management_response(dir, ManagementRequest {
+                request_line: "DELETE /api/invitations/$invite_id HTTP/1.1",
+                header_block: member_header,
+                body: "",
+            }) ?? ""
+            assert denied_delete.starts_with("HTTP/1.1 403 Forbidden")
+            assert list_invitations(dir, "")?.starts_with("HTTP/1.1 401 Unauthorized")
+
+            let revoked = revoke_invitation(dir, admin_header, invite_id)?
+            assert revoked.starts_with("HTTP/1.1 200 OK")
+            assert revoked.contains("\"status\":\"revoked\"")
+            assert !revoked.contains("\"token\":")
+            assert !revoked.contains("token_hash")
+            let revoked_lookup = get_invitation(dir, "/api/auth/invite?token=$invite_token")?
+            assert revoked_lookup.starts_with("HTTP/1.1 410 Gone")
+            assert revoked_lookup.contains("invite_revoked")
+            assert accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"newpass123\"}")?.starts_with("HTTP/1.1 410 Gone")
+
+            let expired_created = create_invitation(dir, admin_header, "{\"email\":\"expired@example.test\"}")?
+            let expired_doc = std.json.Doc.parse(expired_created.split("\r\n\r\n")[1].clone())?
+            let .Some(expired_token_value) = expired_doc.root().get("token") else { assert false; return }
+            let .Some(expired_token) = expired_token_value.as_str() else { assert false; return }
+            update_state(dir, { mut state =>
+                state.invitations[1].expires_at = 1
+            })?
+            let expired_lookup = get_invitation(dir, "/api/auth/invite?token=$expired_token")?
+            assert expired_lookup.starts_with("HTTP/1.1 410 Gone")
+            assert expired_lookup.contains("invite_expired")
+            assert accept_invitation(dir, "{\"token\":\"$expired_token\",\"password\":\"newpass123\"}")?.starts_with("HTTP/1.1 410 Gone")
+
+            assert get_invitation(dir, "/api/auth/invite?token=unknown")?.starts_with("HTTP/1.1 404 Not Found")
+            assert accept_invitation(dir, "{\"token\":\"unknown\",\"password\":\"newpass123\"}")?.starts_with("HTTP/1.1 404 Not Found")
+            assert get_invitation(dir, "/api/auth/invite")?.starts_with("HTTP/1.1 400 Bad Request")
+        })?
+    }
+}
+
+test "auth status and optional self serve signup join configured teams" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_signup", { dir =>
+            save_state(dir, empty_state())?
+            let initial_status = management_response(dir, ManagementRequest {
+                request_line: "GET /api/auth/status HTTP/1.1",
+                header_block: "",
+                body: "",
+            }) ?? ""
+            assert initial_status.contains("\"bootstrapped\":false")
+            assert initial_status.contains("\"signup_enabled\":false")
+            let disabled = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/signup HTTP/1.1",
+                header_block: "",
+                body: "{\"email\":\"self@example.test\",\"password\":\"selfpass123\"}",
+            }) ?? ""
+            assert disabled.starts_with("HTTP/1.1 403 Forbidden")
+            assert disabled.contains("signup_disabled")
+            assert disabled.contains("self-serve signup is disabled")
+            let not_bootstrapped = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/signup HTTP/1.1",
+                header_block: "",
+                body: "{\"email\":\"self@example.test\",\"password\":\"selfpass123\"}",
+                allow_signup: true,
+            }) ?? ""
+            assert not_bootstrapped.starts_with("HTTP/1.1 409 Conflict")
+            assert not_bootstrapped.contains("not_bootstrapped")
+
+            let state = GatewayState {
+                users: [User {
+                    id: 1,
+                    email: "admin@example.test",
+                    password_salt: "salt",
+                    password_hash: "hash",
+                    role: "admin",
+                }],
+                sessions: [],
+                teams: [
+                    Team { id: 10, name: "alpha", allowed_models: ["model"], members: [] },
+                    Team { id: 11, name: "beta", allowed_models: ["model"], members: [] },
+                    Team { id: 12, name: "named", allowed_models: ["model"], members: [] },
+                    Team { id: 13, name: "other", allowed_models: ["model"], members: [] },
+                ],
+                keys: [],
+                audit_logs: [],
+                next_id: 100,
+            }
+            save_state(dir, state)?
+            let enabled_status = management_response(dir, ManagementRequest {
+                request_line: "GET /api/auth/status HTTP/1.1",
+                header_block: "",
+                body: "",
+                allow_signup: true,
+            }) ?? ""
+            assert enabled_status.contains("\"bootstrapped\":true")
+            assert enabled_status.contains("\"signup_enabled\":true")
+
+            let registered = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/signup HTTP/1.1",
+                header_block: "",
+                body: "{\"email\":\"self@example.test\",\"password\":\"selfpass123\"}",
+                allow_signup: true,
+                default_signup_team_ids: [10, 11, 10, 999],
+                default_signup_team: "named",
+            }) ?? ""
+            assert registered.starts_with("HTTP/1.1 201 Created")
+            assert registered.contains("\"role\":\"member\"")
+            let registered_doc = std.json.Doc.parse(registered.split("\r\n\r\n")[1].clone())?
+            let .Some(session_value) = registered_doc.root().get("token") else { assert false; return }
+            let .Some(session_token) = session_value.as_str() else { assert false; return }
+            assert !session_token.is_empty()
+            let registered_state = load_state(dir)?
+            assert registered_state.users.len() == 2
+            let user_id = registered_state.users[1].id
+            assert registered_state.users[1].role == "member"
+            assert team_has_member(registered_state.teams[0].clone(), user_id)
+            assert team_has_member(registered_state.teams[1].clone(), user_id)
+            assert team_has_member(registered_state.teams[2].clone(), user_id)
+            assert !team_has_member(registered_state.teams[3].clone(), user_id)
+            assert registered_state.sessions.len() == 1
+            assert registered_state.sessions[0].token == session_token
+            assert registered_state.sessions[0].expires_at > 0
+            assert registered_state.audit_logs[registered_state.audit_logs.len() - 1].action == "user.signup"
+
+            let duplicate = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/signup HTTP/1.1",
+                header_block: "",
+                body: "{\"email\":\"self@example.test\",\"password\":\"selfpass123\"}",
+                allow_signup: true,
+            }) ?? ""
+            assert duplicate.starts_with("HTTP/1.1 409 Conflict")
+            let invalid = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/signup HTTP/1.1",
+                header_block: "",
+                body: "{\"email\":\"bad\",\"password\":\"short\"}",
+                allow_signup: true,
+            }) ?? ""
+            assert invalid.starts_with("HTTP/1.1 400 Bad Request")
+        })?
+    }
+}
+
+test "invitation query parsing splits routes and decodes percent escapes" {
+    assert split_path_query("/api/auth/invite?token=abc") == ("/api/auth/invite", "token=abc")
+    assert split_path_query("/api/auth/invite") == ("/api/auth/invite", "")
+    assert query_param("token=a%62%66%69%6e%76%5F123", "token") == .Some("abfinv_123")
+    assert query_param("token=", "token") == .Some("")
+    assert query_param("other=abc", "token").is_none()
+    assert query_param("token=%ZZ", "token").is_none()
 }

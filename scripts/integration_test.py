@@ -40,7 +40,7 @@ def recv_until(sock: socket.socket, marker: bytes, max_bytes: int = 262144) -> b
     return buf
 
 
-def recv_all(sock: socket.socket, max_bytes: int = 524288) -> bytes:
+def recv_all(sock: socket.socket, max_bytes: int = 2097152) -> bytes:
     buf = b""
     while True:
         chunk = sock.recv(8192)
@@ -355,7 +355,7 @@ def test_auth_rbac_keys_budgets_rewrite_and_admin(binary: Path) -> None:
                 expect(acode == 200 and "text/html" in ahdrs.get("content-type", ""), f"bad /admin: {acode}")
                 expect(int(ahdrs.get("content-length", "-1")) == len(abody), "Content-Length mismatch on /admin")
                 atext = abody.decode("utf-8")
-                expect("http://" not in atext and "https://" not in atext and "innerHTML" not in atext, "unsafe admin HTML")
+                expect("<script src=" not in atext.lower() and 'href="http://' not in atext.lower() and 'href="https://' not in atext.lower(), "external asset tag found in admin HTML")
                 for endpoint in ("/api/auth/login", "/api/auth/change-password", "/api/virtual-keys", "/api/providers", "/api/governance/audit-logs"):
                     expect(endpoint in atext, f"admin console missing {endpoint}")
 
@@ -537,11 +537,160 @@ def test_multi_upstream_failover(binary: Path) -> None:
                         expect(recv_all(caller) == SSE_HEAD + SSE_CHUNK_1 + SSE_CHUNK_2, "failover SSE reply altered")
 
 
+def test_invitations_and_signup_flow(binary: Path) -> None:
+    with socket.socket() as up:
+        up.bind(LOCALHOST)
+        up.listen(16)
+        up.settimeout(TIMEOUT)
+        up_port = up.getsockname()[1]
+        host = f"127.0.0.1:{up_port}".encode()
+
+        with tempfile.TemporaryDirectory(prefix="bf-invite-state-") as state_dir:
+            args = [
+                "--upstream",
+                f"127.0.0.1:{up_port}",
+                "--models",
+                "chat-mini,chat-pro",
+                "--state",
+                state_dir,
+            ]
+            with start_gateway(binary, args) as (port, _):
+                # 1. SPA routes with query/invite path serve the embedded console
+                for ui_path in ("/", "/admin", "/?invite=bfinv_demo", "/invite/bfinv_demo"):
+                    ucode, uhdrs, ubody = http_raw(port, "GET", ui_path)
+                    expect(ucode == 200 and "text/html" in uhdrs.get("content-type", ""), f"bad UI route {ui_path}: {ucode}")
+                    expect(int(uhdrs.get("content-length", "-1")) == len(ubody), f"Content-Length mismatch on {ui_path}")
+
+                # 2. Auth status before and after bootstrap; signup disabled by default
+                cs0, _, st0 = http_json(port, "GET", "/api/auth/status")
+                expect(cs0 == 200 and st0 == {"bootstrapped": False, "signup_enabled": False}, f"unexpected pre-bootstrap status: {cs0} {st0!r}")
+                expect(http_json(port, "POST", "/api/auth/signup", {"email": "self@local", "password": "password123"})[0] == 403, "signup should be 403 when disabled")
+
+                expect(http_json(port, "POST", "/api/auth/bootstrap", {"email": "admin@local", "password": "admin-password-1"})[0] == 201, "bootstrap failed")
+                cs1, _, st1 = http_json(port, "GET", "/api/auth/status")
+                expect(cs1 == 200 and st1 == {"bootstrapped": True, "signup_enabled": False}, f"unexpected post-bootstrap status: {cs1} {st1!r}")
+                _, _, admin_login = http_json(port, "POST", "/api/auth/login", {"email": "admin@local", "password": "admin-password-1"})
+                ah = {"Authorization": f"Bearer {admin_login['token']}"}
+
+                # 3. Admin creates two teams and invites friend@local to both
+                _, _, team_1 = http_json(port, "POST", "/api/teams", {"name": "friends", "allowed_models": ["chat-mini"]}, ah)
+                _, _, team_2 = http_json(port, "POST", "/api/teams", {"name": "builders", "allowed_models": ["chat-pro"]}, ah)
+                ci, _, inv = http_json(
+                    port,
+                    "POST",
+                    "/api/invitations",
+                    {"email": "friend@local", "role": "member", "team_ids": [team_1["id"], team_2["id"]], "expires_in_hours": 48},
+                    ah,
+                )
+                expect(ci == 201 and str(inv.get("token", "")).startswith("bfinv_"), f"invite create failed: {ci} {inv!r}")
+                expect(inv.get("invite_path") == f"/?invite={inv['token']}", f"unexpected invite_path: {inv!r}")
+
+                # Raw invite token must never be persisted on disk or returned by GET /api/invitations
+                state_text = (Path(state_dir) / "state.json").read_text(encoding="utf-8")
+                expect(inv["token"] not in state_text, "raw invite token leaked to state.json")
+                cl_inv, _, listed = http_json(port, "GET", "/api/invitations", headers=ah)
+                expect(cl_inv == 200 and len(listed.get("invitations", [])) == 1, f"invite list failed: {cl_inv} {listed!r}")
+                expect("token" not in listed["invitations"][0] and "token_hash" not in listed["invitations"][0], "invite list exposed token/hash")
+
+                # 4. Safe unauthenticated lookup
+                cg, _, lookup = http_json(port, "GET", f"/api/auth/invite?token={inv['token']}")
+                expect(cg == 200 and lookup.get("email") == "friend@local" and lookup.get("team_names") == ["friends", "builders"], f"invite lookup failed: {cg} {lookup!r}")
+                expect(http_json(port, "GET", "/api/auth/invite?token=bfinv_unknown")[0] == 404, "unknown invite expected 404")
+
+                # 5. Friend accepts invite -> gets session immediately and joins both teams
+                ca, _, accepted = http_json(port, "POST", "/api/auth/accept-invite", {"token": inv["token"], "password": "friend-secure-pw"})
+                expect(ca == 201 and accepted.get("token") and accepted.get("user", {}).get("email") == "friend@local", f"accept-invite failed: {ca} {accepted!r}")
+                fh = {"Authorization": f"Bearer {accepted['token']}"}
+
+                # Reusing invite returns 410 Gone
+                expect(http_json(port, "GET", f"/api/auth/invite?token={inv['token']}")[0] == 410, "used invite lookup expected 410")
+                expect(http_json(port, "POST", "/api/auth/accept-invite", {"token": inv["token"], "password": "another-password"})[0] == 410, "used invite accept expected 410")
+
+                # 6. Friend sees both assigned teams, creates bfrost_ key, cannot access admin APIs, and is isolated from admin keys
+                _, _, f_teams = http_json(port, "GET", "/api/teams", headers=fh)
+                expect({t["name"] for t in f_teams["teams"]} == {"friends", "builders"}, f"friend teams mismatch: {f_teams!r}")
+                expect(http_json(port, "GET", "/api/users", headers=fh)[0] == 403, "friend accessed /api/users")
+                expect(http_json(port, "GET", "/api/invitations", headers=fh)[0] == 403, "friend accessed /api/invitations")
+                expect(http_json(port, "GET", "/api/governance/audit-logs", headers=fh)[0] == 403, "friend accessed audit logs")
+
+                _, _, admin_key = http_json(port, "POST", "/api/virtual-keys", {"team_id": team_1["id"], "name": "admin-key"}, ah)
+                ck_f, _, friend_key = http_json(port, "POST", "/api/virtual-keys", {"team_id": team_1["id"], "name": "friend-key"}, fh)
+                expect(ck_f == 201 and str(friend_key.get("key", "")).startswith("bfrost_"), f"friend key create failed: {ck_f} {friend_key!r}")
+                _, _, f_keys = http_json(port, "GET", "/api/virtual-keys", headers=fh)
+                expect([k["name"] for k in f_keys["keys"]] == ["friend-key"], f"friend key isolation failed: {f_keys!r}")
+                expect(http_json(port, "DELETE", f"/api/virtual-keys/{admin_key['id']}", headers=fh)[0] == 403, "friend revoked admin key")
+
+                # Proxy call using friend's bfrost_ key records usage visible to friend
+                req_body = json.dumps({"model": "chat-mini", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+                with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as caller:
+                    caller.settimeout(TIMEOUT)
+                    caller.sendall(
+                        CHAT_LINE
+                        + b"\r\nHost: local\r\nAuthorization: Bearer "
+                        + friend_key["key"].encode()
+                        + b"\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(req_body)).encode()
+                        + b"\r\n\r\n"
+                        + req_body
+                    )
+                    expect(bool(select.select([up], [], [], TIMEOUT)[0]), "friend request did not reach upstream")
+                    with up.accept()[0] as peer:
+                        peer.settimeout(TIMEOUT)
+                        read_upstream_request(peer, CHAT_LINE, host)
+                        payload = b'{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":6,"total_tokens":10}}'
+                        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
+                        peer.shutdown(socket.SHUT_WR)
+                        recv_all(caller)
+
+                _, _, f_usage = http_json(port, "GET", "/api/governance/usage", headers=fh)
+                expect(len(f_usage["usage"]) == 1 and f_usage["usage"][0]["total_tokens"] == 10, f"friend usage mismatch: {f_usage!r}")
+                _, _, f_logs = http_json(port, "GET", "/api/governance/logs", headers=fh)
+                expect(len(f_logs["logs"]) == 1 and f_logs["logs"][0]["model"] == "chat-mini", f"friend logs mismatch: {f_logs!r}")
+
+                # 7. Revoked invitation returns 410 Gone
+                _, _, inv2 = http_json(port, "POST", "/api/invitations", {"email": "revoked@local", "role": "member", "team_ids": [team_1["id"]]}, ah)
+                expect(http_json(port, "DELETE", f"/api/invitations/{inv2['id']}", headers=ah)[0] == 200, "invite revoke failed")
+                expect(http_json(port, "GET", f"/api/auth/invite?token={inv2['token']}")[0] == 410, "revoked invite lookup expected 410")
+                expect(http_json(port, "POST", "/api/auth/accept-invite", {"token": inv2["token"], "password": "password123"})[0] == 410, "revoked invite accept expected 410")
+
+        # 8. Optional self-serve signup enabled via config JSON with default_signup_team
+        with tempfile.TemporaryDirectory(prefix="bf-signup-state-") as state_dir2:
+            cfg = Path(state_dir2) / "gateway.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "listen": "127.0.0.1:0",
+                        "state_dir": state_dir2,
+                        "allow_signup": True,
+                        "default_signup_team": "community",
+                        "upstreams": [{"name": "u1", "addr": f"127.0.0.1:{up_port}"}],
+                        "routes": [{"model": "chat-mini", "targets": [{"upstream": "u1", "model": "chat-mini"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with start_gateway(binary, ["--config", str(cfg)]) as (port2, _):
+                expect(http_json(port2, "POST", "/api/auth/bootstrap", {"email": "owner@local", "password": "owner-password-1"})[0] == 201, "signup test bootstrap failed")
+                _, _, owner_login = http_json(port2, "POST", "/api/auth/login", {"email": "owner@local", "password": "owner-password-1"})
+                oh = {"Authorization": f"Bearer {owner_login['token']}"}
+                http_json(port2, "POST", "/api/teams", {"name": "community", "allowed_models": ["chat-mini"]}, oh)
+
+                cs2, _, st2 = http_json(port2, "GET", "/api/auth/status")
+                expect(cs2 == 200 and st2 == {"bootstrapped": True, "signup_enabled": True}, f"signup status mismatch: {cs2} {st2!r}")
+
+                csign, _, signed = http_json(port2, "POST", "/api/auth/signup", {"email": "newcomer@local", "password": "newcomer-pass-1"})
+                expect(csign == 201 and signed.get("token") and signed.get("user", {}).get("role") == "member", f"signup failed: {csign} {signed!r}")
+                nh = {"Authorization": f"Bearer {signed['token']}"}
+                _, _, n_teams = http_json(port2, "GET", "/api/teams", headers=nh)
+                expect([t["name"] for t in n_teams["teams"]] == ["community"], f"signup default team join failed: {n_teams!r}")
+
+
 TESTS = (
     ("health_models_and_routing", test_health_models_and_routing),
     ("streaming_framing_and_rst", test_streaming_framing_and_rst),
     ("auth_rbac_keys_budgets_rewrite_and_admin", test_auth_rbac_keys_budgets_rewrite_and_admin),
     ("multi_upstream_failover", test_multi_upstream_failover),
+    ("invitations_and_signup_flow", test_invitations_and_signup_flow),
 )
 
 
