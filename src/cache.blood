@@ -577,16 +577,27 @@ priv struct CacheForwardRequest {
     body: str,
 }
 
+priv fn targets_support_plain_cache(targets: Vec<ResolvedTarget>, path: str) -> bool {
+    if path == "/v1/messages" { return false }
+    for i in 0..targets.len() {
+        let t = targets[i]
+        if t.tls || t.addr.starts_with("https://") || t.provider != "openai_compat" || !t.api_key.is_empty() || !t.base_path.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
 priv fn forward_with_cache(
     client: std.os.Fd,
-    targets: Vec<(str, str)>,
+    targets: Vec<ResolvedTarget>,
     request: CacheForwardRequest,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     now_secs: u64,
-) -> (bool, u64, Option<TokenUsage>)
-    needs { std.sys.Net } {
+) -> ForwardOutcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config })
-    if !cache_policy_allows(cfg, request.header_block, request.body) {
+    if !targets_support_plain_cache(targets, request.path) || !cache_policy_allows(cfg, request.header_block, request.body) {
         return forward(client, targets, request.body, request.model, request.path)
     }
     let .Some(key) = build_cache_key(request.path, request.model, request.body) else {
@@ -596,13 +607,15 @@ priv fn forward_with_cache(
     if hit is .Some(entry) {
         let response = cached_http_response(entry.clone(), "HIT")
         std.sys.Net.send(client, response) catch {
-            std.sys.IoError { .. } => return (false, entry.status, .None)
+            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: entry.status, usage: .None, failovers: 0 }
         }
-        return (true, entry.status, .None)
+        return ForwardOutcome { forwarded: true, status: entry.status, usage: .None, failovers: 0 }
     }
+    let failovers = 0u64
     for i in 0..targets.len() {
-        let fetched = fetch_upstream_bounded(targets[i], request.path, request.body, request.model, cfg.max_entry_bytes)
+        let fetched = fetch_upstream_bounded((targets[i].addr.clone(), targets[i].model.clone()), request.path, request.body, request.model, cfg.max_entry_bytes)
         if fetched.retryable && i + 1 < targets.len() {
+            failovers += 1
             continue
         }
         if !fetched.ok {
@@ -611,9 +624,9 @@ priv fn forward_with_cache(
         let usage = extract_usage(fetched.body)
         if fetched.raw_passthrough is .Some(raw_bytes) {
             std.sys.Net.send(client, raw_bytes.view_of()) catch {
-                std.sys.IoError { .. } => return (false, fetched.status, usage)
+                std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: fetched.status, usage: usage, failovers: failovers }
             }
-            return (true, fetched.status, usage)
+            return ForwardOutcome { forwarded: true, status: fetched.status, usage: usage, failovers: failovers }
         }
         let entry = CacheEntry {
             key: key.clone(),
@@ -626,14 +639,14 @@ priv fn forward_with_cache(
         let _ = std.sync.Shared.with_mutex(cache, { mut c => cache_put(mut c, move entry.clone(), now_secs) })
         let response = cached_http_response(entry, "MISS")
         std.sys.Net.send(client, response) catch {
-            std.sys.IoError { .. } => return (false, fetched.status, usage)
+            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: fetched.status, usage: usage, failovers: failovers }
         }
-        return (true, fetched.status, usage)
+        return ForwardOutcome { forwarded: true, status: fetched.status, usage: usage, failovers: failovers }
     }
     reply(client, "502 Bad Gateway") catch {
-        std.sys.IoError { .. } => return (false, 502, .None)
+        std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: 502, usage: .None, failovers: failovers }
     }
-    (true, 502, .None)
+    ForwardOutcome { forwarded: true, status: 502, usage: .None, failovers: failovers }
 }
 
 test "canonical JSON produces identical cache keys across key order and whitespace" {

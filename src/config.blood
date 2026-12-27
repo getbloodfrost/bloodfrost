@@ -8,6 +8,7 @@ pub struct GatewayConfig {
     pub config_path: str,
     pub listen_override: bool,
     pub state_override: bool,
+    pub zero_log: bool = false,
     pub file_config: FileGatewayConfig,
 }
 
@@ -23,10 +24,11 @@ pub fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
     allow_zero || port != 0
 }
 
-priv fn empty_file_config(listen: str, state_dir: str) -> FileGatewayConfig {
+priv fn empty_file_config(listen: str, state_dir: str, zero_log: bool) -> FileGatewayConfig {
     FileGatewayConfig {
         listen: listen.clone(),
         state_dir: state_dir.clone(),
+        zero_log: zero_log,
         upstreams: [],
         routes: [],
     }
@@ -40,12 +42,15 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     let config_path = ""
     let listen_override = false
     let state_override = false
+    let zero_log = false
     let positional_port: Option<str> = .None
     let positional_models: Option<str> = .None
     let i = 0u64
     while i < args.len() {
         let arg = args[i].clone()
-        if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--state" || arg == "--config" {
+        if arg == "--zero-log" {
+            zero_log = true
+        } else if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--state" || arg == "--config" {
             i += 1
             if i >= args.len() { return .None }
             let value = args[i].clone()
@@ -88,7 +93,8 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             config_path: config_path,
             listen_override: listen_override,
             state_override: state_override,
-            file_config: empty_file_config(listen, state_dir),
+            zero_log: zero_log,
+            file_config: empty_file_config(listen, state_dir, zero_log),
         })
     }
 
@@ -111,7 +117,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         return .None
     }
     if final_upstream.is_empty() || final_models.is_empty() { return .None }
-    if !valid_endpoint(listen, true) || !valid_endpoint(final_upstream, false) { return .None }
+    if !valid_endpoint(listen, true) || parse_endpoint(final_upstream, false).is_none() { return .None }
     .Some(GatewayConfig {
         listen: listen.clone(),
         upstream: final_upstream,
@@ -120,12 +126,13 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         config_path: "",
         listen_override: listen_override,
         state_override: state_override,
-        file_config: empty_file_config(listen, state_dir),
+        zero_log: zero_log,
+        file_config: empty_file_config(listen, state_dir, zero_log),
     })
 }
 
 pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
-    needs { std.sys.Fs } {
+    needs { std.sys.Fs, std.sys.Env } {
     if cfg.config_path.is_empty() { return .Some(cfg.clone()) }
     let resolved = cfg.clone()
     let loaded = load_gateway_config(cfg.config_path) catch {
@@ -136,9 +143,16 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     let file = loaded
     if resolved.listen_override { file.listen = resolved.listen.clone() }
     if resolved.state_override { file.state_dir = resolved.state_dir.clone() }
+    if resolved.zero_log { file.zero_log = true }
     if !valid_endpoint(file.listen, true) { return .None }
     for i in 0..file.upstreams.len() {
-        if !valid_endpoint(file.upstreams[i].addr, false) { return .None }
+        if !valid_provider_kind(file.upstreams[i].provider) { return .None }
+        if resolve_upstream_endpoint(file.upstreams[i]).is_none() { return .None }
+        if file.upstreams[i].api_key.is_empty() && !file.upstreams[i].api_key_env.is_empty() {
+            if std.sys.Env.var(file.upstreams[i].api_key_env) is .Some(val) {
+                file.upstreams[i].api_key = sanitize_header_value(val)
+            }
+        }
     }
     for i in 0..file.mcp_servers.len() {
         if file.mcp_servers[i].name.is_empty() || !valid_endpoint(file.mcp_servers[i].addr, false) {
@@ -147,6 +161,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     }
     resolved.listen = file.listen.clone()
     resolved.state_dir = file.state_dir.clone()
+    resolved.zero_log = file.zero_log
     resolved.models = config_model_list(file)
     resolved.file_config = file
     .Some(resolved)
@@ -171,6 +186,7 @@ pub fn legacy_file_config(cfg: GatewayConfig) -> FileGatewayConfig {
     FileGatewayConfig {
         listen: cfg.listen.clone(),
         state_dir: cfg.state_dir.clone(),
+        zero_log: cfg.zero_log,
         upstreams: upstreams,
         routes: routes,
     }
@@ -256,7 +272,52 @@ test "parse legacy and flag CLI forms" {
     assert flags.upstream == "localhost:9000"
     assert flags.models == "alpha"
     assert flags.state_dir == "/tmp/flags"
+    assert !flags.zero_log
     assert parse_cli(["--listen", "127.0.0.1:0"]).is_none()
+
+    let .Some(zl) = parse_cli(["--config", "/tmp/gw.json", "--zero-log"]) else {
+        assert false
+        return
+    }
+    assert zl.zero_log
+    assert zl.config_path == "/tmp/gw.json"
+
+    let .Some(https_cli) = parse_cli(["--upstream", "https://api.openai.com", "--models", "gpt-4o", "--zero-log"]) else {
+        assert false
+        return
+    }
+    assert https_cli.zero_log
+    assert https_cli.upstream == "https://api.openai.com"
+}
+
+test "resolve_gateway_config merges zero_log from config and CLI flag" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let text = r#"{"zero_log":true,"upstreams":[{"name":"oa","provider":"openai"}],"routes":[{"model":"gpt","targets":[{"upstream":"oa","model":"gpt-4o"}]}]}"#
+        std.sys.Fs.write("/zl.json", std.bytes.of_str(text))?
+        let .Some(parsed) = parse_cli(["--config", "/zl.json"]) else {
+            assert false
+            return
+        }
+        let .Some(resolved) = resolve_gateway_config(parsed) else {
+            assert false
+            return
+        }
+        assert resolved.zero_log
+        assert resolved.file_config.zero_log
+
+        let text2 = r#"{"zero_log":false,"upstreams":[{"name":"oa","provider":"openai"}],"routes":[{"model":"gpt","targets":[{"upstream":"oa","model":"gpt-4o"}]}]}"#
+        std.sys.Fs.write("/zl2.json", std.bytes.of_str(text2))?
+        let .Some(parsed2) = parse_cli(["--config", "/zl2.json", "--zero-log"]) else {
+            assert false
+            return
+        }
+        let .Some(resolved2) = resolve_gateway_config(parsed2) else {
+            assert false
+            return
+        }
+        assert resolved2.zero_log
+        assert resolved2.file_config.zero_log
+    }
 }
 
 test "model specs expose public aliases and resolve exact upstream names" {

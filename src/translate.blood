@@ -1,0 +1,1322 @@
+namespace mini_proxy
+
+priv const DEFAULT_ANTHROPIC_MAX_TOKENS: u64 = 4096
+
+priv fn request_wants_stream(body: str) -> bool {
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return false
+    }
+    if doc.root().get("stream") is .Some(node) {
+        return node.as_bool() ?? false
+    }
+    false
+}
+
+priv fn map_openai_finish_reason(reason: str) -> str {
+    if reason == "stop" {
+        "end_turn"
+    } else if reason == "length" {
+        "max_tokens"
+    } else if reason == "tool_calls" || reason == "function_call" {
+        "tool_use"
+    } else {
+        "end_turn"
+    }
+}
+
+priv fn map_anthropic_stop_reason(reason: str) -> str {
+    if reason == "end_turn" || reason == "stop_sequence" {
+        "stop"
+    } else if reason == "max_tokens" {
+        "length"
+    } else if reason == "tool_use" {
+        "tool_calls"
+    } else {
+        "stop"
+    }
+}
+
+priv fn extract_anthropic_text(node: std.json.DocNode) -> str {
+    if node.as_str() is .Some(s) { return s }
+    if !node.is_array() { return "" }
+    let out = ""
+    let n = node.len()
+    for i in 0..n {
+        if node.at(i) is .Some(item) {
+            if item.get("type") is .Some(t) {
+                if (t.as_str() ?? "") == "text" {
+                    if item.get("text") is .Some(txt) {
+                        if txt.as_str() is .Some(piece) {
+                            if !out.is_empty() && !piece.is_empty() { out.push("\n") }
+                            out.push(piece)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct OpenAiMessagePart {
+    role: str,
+    content_json: str,
+    tool_calls_json: str,
+    tool_call_id: str,
+}
+
+priv fn append_openai_message(mut out: str, count: u64, msg: OpenAiMessagePart) -> u64 {
+    if count > 0 { out.push(",") }
+    out.push("{\"role\":")
+    out.push(std.json.encode(msg.role.clone()))
+    if !msg.tool_call_id.is_empty() {
+        out.push(",\"tool_call_id\":")
+        out.push(std.json.encode(msg.tool_call_id.clone()))
+    }
+    out.push(",\"content\":")
+    out.push(msg.content_json)
+    if !msg.tool_calls_json.is_empty() {
+        out.push(",\"tool_calls\":[")
+        out.push(msg.tool_calls_json)
+        out.push("]")
+    }
+    out.push("}")
+    count + 1
+}
+
+priv fn anthropic_to_openai_request(body: str, upstream_model: str) -> Option<str> {
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let out = "{\"model\":"
+    out.push(std.json.encode(upstream_model.clone()))
+    out.push(",\"messages\":[")
+    let msg_count = 0u64
+
+    if root.get("system") is .Some(sys_node) {
+        let sys_text = extract_anthropic_text(sys_node)
+        if !sys_text.is_empty() {
+            msg_count = append_openai_message(mut out, msg_count, OpenAiMessagePart {
+                role: "system",
+                content_json: std.json.encode(sys_text),
+                tool_calls_json: "",
+                tool_call_id: "",
+            })
+        }
+    }
+
+    if root.get("messages") is .Some(msgs) {
+        if msgs.is_array() {
+            for i in 0..msgs.len() {
+                let .Some(msg) = msgs.at(i) else { continue }
+                let role = if msg.get("role") is .Some(r) { r.as_str() ?? "user" } else { "user" }
+                let .Some(content) = msg.get("content") else { continue }
+                if content.as_str() is .Some(text) {
+                    msg_count = append_openai_message(mut out, msg_count, OpenAiMessagePart {
+                        role: role,
+                        content_json: std.json.encode(text),
+                        tool_calls_json: "",
+                        tool_call_id: "",
+                    })
+                    continue
+                }
+                if !content.is_array() { continue }
+                let text_buf = ""
+                let tool_calls_buf = ""
+                let tool_calls_count = 0u64
+                for j in 0..content.len() {
+                    let .Some(block) = content.at(j) else { continue }
+                    let btype = if block.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+                    if btype == "text" {
+                        if block.get("text") is .Some(tn) {
+                            if tn.as_str() is .Some(piece) {
+                                text_buf.push(piece)
+                            }
+                        }
+                    } else if btype == "tool_use" {
+                        let tid = if block.get("id") is .Some(idn) { idn.as_str() ?? "" } else { "" }
+                        let tname = if block.get("name") is .Some(nn) { nn.as_str() ?? "" } else { "" }
+                        let tinput = if block.get("input") is .Some(inp) { inp.encode() } else { "{}" }
+                        if tool_calls_count > 0 { tool_calls_buf.push(",") }
+                        tool_calls_buf.push("{\"id\":")
+                        tool_calls_buf.push(std.json.encode(tid))
+                        tool_calls_buf.push(",\"type\":\"function\",\"function\":{\"name\":")
+                        tool_calls_buf.push(std.json.encode(tname))
+                        tool_calls_buf.push(",\"arguments\":")
+                        tool_calls_buf.push(std.json.encode(tinput))
+                        tool_calls_buf.push("}}")
+                        tool_calls_count += 1
+                    } else if btype == "tool_result" {
+                        let call_id = if block.get("tool_use_id") is .Some(idn) { idn.as_str() ?? "" } else { "" }
+                        let res_text = if block.get("content") is .Some(cn) {
+                            extract_anthropic_text(cn)
+                        } else {
+                            ""
+                        }
+                        msg_count = append_openai_message(mut out, msg_count, OpenAiMessagePart {
+                            role: "tool",
+                            content_json: std.json.encode(res_text),
+                            tool_calls_json: "",
+                            tool_call_id: call_id,
+                        })
+                    }
+                }
+                if tool_calls_count > 0 {
+                    let cjson = if text_buf.is_empty() { "null" } else { std.json.encode(text_buf) }
+                    msg_count = append_openai_message(mut out, msg_count, OpenAiMessagePart {
+                        role: role,
+                        content_json: cjson,
+                        tool_calls_json: tool_calls_buf,
+                        tool_call_id: "",
+                    })
+                } else if !text_buf.is_empty() {
+                    msg_count = append_openai_message(mut out, msg_count, OpenAiMessagePart {
+                        role: role,
+                        content_json: std.json.encode(text_buf),
+                        tool_calls_json: "",
+                        tool_call_id: "",
+                    })
+                }
+            }
+        }
+    }
+    out.push("]")
+
+    if root.get("max_tokens") is .Some(mt) {
+        if mt.is_number() {
+            out.push(",\"max_tokens\":")
+            out.push(mt.encode())
+        }
+    }
+    if root.get("temperature") is .Some(temp) {
+        if temp.is_number() {
+            out.push(",\"temperature\":")
+            out.push(temp.encode())
+        }
+    }
+    if root.get("top_p") is .Some(tp) {
+        if tp.is_number() {
+            out.push(",\"top_p\":")
+            out.push(tp.encode())
+        }
+    }
+    if root.get("stream") is .Some(st) {
+        if st.as_bool() is .Some(flag) {
+            out.push(",\"stream\":")
+            out.push(if flag { "true" } else { "false" })
+        }
+    }
+    if root.get("stop_sequences") is .Some(stops) {
+        if stops.is_array() && stops.len() > 0 {
+            out.push(",\"stop\":")
+            out.push(stops.encode())
+        }
+    }
+    if root.get("tools") is .Some(tools) {
+        if tools.is_array() && tools.len() > 0 {
+            out.push(",\"tools\":[")
+            let emitted = 0u64
+            for i in 0..tools.len() {
+                let .Some(tool) = tools.at(i) else { continue }
+                let tname = if tool.get("name") is .Some(nn) { nn.as_str() ?? "" } else { "" }
+                if tname.is_empty() { continue }
+                if emitted > 0 { out.push(",") }
+                out.push("{\"type\":\"function\",\"function\":{\"name\":")
+                out.push(std.json.encode(tname))
+                if tool.get("description") is .Some(dn) {
+                    if dn.as_str() is .Some(desc) {
+                        out.push(",\"description\":")
+                        out.push(std.json.encode(desc))
+                    }
+                }
+                if tool.get("input_schema") is .Some(schema) {
+                    out.push(",\"parameters\":")
+                    out.push(schema.encode())
+                }
+                out.push("}}")
+                emitted += 1
+            }
+            out.push("]")
+        }
+    }
+    if root.get("tool_choice") is .Some(tc) {
+        if tc.is_object() {
+            let ttype = if tc.get("type") is .Some(tn) { tn.as_str() ?? "" } else { "" }
+            if ttype == "auto" {
+                out.push(",\"tool_choice\":\"auto\"")
+            } else if ttype == "any" {
+                out.push(",\"tool_choice\":\"required\"")
+            } else if ttype == "none" {
+                out.push(",\"tool_choice\":\"none\"")
+            } else if ttype == "tool" {
+                let tname = if tc.get("name") is .Some(nn) { nn.as_str() ?? "" } else { "" }
+                if !tname.is_empty() {
+                    out.push(",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":")
+                    out.push(std.json.encode(tname))
+                    out.push("}}")
+                }
+            }
+        }
+    }
+    out.push("}")
+    .Some(out)
+}
+
+priv fn openai_error_to_anthropic(body: str) -> str {
+    let err_type = "api_error"
+    let err_msg = "upstream error"
+    let doc_res = try std.json.Doc.parse(body)
+    if doc_res is .Ok(doc) {
+        if doc.root().get("error") is .Some(err) {
+            if err.get("type") is .Some(t) {
+                if t.as_str() is .Some(ts) {
+                    if !ts.is_empty() { err_type = ts }
+                }
+            }
+            if err.get("message") is .Some(m) {
+                if m.as_str() is .Some(ms) {
+                    if !ms.is_empty() { err_msg = ms }
+                }
+            }
+        }
+    }
+    let out = "{\"type\":\"error\",\"error\":{\"type\":"
+    out.push(std.json.encode(err_type))
+    out.push(",\"message\":")
+    out.push(std.json.encode(err_msg))
+    out.push("}}")
+    out
+}
+
+priv fn ensure_msg_id(raw_id: str) -> str {
+    if raw_id.is_empty() { return "msg_bloodfrost" }
+    if raw_id.starts_with("msg_") { return raw_id.clone() }
+    let out = "msg_"
+    out.push(raw_id)
+    out
+}
+
+priv fn valid_json_object_or_empty(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "{}" }
+    let parsed = try std.json.Doc.parse(trimmed)
+    if parsed is .Ok(doc) {
+        return doc.root().encode()
+    }
+    "{}"
+}
+
+priv fn openai_to_anthropic_response(body: str, public_model: str, status: u64) -> (str, Option<TokenUsage>) {
+    if status >= 400 {
+        return (openai_error_to_anthropic(body), .None)
+    }
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return (openai_error_to_anthropic(body), .None)
+    }
+    let root = doc.root()
+    let id = ensure_msg_id(if root.get("id") is .Some(idn) { idn.as_str() ?? "" } else { "" })
+    let model = if !public_model.is_empty() {
+        public_model.clone()
+    } else if root.get("model") is .Some(mn) {
+        mn.as_str() ?? ""
+    } else {
+        ""
+    }
+    let stop_reason = "end_turn"
+    let content_blocks = ""
+    let block_count = 0u64
+
+    if root.get("choices") is .Some(choices) {
+        if choices.is_array() && choices.len() > 0 {
+            if choices.at(0) is .Some(choice) {
+                if choice.get("finish_reason") is .Some(fr) {
+                    if fr.as_str() is .Some(reason) {
+                        stop_reason = map_openai_finish_reason(reason)
+                    }
+                }
+                if choice.get("message") is .Some(msg) {
+                    if msg.get("content") is .Some(cn) {
+                        if cn.as_str() is .Some(text) {
+                            if !text.is_empty() {
+                                content_blocks.push("{\"type\":\"text\",\"text\":")
+                                content_blocks.push(std.json.encode(text))
+                                content_blocks.push("}")
+                                block_count += 1
+                            }
+                        }
+                    }
+                    if msg.get("tool_calls") is .Some(tcs) {
+                        if tcs.is_array() {
+                            for i in 0..tcs.len() {
+                                let .Some(tc) = tcs.at(i) else { continue }
+                                let tid = if tc.get("id") is .Some(idn) { idn.as_str() ?? "toolu_0" } else { "toolu_0" }
+                                let tname = ""
+                                let targs = "{}"
+                                if tc.get("function") is .Some(fn_node) {
+                                    if fn_node.get("name") is .Some(nn) {
+                                        tname = nn.as_str() ?? ""
+                                    }
+                                    if fn_node.get("arguments") is .Some(an) {
+                                        if an.as_str() is .Some(arg_str) {
+                                            targs = valid_json_object_or_empty(arg_str)
+                                        } else if an.is_object() {
+                                            targs = an.encode()
+                                        }
+                                    }
+                                }
+                                if block_count > 0 { content_blocks.push(",") }
+                                content_blocks.push("{\"type\":\"tool_use\",\"id\":")
+                                content_blocks.push(std.json.encode(tid))
+                                content_blocks.push(",\"name\":")
+                                content_blocks.push(std.json.encode(tname))
+                                content_blocks.push(",\"input\":")
+                                content_blocks.push(targs)
+                                content_blocks.push("}")
+                                block_count += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let usage = extract_usage(body)
+    let input_tokens = if usage is .Some(u) { u.prompt_tokens } else { 0 }
+    let output_tokens = if usage is .Some(u) { u.completion_tokens } else { 0 }
+
+    let out = "{\"id\":"
+    out.push(std.json.encode(id))
+    out.push(",\"type\":\"message\",\"role\":\"assistant\",\"content\":[")
+    out.push(content_blocks)
+    out.push("],\"model\":")
+    out.push(std.json.encode(model))
+    out.push(",\"stop_reason\":")
+    out.push(std.json.encode(stop_reason))
+    out.push(",\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    out.push_u64(input_tokens)
+    out.push(",\"output_tokens\":")
+    out.push_u64(output_tokens)
+    out.push("}}")
+    (out, usage)
+}
+
+priv struct OpenAiToAnthropicSse {
+    public_model: str,
+    msg_id: str,
+    started: bool,
+    finished: bool,
+    text_block_open: bool,
+    text_block_index: u64,
+    tool_block_open: bool,
+    tool_block_index: u64,
+    current_tool_slot: i64,
+    next_block_index: u64,
+    stop_reason: str,
+    input_tokens: u64,
+    output_tokens: u64,
+    saw_usage: bool,
+    line_buf: Vec<u8>,
+}
+
+priv fn new_openai_to_anthropic_sse(public_model: str) -> OpenAiToAnthropicSse {
+    OpenAiToAnthropicSse {
+        public_model: public_model.clone(),
+        msg_id: "msg_bloodfrost",
+        started: false,
+        finished: false,
+        text_block_open: false,
+        text_block_index: 0,
+        tool_block_open: false,
+        tool_block_index: 0,
+        current_tool_slot: -1,
+        next_block_index: 0,
+        stop_reason: "end_turn",
+        input_tokens: 0,
+        output_tokens: 0,
+        saw_usage: false,
+        line_buf: [],
+    }
+}
+
+priv fn emit_anthropic_sse_event(mut out: str, event_name: str, data_json: str) {
+    out.push("event: ")
+    out.push(event_name)
+    out.push("\ndata: ")
+    out.push(data_json)
+    out.push("\n\n")
+}
+
+priv fn ensure_anthropic_started(mut tr: OpenAiToAnthropicSse, mut out: str) {
+    if tr.started { return }
+    tr.started = true
+    let data = "{\"type\":\"message_start\",\"message\":{\"id\":"
+    data.push(std.json.encode(tr.msg_id.clone()))
+    data.push(",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":")
+    data.push(std.json.encode(tr.public_model.clone()))
+    data.push(",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    data.push_u64(tr.input_tokens)
+    data.push(",\"output_tokens\":0}}}")
+    emit_anthropic_sse_event(mut out, "message_start", data)
+}
+
+priv fn close_anthropic_text_block(mut tr: OpenAiToAnthropicSse, mut out: str) {
+    if !tr.text_block_open { return }
+    let data = "{\"type\":\"content_block_stop\",\"index\":"
+    data.push_u64(tr.text_block_index)
+    data.push("}")
+    emit_anthropic_sse_event(mut out, "content_block_stop", data)
+    tr.text_block_open = false
+}
+
+priv fn close_anthropic_tool_block(mut tr: OpenAiToAnthropicSse, mut out: str) {
+    if !tr.tool_block_open { return }
+    let data = "{\"type\":\"content_block_stop\",\"index\":"
+    data.push_u64(tr.tool_block_index)
+    data.push("}")
+    emit_anthropic_sse_event(mut out, "content_block_stop", data)
+    tr.tool_block_open = false
+}
+
+priv fn emit_anthropic_finish(mut tr: OpenAiToAnthropicSse, mut out: str) {
+    if tr.finished { return }
+    ensure_anthropic_started(mut tr, mut out)
+    close_anthropic_text_block(mut tr, mut out)
+    close_anthropic_tool_block(mut tr, mut out)
+    let delta = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"
+    delta.push(std.json.encode(tr.stop_reason.clone()))
+    delta.push(",\"stop_sequence\":null},\"usage\":{\"output_tokens\":")
+    delta.push_u64(tr.output_tokens)
+    delta.push("}}")
+    emit_anthropic_sse_event(mut out, "message_delta", delta)
+    emit_anthropic_sse_event(mut out, "message_stop", "{\"type\":\"message_stop\"}")
+    tr.finished = true
+}
+
+priv fn process_openai_sse_line(mut tr: OpenAiToAnthropicSse, line: str, mut out: str) {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("data:") { return }
+    let payload = trimmed[5..].trim()
+    if payload.is_empty() { return }
+    if payload == "[DONE]" {
+        emit_anthropic_finish(mut tr, mut out)
+        return
+    }
+    let doc = std.json.Doc.parse(payload) catch {
+        std.json.Bad { .. } => return
+    }
+    let root = doc.root()
+    if !tr.started {
+        if root.get("id") is .Some(idn) {
+            if idn.as_str() is .Some(raw_id) {
+                if !raw_id.is_empty() { tr.msg_id = ensure_msg_id(raw_id) }
+            }
+        }
+        if tr.public_model.is_empty() {
+            if root.get("model") is .Some(mn) {
+                if mn.as_str() is .Some(m) { tr.public_model = m }
+            }
+        }
+    }
+    if usage_from_json(payload) is .Some(u) {
+        tr.input_tokens = u.prompt_tokens
+        tr.output_tokens = u.completion_tokens
+        tr.saw_usage = true
+    }
+    ensure_anthropic_started(mut tr, mut out)
+    if root.get("choices") is .Some(choices) {
+        if choices.is_array() && choices.len() > 0 {
+            if choices.at(0) is .Some(choice) {
+                if choice.get("delta") is .Some(delta) {
+                    if delta.get("content") is .Some(cn) {
+                        if cn.as_str() is .Some(text) {
+                            if !text.is_empty() {
+                                close_anthropic_tool_block(mut tr, mut out)
+                                if !tr.text_block_open {
+                                    tr.text_block_index = tr.next_block_index
+                                    tr.next_block_index += 1
+                                    tr.text_block_open = true
+                                    let start = "{\"type\":\"content_block_start\",\"index\":"
+                                    start.push_u64(tr.text_block_index)
+                                    start.push(",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+                                    emit_anthropic_sse_event(mut out, "content_block_start", start)
+                                }
+                                let ev = "{\"type\":\"content_block_delta\",\"index\":"
+                                ev.push_u64(tr.text_block_index)
+                                ev.push(",\"delta\":{\"type\":\"text_delta\",\"text\":")
+                                ev.push(std.json.encode(text))
+                                ev.push("}}")
+                                emit_anthropic_sse_event(mut out, "content_block_delta", ev)
+                            }
+                        }
+                    }
+                    if delta.get("tool_calls") is .Some(tcs) {
+                        if tcs.is_array() {
+                            for i in 0..tcs.len() {
+                                let .Some(tc) = tcs.at(i) else { continue }
+                                let slot = if tc.get("index") is .Some(idxn) {
+                                    (idxn.as_u64() ?? 0).to_i64()
+                                } else {
+                                    0i64
+                                }
+                                if !tr.tool_block_open || tr.current_tool_slot != slot {
+                                    close_anthropic_text_block(mut tr, mut out)
+                                    close_anthropic_tool_block(mut tr, mut out)
+                                    tr.tool_block_index = tr.next_block_index
+                                    tr.next_block_index += 1
+                                    tr.tool_block_open = true
+                                    tr.current_tool_slot = slot
+                                    let tid = if tc.get("id") is .Some(idn) { idn.as_str() ?? "toolu_0" } else { "toolu_0" }
+                                    let tname = ""
+                                    if tc.get("function") is .Some(fn_node) {
+                                        if fn_node.get("name") is .Some(nn) { tname = nn.as_str() ?? "" }
+                                    }
+                                    let start = "{\"type\":\"content_block_start\",\"index\":"
+                                    start.push_u64(tr.tool_block_index)
+                                    start.push(",\"content_block\":{\"type\":\"tool_use\",\"id\":")
+                                    start.push(std.json.encode(tid))
+                                    start.push(",\"name\":")
+                                    start.push(std.json.encode(tname))
+                                    start.push(",\"input\":{}}}")
+                                    emit_anthropic_sse_event(mut out, "content_block_start", start)
+                                }
+                                if tc.get("function") is .Some(fn_node) {
+                                    if fn_node.get("arguments") is .Some(an) {
+                                        if an.as_str() is .Some(partial) {
+                                            if !partial.is_empty() {
+                                                let ev = "{\"type\":\"content_block_delta\",\"index\":"
+                                                ev.push_u64(tr.tool_block_index)
+                                                ev.push(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
+                                                ev.push(std.json.encode(partial))
+                                                ev.push("}}")
+                                                emit_anthropic_sse_event(mut out, "content_block_delta", ev)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if choice.get("finish_reason") is .Some(fr) {
+                    if fr.as_str() is .Some(reason) {
+                        if !reason.is_empty() {
+                            tr.stop_reason = map_openai_finish_reason(reason)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn feed_openai_to_anthropic_sse(mut tr: OpenAiToAnthropicSse, data: [u8]) -> str {
+    let out = ""
+    for i in 0..data.len() {
+        let c = data[i]
+        if c == '\n' {
+            let decoded = try std.text.from_utf8_slice(tr.line_buf.view_of())
+            if decoded is .Ok(line) {
+                process_openai_sse_line(mut tr, line, mut out)
+            }
+            tr.line_buf.clear()
+        } else {
+            tr.line_buf.push(c)
+        }
+    }
+    out
+}
+
+priv fn finish_openai_to_anthropic_sse(mut tr: OpenAiToAnthropicSse) -> str {
+    let out = ""
+    if !tr.line_buf.is_empty() {
+        let decoded = try std.text.from_utf8_slice(tr.line_buf.view_of())
+        if decoded is .Ok(line) {
+            process_openai_sse_line(mut tr, line, mut out)
+        }
+        tr.line_buf.clear()
+    }
+    emit_anthropic_finish(mut tr, mut out)
+    out
+}
+
+priv fn openai_to_anthropic_sse_usage(tr: OpenAiToAnthropicSse) -> Option<TokenUsage> {
+    if !tr.saw_usage { return .None }
+    .Some(TokenUsage {
+        prompt_tokens: tr.input_tokens,
+        completion_tokens: tr.output_tokens,
+        total_tokens: tr.input_tokens + tr.output_tokens,
+    })
+}
+
+priv fn openai_to_anthropic_request(body: str, upstream_model: str) -> Option<str> {
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let system_text = ""
+    let msgs_out = ""
+    let msg_count = 0u64
+
+    if root.get("messages") is .Some(msgs) {
+        if msgs.is_array() {
+            for i in 0..msgs.len() {
+                let .Some(msg) = msgs.at(i) else { continue }
+                let role = if msg.get("role") is .Some(r) { r.as_str() ?? "user" } else { "user" }
+                if role == "system" || role == "developer" {
+                    if msg.get("content") is .Some(cn) {
+                        let piece = extract_anthropic_text(cn)
+                        if !piece.is_empty() {
+                            if !system_text.is_empty() { system_text.push("\n") }
+                            system_text.push(piece)
+                        }
+                    }
+                    continue
+                }
+                if role == "tool" {
+                    let call_id = if msg.get("tool_call_id") is .Some(idn) { idn.as_str() ?? "" } else { "" }
+                    let text = if msg.get("content") is .Some(cn) { extract_anthropic_text(cn) } else { "" }
+                    if msg_count > 0 { msgs_out.push(",") }
+                    msgs_out.push("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+                    msgs_out.push(std.json.encode(call_id))
+                    msgs_out.push(",\"content\":")
+                    msgs_out.push(std.json.encode(text))
+                    msgs_out.push("}]}")
+                    msg_count += 1
+                    continue
+                }
+                let text = if msg.get("content") is .Some(cn) { extract_anthropic_text(cn) } else { "" }
+                let has_tool_calls = false
+                if msg.get("tool_calls") is .Some(tcs) {
+                    if tcs.is_array() && tcs.len() > 0 {
+                        has_tool_calls = true
+                        if msg_count > 0 { msgs_out.push(",") }
+                        msgs_out.push("{\"role\":\"assistant\",\"content\":[")
+                        let emitted = 0u64
+                        if !text.is_empty() {
+                            msgs_out.push("{\"type\":\"text\",\"text\":")
+                            msgs_out.push(std.json.encode(text))
+                            msgs_out.push("}")
+                            emitted += 1
+                        }
+                        for j in 0..tcs.len() {
+                            let .Some(tc) = tcs.at(j) else { continue }
+                            let tid = if tc.get("id") is .Some(idn) { idn.as_str() ?? "toolu_0" } else { "toolu_0" }
+                            let tname = ""
+                            let targs = "{}"
+                            if tc.get("function") is .Some(fn_node) {
+                                if fn_node.get("name") is .Some(nn) { tname = nn.as_str() ?? "" }
+                                if fn_node.get("arguments") is .Some(an) {
+                                    if an.as_str() is .Some(arg_str) {
+                                        targs = valid_json_object_or_empty(arg_str)
+                                    } else if an.is_object() {
+                                        targs = an.encode()
+                                    }
+                                }
+                            }
+                            if emitted > 0 { msgs_out.push(",") }
+                            msgs_out.push("{\"type\":\"tool_use\",\"id\":")
+                            msgs_out.push(std.json.encode(tid))
+                            msgs_out.push(",\"name\":")
+                            msgs_out.push(std.json.encode(tname))
+                            msgs_out.push(",\"input\":")
+                            msgs_out.push(targs)
+                            msgs_out.push("}")
+                            emitted += 1
+                        }
+                        msgs_out.push("]}")
+                        msg_count += 1
+                    }
+                }
+                if !has_tool_calls {
+                    let mapped_role = if role == "assistant" { "assistant" } else { "user" }
+                    if msg_count > 0 { msgs_out.push(",") }
+                    msgs_out.push("{\"role\":")
+                    msgs_out.push(std.json.encode(mapped_role))
+                    msgs_out.push(",\"content\":")
+                    msgs_out.push(std.json.encode(text))
+                    msgs_out.push("}")
+                    msg_count += 1
+                }
+            }
+        }
+    }
+
+    let max_tokens = DEFAULT_ANTHROPIC_MAX_TOKENS
+    if root.get("max_tokens") is .Some(mt) {
+        if mt.as_u64() is .Some(v) {
+            if v > 0 { max_tokens = v }
+        }
+    } else if root.get("max_completion_tokens") is .Some(mct) {
+        if mct.as_u64() is .Some(v) {
+            if v > 0 { max_tokens = v }
+        }
+    }
+
+    let out = "{\"model\":"
+    out.push(std.json.encode(upstream_model.clone()))
+    out.push(",\"max_tokens\":")
+    out.push_u64(max_tokens)
+    if !system_text.is_empty() {
+        out.push(",\"system\":")
+        out.push(std.json.encode(system_text))
+    }
+    out.push(",\"messages\":[")
+    out.push(msgs_out)
+    out.push("]")
+    if root.get("temperature") is .Some(temp) {
+        if temp.is_number() {
+            out.push(",\"temperature\":")
+            out.push(temp.encode())
+        }
+    }
+    if root.get("top_p") is .Some(tp) {
+        if tp.is_number() {
+            out.push(",\"top_p\":")
+            out.push(tp.encode())
+        }
+    }
+    if root.get("stream") is .Some(st) {
+        if st.as_bool() is .Some(flag) {
+            out.push(",\"stream\":")
+            out.push(if flag { "true" } else { "false" })
+        }
+    }
+    if root.get("stop") is .Some(stop) {
+        if stop.as_str() is .Some(s) {
+            out.push(",\"stop_sequences\":[")
+            out.push(std.json.encode(s))
+            out.push("]")
+        } else if stop.is_array() && stop.len() > 0 {
+            out.push(",\"stop_sequences\":")
+            out.push(stop.encode())
+        }
+    }
+    if root.get("tools") is .Some(tools) {
+        if tools.is_array() && tools.len() > 0 {
+            out.push(",\"tools\":[")
+            let emitted = 0u64
+            for i in 0..tools.len() {
+                let .Some(tool) = tools.at(i) else { continue }
+                let .Some(fn_node) = tool.get("function") else { continue }
+                let tname = if fn_node.get("name") is .Some(nn) { nn.as_str() ?? "" } else { "" }
+                if tname.is_empty() { continue }
+                if emitted > 0 { out.push(",") }
+                out.push("{\"name\":")
+                out.push(std.json.encode(tname))
+                if fn_node.get("description") is .Some(dn) {
+                    if dn.as_str() is .Some(desc) {
+                        out.push(",\"description\":")
+                        out.push(std.json.encode(desc))
+                    }
+                }
+                if fn_node.get("parameters") is .Some(params) {
+                    out.push(",\"input_schema\":")
+                    out.push(params.encode())
+                } else {
+                    out.push(",\"input_schema\":{\"type\":\"object\",\"properties\":{}}")
+                }
+                out.push("}")
+                emitted += 1
+            }
+            out.push("]")
+        }
+    }
+    out.push("}")
+    .Some(out)
+}
+
+priv fn anthropic_error_to_openai(body: str) -> str {
+    let err_type = "api_error"
+    let err_msg = "upstream error"
+    let doc_res = try std.json.Doc.parse(body)
+    if doc_res is .Ok(doc) {
+        if doc.root().get("error") is .Some(err) {
+            if err.get("type") is .Some(t) {
+                if t.as_str() is .Some(ts) {
+                    if !ts.is_empty() { err_type = ts }
+                }
+            }
+            if err.get("message") is .Some(m) {
+                if m.as_str() is .Some(ms) {
+                    if !ms.is_empty() { err_msg = ms }
+                }
+            }
+        }
+    }
+    let out = "{\"error\":{\"message\":"
+    out.push(std.json.encode(err_msg))
+    out.push(",\"type\":")
+    out.push(std.json.encode(err_type))
+    out.push("}}")
+    out
+}
+
+priv fn anthropic_to_openai_response(body: str, public_model: str, status: u64) -> (str, Option<TokenUsage>) {
+    if status >= 400 {
+        return (anthropic_error_to_openai(body), .None)
+    }
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return (anthropic_error_to_openai(body), .None)
+    }
+    let root = doc.root()
+    let id = if root.get("id") is .Some(idn) { idn.as_str() ?? "chatcmpl-bloodfrost" } else { "chatcmpl-bloodfrost" }
+    let model = if !public_model.is_empty() {
+        public_model.clone()
+    } else if root.get("model") is .Some(mn) {
+        mn.as_str() ?? ""
+    } else {
+        ""
+    }
+    let finish_reason = if root.get("stop_reason") is .Some(sr) {
+        map_anthropic_stop_reason(sr.as_str() ?? "end_turn")
+    } else {
+        "stop"
+    }
+    let text_buf = ""
+    let tool_calls_buf = ""
+    let tool_calls_count = 0u64
+    if root.get("content") is .Some(content) {
+        if content.is_array() {
+            for i in 0..content.len() {
+                let .Some(block) = content.at(i) else { continue }
+                let btype = if block.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+                if btype == "text" {
+                    if block.get("text") is .Some(tn) {
+                        if tn.as_str() is .Some(piece) { text_buf.push(piece) }
+                    }
+                } else if btype == "tool_use" {
+                    let tid = if block.get("id") is .Some(idn) { idn.as_str() ?? "call_0" } else { "call_0" }
+                    let tname = if block.get("name") is .Some(nn) { nn.as_str() ?? "" } else { "" }
+                    let tinput = if block.get("input") is .Some(inp) { inp.encode() } else { "{}" }
+                    if tool_calls_count > 0 { tool_calls_buf.push(",") }
+                    tool_calls_buf.push("{\"id\":")
+                    tool_calls_buf.push(std.json.encode(tid))
+                    tool_calls_buf.push(",\"type\":\"function\",\"function\":{\"name\":")
+                    tool_calls_buf.push(std.json.encode(tname))
+                    tool_calls_buf.push(",\"arguments\":")
+                    tool_calls_buf.push(std.json.encode(tinput))
+                    tool_calls_buf.push("}}")
+                    tool_calls_count += 1
+                }
+            }
+        }
+    }
+    let usage = extract_usage(body)
+    let prompt_tokens = if usage is .Some(u) { u.prompt_tokens } else { 0 }
+    let completion_tokens = if usage is .Some(u) { u.completion_tokens } else { 0 }
+    let total_tokens = if usage is .Some(u) { u.total_tokens } else { prompt_tokens + completion_tokens }
+
+    let out = "{\"id\":"
+    out.push(std.json.encode(id))
+    out.push(",\"object\":\"chat.completion\",\"model\":")
+    out.push(std.json.encode(model))
+    out.push(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    if text_buf.is_empty() && tool_calls_count > 0 {
+        out.push("null")
+    } else {
+        out.push(std.json.encode(text_buf))
+    }
+    if tool_calls_count > 0 {
+        out.push(",\"tool_calls\":[")
+        out.push(tool_calls_buf)
+        out.push("]")
+    }
+    out.push("},\"finish_reason\":")
+    out.push(std.json.encode(finish_reason))
+    out.push("}],\"usage\":{\"prompt_tokens\":")
+    out.push_u64(prompt_tokens)
+    out.push(",\"completion_tokens\":")
+    out.push_u64(completion_tokens)
+    out.push(",\"total_tokens\":")
+    out.push_u64(total_tokens)
+    out.push("}}")
+    (out, usage)
+}
+
+priv struct AnthropicToOpenAiSse {
+    public_model: str,
+    chat_id: str,
+    sent_role: bool,
+    finished: bool,
+    finish_reason: str,
+    input_tokens: u64,
+    output_tokens: u64,
+    saw_usage: bool,
+    tool_index: u64,
+    line_buf: Vec<u8>,
+}
+
+priv fn new_anthropic_to_openai_sse(public_model: str) -> AnthropicToOpenAiSse {
+    AnthropicToOpenAiSse {
+        public_model: public_model.clone(),
+        chat_id: "chatcmpl-bloodfrost",
+        sent_role: false,
+        finished: false,
+        finish_reason: "stop",
+        input_tokens: 0,
+        output_tokens: 0,
+        saw_usage: false,
+        tool_index: 0,
+        line_buf: [],
+    }
+}
+
+priv struct OpenAiChunkSpec {
+    id: str,
+    model: str,
+    delta_json: str,
+    finish_reason: str,
+}
+
+priv fn emit_openai_chunk(mut out: str, chunk: OpenAiChunkSpec) {
+    out.push("data: {\"id\":")
+    out.push(std.json.encode(chunk.id.clone()))
+    out.push(",\"object\":\"chat.completion.chunk\",\"model\":")
+    out.push(std.json.encode(chunk.model.clone()))
+    out.push(",\"choices\":[{\"index\":0,\"delta\":")
+    out.push(chunk.delta_json)
+    out.push(",\"finish_reason\":")
+    if chunk.finish_reason.is_empty() {
+        out.push("null")
+    } else {
+        out.push(std.json.encode(chunk.finish_reason.clone()))
+    }
+    out.push("}]}\n\n")
+}
+
+priv fn emit_openai_finish(mut tr: AnthropicToOpenAiSse, mut out: str) {
+    if tr.finished { return }
+    emit_openai_chunk(mut out, OpenAiChunkSpec {
+        id: tr.chat_id.clone(),
+        model: tr.public_model.clone(),
+        delta_json: "{}",
+        finish_reason: tr.finish_reason.clone(),
+    })
+    if tr.saw_usage {
+        out.push("data: {\"id\":")
+        out.push(std.json.encode(tr.chat_id.clone()))
+        out.push(",\"object\":\"chat.completion.chunk\",\"model\":")
+        out.push(std.json.encode(tr.public_model.clone()))
+        out.push(",\"choices\":[],\"usage\":{\"prompt_tokens\":")
+        out.push_u64(tr.input_tokens)
+        out.push(",\"completion_tokens\":")
+        out.push_u64(tr.output_tokens)
+        out.push(",\"total_tokens\":")
+        out.push_u64(tr.input_tokens + tr.output_tokens)
+        out.push("}}\n\n")
+    }
+    out.push("data: [DONE]\n\n")
+    tr.finished = true
+}
+
+priv fn process_anthropic_sse_line(mut tr: AnthropicToOpenAiSse, line: str, mut out: str) {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("data:") { return }
+    let payload = trimmed[5..].trim()
+    if payload.is_empty() { return }
+    let doc = std.json.Doc.parse(payload) catch {
+        std.json.Bad { .. } => return
+    }
+    let root = doc.root()
+    let ev_type = if root.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if ev_type == "message_start" {
+        if root.get("message") is .Some(msg) {
+            if msg.get("id") is .Some(idn) {
+                if idn.as_str() is .Some(id) {
+                    if !id.is_empty() { tr.chat_id = id }
+                }
+            }
+            if tr.public_model.is_empty() {
+                if msg.get("model") is .Some(mn) {
+                    if mn.as_str() is .Some(m) { tr.public_model = m }
+                }
+            }
+            if msg.get("usage") is .Some(un) {
+                if usage_from_node(un) is .Some(u) {
+                    tr.input_tokens = u.prompt_tokens
+                    tr.output_tokens = u.completion_tokens
+                    tr.saw_usage = true
+                }
+            }
+        }
+        if !tr.sent_role {
+            tr.sent_role = true
+            emit_openai_chunk(mut out, OpenAiChunkSpec {
+                id: tr.chat_id.clone(),
+                model: tr.public_model.clone(),
+                delta_json: "{\"role\":\"assistant\"}",
+                finish_reason: "",
+            })
+        }
+        return
+    }
+    if ev_type == "content_block_start" {
+        if root.get("content_block") is .Some(cb) {
+            let cbtype = if cb.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+            if cbtype == "tool_use" {
+                let tid = if cb.get("id") is .Some(idn) { idn.as_str() ?? "call_0" } else { "call_0" }
+                let tname = if cb.get("name") is .Some(nn) { nn.as_str() ?? "" } else { "" }
+                let delta = "{\"tool_calls\":[{\"index\":"
+                delta.push_u64(tr.tool_index)
+                delta.push(",\"id\":")
+                delta.push(std.json.encode(tid))
+                delta.push(",\"type\":\"function\",\"function\":{\"name\":")
+                delta.push(std.json.encode(tname))
+                delta.push(",\"arguments\":\"\"}}]}")
+                emit_openai_chunk(mut out, OpenAiChunkSpec {
+                    id: tr.chat_id.clone(),
+                    model: tr.public_model.clone(),
+                    delta_json: delta,
+                    finish_reason: "",
+                })
+                tr.tool_index += 1
+            }
+        }
+        return
+    }
+    if ev_type == "content_block_delta" {
+        if root.get("delta") is .Some(delta) {
+            let dtype = if delta.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+            if dtype == "text_delta" {
+                if delta.get("text") is .Some(tn) {
+                    if tn.as_str() is .Some(text) {
+                        if !text.is_empty() {
+                            if !tr.sent_role {
+                                tr.sent_role = true
+                                emit_openai_chunk(mut out, OpenAiChunkSpec {
+                                    id: tr.chat_id.clone(),
+                                    model: tr.public_model.clone(),
+                                    delta_json: "{\"role\":\"assistant\"}",
+                                    finish_reason: "",
+                                })
+                            }
+                            let djson = "{\"content\":"
+                            djson.push(std.json.encode(text))
+                            djson.push("}")
+                            emit_openai_chunk(mut out, OpenAiChunkSpec {
+                                id: tr.chat_id.clone(),
+                                model: tr.public_model.clone(),
+                                delta_json: djson,
+                                finish_reason: "",
+                            })
+                        }
+                    }
+                }
+            } else if dtype == "input_json_delta" {
+                if delta.get("partial_json") is .Some(pn) {
+                    if pn.as_str() is .Some(partial) {
+                        if !partial.is_empty() {
+                            let idx = if tr.tool_index > 0 { tr.tool_index - 1 } else { 0 }
+                            let djson = "{\"tool_calls\":[{\"index\":"
+                            djson.push_u64(idx)
+                            djson.push(",\"function\":{\"arguments\":")
+                            djson.push(std.json.encode(partial))
+                            djson.push("}}]}")
+                            emit_openai_chunk(mut out, OpenAiChunkSpec {
+                                id: tr.chat_id.clone(),
+                                model: tr.public_model.clone(),
+                                delta_json: djson,
+                                finish_reason: "",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    if ev_type == "message_delta" {
+        if root.get("delta") is .Some(delta) {
+            if delta.get("stop_reason") is .Some(sr) {
+                if sr.as_str() is .Some(reason) {
+                    tr.finish_reason = map_anthropic_stop_reason(reason)
+                }
+            }
+        }
+        if root.get("usage") is .Some(un) {
+            if usage_from_node(un) is .Some(u) {
+                if u.prompt_tokens > 0 { tr.input_tokens = u.prompt_tokens }
+                tr.output_tokens = u.completion_tokens
+                tr.saw_usage = true
+            }
+        }
+        return
+    }
+    if ev_type == "message_stop" {
+        emit_openai_finish(mut tr, mut out)
+    }
+}
+
+priv fn feed_anthropic_to_openai_sse(mut tr: AnthropicToOpenAiSse, data: [u8]) -> str {
+    let out = ""
+    for i in 0..data.len() {
+        let c = data[i]
+        if c == '\n' {
+            let decoded = try std.text.from_utf8_slice(tr.line_buf.view_of())
+            if decoded is .Ok(line) {
+                process_anthropic_sse_line(mut tr, line, mut out)
+            }
+            tr.line_buf.clear()
+        } else {
+            tr.line_buf.push(c)
+        }
+    }
+    out
+}
+
+priv fn finish_anthropic_to_openai_sse(mut tr: AnthropicToOpenAiSse) -> str {
+    let out = ""
+    if !tr.line_buf.is_empty() {
+        let decoded = try std.text.from_utf8_slice(tr.line_buf.view_of())
+        if decoded is .Ok(line) {
+            process_anthropic_sse_line(mut tr, line, mut out)
+        }
+        tr.line_buf.clear()
+    }
+    emit_openai_finish(mut tr, mut out)
+    out
+}
+
+priv fn anthropic_to_openai_sse_usage(tr: AnthropicToOpenAiSse) -> Option<TokenUsage> {
+    if !tr.saw_usage { return .None }
+    .Some(TokenUsage {
+        prompt_tokens: tr.input_tokens,
+        completion_tokens: tr.output_tokens,
+        total_tokens: tr.input_tokens + tr.output_tokens,
+    })
+}
+
+priv fn doc_str(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn doc_u64(node: std.json.DocNode, key: str) -> u64 {
+    if node.get(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+}
+
+priv fn doc_bool(node: std.json.DocNode, key: str) -> bool {
+    if node.get(key) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+test "translate Anthropic Messages request to OpenAI Chat Completions with system and tools" {
+    let req = r#"{"model":"claude-sonnet-4","system":"You are helpful.","max_tokens":512,"temperature":0.2,"stream":true,"stop_sequences":["END"],"messages":[{"role":"user","content":[{"type":"text","text":"What is 2+2?"}]}],"tools":[{"name":"calc","description":"Calculate","input_schema":{"type":"object","properties":{"expr":{"type":"string"}}}}],"tool_choice":{"type":"any"}}"#
+    let .Some(out) = anthropic_to_openai_request(req, "gpt-4o") else {
+        assert false
+        return
+    }
+    let doc = std.json.Doc.parse(out)?
+    let root = doc.root()
+    assert doc_str(root, "model") == "gpt-4o"
+    assert doc_u64(root, "max_tokens") == 512
+    assert doc_bool(root, "stream")
+    assert doc_str(root, "tool_choice") == "required"
+    let .Some(msgs) = root.get("messages") else {
+        assert false
+        return
+    }
+    assert msgs.len() == 2
+    let .Some(m0) = msgs.at(0) else { assert false; return }
+    let .Some(m1) = msgs.at(1) else { assert false; return }
+    assert doc_str(m0, "role") == "system"
+    assert doc_str(m0, "content") == "You are helpful."
+    assert doc_str(m1, "role") == "user"
+    assert doc_str(m1, "content") == "What is 2+2?"
+    let .Some(tools) = root.get("tools") else { assert false; return }
+    assert tools.len() == 1
+    let .Some(t0) = tools.at(0) else { assert false; return }
+    let .Some(fn0) = t0.get("function") else { assert false; return }
+    assert doc_str(fn0, "name") == "calc"
+}
+
+test "translate OpenAI JSON response to Anthropic Messages JSON with usage and tool_use" {
+    let resp = r#"{"id":"chatcmpl-99","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"Calling tool","tool_calls":[{"id":"call_1","type":"function","function":{"name":"calc","arguments":"{\"expr\":\"2+2\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":15,"completion_tokens":9,"total_tokens":24}}"#
+    let (translated, usage) = openai_to_anthropic_response(resp, "claude-sonnet-4", 200)
+    let doc = std.json.Doc.parse(translated)?
+    let root = doc.root()
+    assert doc_str(root, "id") == "msg_chatcmpl-99"
+    assert doc_str(root, "type") == "message"
+    assert doc_str(root, "role") == "assistant"
+    assert doc_str(root, "model") == "claude-sonnet-4"
+    assert doc_str(root, "stop_reason") == "tool_use"
+    let .Some(content) = root.get("content") else { assert false; return }
+    assert content.len() == 2
+    let .Some(c0) = content.at(0) else { assert false; return }
+    let .Some(c1) = content.at(1) else { assert false; return }
+    assert doc_str(c0, "type") == "text"
+    assert doc_str(c0, "text") == "Calling tool"
+    assert doc_str(c1, "type") == "tool_use"
+    assert doc_str(c1, "name") == "calc"
+    let .Some(unode) = root.get("usage") else { assert false; return }
+    assert doc_u64(unode, "input_tokens") == 15
+    assert doc_u64(unode, "output_tokens") == 9
+    let .Some(u) = usage else {
+        assert false
+        return
+    }
+    assert u.total_tokens == 24
+}
+
+test "translate OpenAI SSE stream to Anthropic SSE events incrementally" {
+    let tr = new_openai_to_anthropic_sse("claude-sonnet-4")
+    let part1 = feed_openai_to_anthropic_sse(mut tr, "data: {\"id\":\"chatcmpl-7\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n")
+    assert part1.contains("event: message_start\n")
+    assert part1.contains("event: content_block_start\n")
+    assert part1.contains("event: content_block_delta\n")
+    assert part1.contains("\"text\":\"Hel\"")
+
+    let part2 = feed_openai_to_anthropic_sse(mut tr, "data: {\"id\":\"chatcmpl-7\",\"choices\":[{\"delta\":{\"content\":\"lo!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n")
+    assert part2.contains("\"text\":\"lo!\"")
+    assert part2.contains("event: content_block_stop\n")
+    assert part2.contains("event: message_delta\n")
+    assert part2.contains("\"stop_reason\":\"end_turn\"")
+    assert part2.contains("\"output_tokens\":4")
+    assert part2.contains("event: message_stop\n")
+
+    let tail = finish_openai_to_anthropic_sse(mut tr)
+    assert tail.is_empty()
+    let .Some(u) = openai_to_anthropic_sse_usage(tr) else {
+        assert false
+        return
+    }
+    assert u.prompt_tokens == 10
+    assert u.completion_tokens == 4
+    assert u.total_tokens == 14
+}
+
+test "translate OpenAI Chat Completions to Anthropic Messages request, JSON response, and SSE" {
+    let req = r#"{"model":"claude","messages":[{"role":"system","content":"Be brief"},{"role":"user","content":"Hi"}],"stream":false}"#
+    let .Some(ant_req) = openai_to_anthropic_request(req, "claude-sonnet-4-20250514") else {
+        assert false
+        return
+    }
+    let req_doc = std.json.Doc.parse(ant_req)?
+    assert doc_str(req_doc.root(), "model") == "claude-sonnet-4-20250514"
+    assert doc_str(req_doc.root(), "system") == "Be brief"
+    assert doc_u64(req_doc.root(), "max_tokens") == 4096
+
+    let ant_resp = r#"{"id":"msg_5","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"Hello!"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":3}}"#
+    let (oa_resp, usage) = anthropic_to_openai_response(ant_resp, "claude", 200)
+    let resp_doc = std.json.Doc.parse(oa_resp)?
+    assert doc_str(resp_doc.root(), "object") == "chat.completion"
+    let .Some(choices) = resp_doc.root().get("choices") else { assert false; return }
+    let .Some(ch0) = choices.at(0) else { assert false; return }
+    let .Some(msg0) = ch0.get("message") else { assert false; return }
+    assert doc_str(msg0, "content") == "Hello!"
+    assert doc_str(ch0, "finish_reason") == "stop"
+    let .Some(unode) = resp_doc.root().get("usage") else { assert false; return }
+    assert doc_u64(unode, "total_tokens") == 11
+    assert usage.is_some()
+
+    let sse_tr = new_anthropic_to_openai_sse("claude")
+    let out1 = feed_anthropic_to_openai_sse(mut sse_tr, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_8\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Yo\"}}\n\n")
+    assert out1.contains("\"role\":\"assistant\"")
+    assert out1.contains("\"content\":\"Yo\"")
+    let out2 = feed_anthropic_to_openai_sse(mut sse_tr, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    assert out2.contains("\"finish_reason\":\"stop\"")
+    assert out2.contains("\"total_tokens\":7")
+    assert out2.contains("data: [DONE]")
+}

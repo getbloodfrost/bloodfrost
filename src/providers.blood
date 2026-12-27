@@ -1,9 +1,19 @@
 namespace mini_proxy
 
+priv const DEFAULT_ANTHROPIC_VERSION: str = "2023-06-01"
+priv const DEFAULT_AZURE_API_VERSION: str = "2024-10-21"
+
 @derive(std.Json)
 pub struct UpstreamDef {
     pub name: str,
-    pub addr: str,
+    pub addr: str = "",
+    pub provider: str = "openai_compat",
+    pub api_key: str = "",
+    pub api_key_env: str = "",
+    pub tls: bool = false,
+    pub base_path: str = "",
+    pub anthropic_version: str = "",
+    pub api_version: str = "",
 }
 
 @derive(std.Json)
@@ -31,6 +41,7 @@ pub struct McpServerDef {
 pub struct FileGatewayConfig {
     pub listen: str = "127.0.0.1:0",
     pub state_dir: str = "",
+    pub zero_log: bool = false,
     pub upstreams: Vec<UpstreamDef> = [],
     pub routes: Vec<ModelRoute> = [],
     pub cache_max_entries: u64 = 0,
@@ -39,13 +50,202 @@ pub struct FileGatewayConfig {
     pub mcp_servers: Vec<McpServerDef> = [],
 }
 
+pub struct ResolvedTarget {
+    pub name: str,
+    pub addr: str,
+    pub model: str,
+    pub provider: str,
+    pub api_key: str,
+    pub api_key_env: str,
+    pub tls: bool,
+    pub base_path: str,
+    pub anthropic_version: str,
+    pub api_version: str,
+}
+
+priv fn normalize_provider_kind(provider: str) -> str {
+    let trimmed = provider.trim()
+    if trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "openai_compat") {
+        "openai_compat"
+    } else if std.text.eq_ignore_ascii_case(trimmed, "openai") {
+        "openai"
+    } else if std.text.eq_ignore_ascii_case(trimmed, "anthropic") {
+        "anthropic"
+    } else if std.text.eq_ignore_ascii_case(trimmed, "gemini") {
+        "gemini"
+    } else if std.text.eq_ignore_ascii_case(trimmed, "openrouter") {
+        "openrouter"
+    } else if std.text.eq_ignore_ascii_case(trimmed, "azure_openai") {
+        "azure_openai"
+    } else {
+        ""
+    }
+}
+
+priv fn valid_provider_kind(provider: str) -> bool {
+    !normalize_provider_kind(provider).is_empty()
+}
+
+priv fn provider_protocol(provider: str) -> str {
+    if normalize_provider_kind(provider) == "anthropic" {
+        "anthropic"
+    } else {
+        "openai"
+    }
+}
+
+priv fn default_provider_addr(provider: str) -> str {
+    let kind = normalize_provider_kind(provider)
+    if kind == "openai" {
+        "https://api.openai.com"
+    } else if kind == "anthropic" {
+        "https://api.anthropic.com"
+    } else if kind == "gemini" {
+        "https://generativelanguage.googleapis.com"
+    } else if kind == "openrouter" {
+        "https://openrouter.ai"
+    } else {
+        ""
+    }
+}
+
+priv fn effective_upstream_addr(u: UpstreamDef) -> str {
+    let trimmed = u.addr.trim()
+    if !trimmed.is_empty() { return trimmed }
+    default_provider_addr(u.provider)
+}
+
+priv fn resolve_upstream_endpoint(u: UpstreamDef) -> Option<ParsedEndpoint> {
+    let addr = effective_upstream_addr(u)
+    let .Some(ep) = parse_endpoint(addr, u.tls) else { return .None }
+    let kind = normalize_provider_kind(u.provider)
+    let base = trim_trailing_slash(u.base_path.trim())
+    if !base.is_empty() {
+        ep.base_path = base
+    } else if ep.base_path.is_empty() {
+        if kind == "gemini" && std.text.eq_ignore_ascii_case(ep.host, "generativelanguage.googleapis.com") {
+            ep.base_path = "/v1beta/openai"
+        } else if kind == "openrouter" && std.text.eq_ignore_ascii_case(ep.host, "openrouter.ai") {
+            ep.base_path = "/api"
+        }
+    }
+    .Some(ep)
+}
+
+priv fn resolve_target_endpoint(target: ResolvedTarget) -> Option<ParsedEndpoint> {
+    resolve_upstream_endpoint(UpstreamDef {
+        name: target.name.clone(),
+        addr: target.addr.clone(),
+        provider: target.provider.clone(),
+        api_key: "",
+        api_key_env: "",
+        tls: target.tls,
+        base_path: target.base_path.clone(),
+        anthropic_version: target.anthropic_version.clone(),
+        api_version: target.api_version.clone(),
+    })
+}
+
+priv fn sanitize_header_value(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c != '\r' && c != '\n' {
+            out.push(raw[i..i + 1])
+        }
+    }
+    out.trim()
+}
+
+priv fn resolve_target_api_key(target: ResolvedTarget) -> str {
+    sanitize_header_value(target.api_key)
+}
+
+priv fn provider_auth_headers(provider: str, api_key: str, anthropic_version: str) -> str {
+    let kind = normalize_provider_kind(provider)
+    let key = sanitize_header_value(api_key)
+    let out = ""
+    if kind == "anthropic" {
+        if !key.is_empty() {
+            out.push("x-api-key: ")
+            out.push(key)
+            out.push("\r\n")
+        }
+        let ver = sanitize_header_value(anthropic_version)
+        let final_ver = if ver.is_empty() { DEFAULT_ANTHROPIC_VERSION } else { ver }
+        out.push("anthropic-version: ")
+        out.push(final_ver)
+        out.push("\r\n")
+        return out
+    }
+    if kind == "azure_openai" {
+        if !key.is_empty() {
+            out.push("api-key: ")
+            out.push(key)
+            out.push("\r\n")
+        }
+        return out
+    }
+    if !key.is_empty() {
+        out.push("Authorization: Bearer ")
+        out.push(key)
+        out.push("\r\n")
+    }
+    out
+}
+
+priv struct UpstreamPathSpec {
+    provider: str,
+    base_path: str,
+    client_path: str,
+    api_version: str,
+}
+
+priv fn build_upstream_request_path(spec: UpstreamPathSpec) -> str {
+    let kind = normalize_provider_kind(spec.provider)
+    let base = trim_trailing_slash(spec.base_path.trim())
+    let path = spec.client_path.clone()
+    let joined = if base.is_empty() {
+        path
+    } else if kind == "azure_openai" && path.starts_with("/v1/") {
+        let out = base.clone()
+        out.push(path[3..])
+        out
+    } else if kind == "gemini" && (base.ends_with("/openai") || base.ends_with("/v1")) && path.starts_with("/v1/") {
+        let out = base.clone()
+        out.push(path[3..])
+        out
+    } else if base.ends_with("/v1") && path.starts_with("/v1/") {
+        let out = base.clone()
+        out.push(path[3..])
+        out
+    } else {
+        let out = base.clone()
+        out.push(path)
+        out
+    }
+    if kind == "azure_openai" {
+        let ver = sanitize_header_value(spec.api_version)
+        let final_ver = if ver.is_empty() { DEFAULT_AZURE_API_VERSION } else { ver }
+        if !joined.contains("api-version=") {
+            if joined.contains("?") {
+                joined.push("&api-version=")
+            } else {
+                joined.push("?api-version=")
+            }
+            joined.push(final_ver)
+        }
+    }
+    joined
+}
+
 pub fn load_gateway_config(path: str) -> FileGatewayConfig
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
     std.json.decode(text)?
 }
 
-pub fn resolve_route_targets(cfg: FileGatewayConfig, public_model: str) -> Vec<(str, str)> {
+priv fn resolve_route_targets(cfg: FileGatewayConfig, public_model: str) -> Vec<(str, str)> {
     let resolved: Vec<(str, str)> = []
     for route_index in 0..cfg.routes.len() {
         if cfg.routes[route_index].model != public_model { continue }
@@ -54,7 +254,37 @@ pub fn resolve_route_targets(cfg: FileGatewayConfig, public_model: str) -> Vec<(
             let target = route.targets[target_index].clone()
             for upstream_index in 0..cfg.upstreams.len() {
                 if cfg.upstreams[upstream_index].name == target.upstream {
-                    resolved.push((cfg.upstreams[upstream_index].addr.clone(), target.model.clone()))
+                    resolved.push((effective_upstream_addr(cfg.upstreams[upstream_index]), target.model.clone()))
+                    break
+                }
+            }
+        }
+    }
+    resolved
+}
+
+priv fn resolve_route_targets_full(cfg: FileGatewayConfig, public_model: str) -> Vec<ResolvedTarget> {
+    let resolved: Vec<ResolvedTarget> = []
+    for route_index in 0..cfg.routes.len() {
+        if cfg.routes[route_index].model != public_model { continue }
+        let route = cfg.routes[route_index].clone()
+        for target_index in 0..route.targets.len() {
+            let target = route.targets[target_index].clone()
+            for upstream_index in 0..cfg.upstreams.len() {
+                if cfg.upstreams[upstream_index].name == target.upstream {
+                    let u = cfg.upstreams[upstream_index]
+                    resolved.push(ResolvedTarget {
+                        name: u.name.clone(),
+                        addr: effective_upstream_addr(u),
+                        model: target.model.clone(),
+                        provider: normalize_provider_kind(u.provider),
+                        api_key: u.api_key.clone(),
+                        api_key_env: u.api_key_env.clone(),
+                        tls: u.tls,
+                        base_path: u.base_path.clone(),
+                        anthropic_version: u.anthropic_version.clone(),
+                        api_version: u.api_version.clone(),
+                    })
                     break
                 }
             }
@@ -72,16 +302,44 @@ pub fn config_model_list(cfg: FileGatewayConfig) -> str {
     models
 }
 
+priv fn public_upstream_json(u: UpstreamDef) -> str {
+    let body = "{\"name\":"
+    body.push(std.json.encode(u.name.clone()))
+    body.push(",\"addr\":")
+    body.push(std.json.encode(effective_upstream_addr(u)))
+    let kind = normalize_provider_kind(u.provider)
+    if kind != "openai_compat" {
+        body.push(",\"provider\":")
+        body.push(std.json.encode(kind))
+    }
+    if u.tls || effective_upstream_addr(u).starts_with("https://") {
+        body.push(",\"tls\":true")
+    }
+    if !u.api_key.is_empty() || !u.api_key_env.is_empty() {
+        body.push(",\"auth_configured\":true")
+    }
+    body.push("}")
+    body
+}
+
 priv fn providers_json(cfg: FileGatewayConfig) -> str {
-    std.json.encode(cfg.upstreams.clone())
+    let body = "["
+    for i in 0..cfg.upstreams.len() {
+        if i > 0 { body.push(",") }
+        body.push(public_upstream_json(cfg.upstreams[i]))
+    }
+    body.push("]")
+    body
 }
 
 pub fn providers_document_json(cfg: FileGatewayConfig) -> str {
     let body = ""
     body.push("{\"upstreams\":")
-    body.push(std.json.encode(cfg.upstreams.clone()))
+    body.push(providers_json(cfg))
     body.push(",\"routes\":")
     body.push(std.json.encode(cfg.routes.clone()))
+    body.push(",\"zero_log\":")
+    body.push(if cfg.zero_log { "true" } else { "false" })
     body.push("}")
     body
 }
@@ -93,6 +351,7 @@ test "gateway config loads JSON defaults and providers encode in order" {
         let cfg = load_gateway_config("/gateway.json")?
         assert cfg.listen == "127.0.0.1:0"
         assert cfg.state_dir == ""
+        assert !cfg.zero_log
         assert cfg.upstreams.len() == 2
         assert cfg.routes[0].model == "public"
         assert providers_json(cfg) == "[{\"name\":\"one\",\"addr\":\"127.0.0.1:9001\"},{\"name\":\"two\",\"addr\":\"127.0.0.1:9002\"}]"
@@ -143,4 +402,78 @@ test "gateway config loads cache settings and mcp_servers defaults" {
         assert cfg.mcp_servers[0].path == "/mcp"
         assert cfg.mcp_servers[1].prefix == ""
     }
+}
+
+test "top-6 provider profiles configure endpoints, paths, and auth headers without leaking keys" {
+    assert valid_provider_kind("openai")
+    assert valid_provider_kind("anthropic")
+    assert valid_provider_kind("gemini")
+    assert valid_provider_kind("openrouter")
+    assert valid_provider_kind("openai_compat")
+    assert valid_provider_kind("azure_openai")
+    assert !valid_provider_kind("unknown_vendor")
+
+    assert provider_protocol("anthropic") == "anthropic"
+    assert provider_protocol("openai") == "openai"
+    assert provider_protocol("gemini") == "openai"
+    assert provider_protocol("openrouter") == "openai"
+    assert provider_protocol("azure_openai") == "openai"
+    assert provider_protocol("openai_compat") == "openai"
+
+    assert provider_auth_headers("openai", "sk-test", "") == "Authorization: Bearer sk-test\r\n"
+    assert provider_auth_headers("gemini", "gk-test", "") == "Authorization: Bearer gk-test\r\n"
+    assert provider_auth_headers("openrouter", "or-test", "") == "Authorization: Bearer or-test\r\n"
+    assert provider_auth_headers("openai_compat", "", "") == ""
+    assert provider_auth_headers("anthropic", "ak-test", "") == "x-api-key: ak-test\r\nanthropic-version: 2023-06-01\r\n"
+    assert provider_auth_headers("anthropic", "ak-test", "2024-01-01") == "x-api-key: ak-test\r\nanthropic-version: 2024-01-01\r\n"
+    assert provider_auth_headers("azure_openai", "az-test", "") == "api-key: az-test\r\n"
+
+    let .Some(gem_ep) = resolve_upstream_endpoint(UpstreamDef { name: "g", provider: "gemini" }) else {
+        assert false
+        return
+    }
+    assert gem_ep.tls
+    assert gem_ep.host == "generativelanguage.googleapis.com"
+    assert gem_ep.base_path == "/v1beta/openai"
+    assert build_upstream_request_path(UpstreamPathSpec {
+        provider: "gemini",
+        base_path: gem_ep.base_path,
+        client_path: "/v1/chat/completions",
+        api_version: "",
+    }) == "/v1beta/openai/chat/completions"
+
+    let .Some(or_ep) = resolve_upstream_endpoint(UpstreamDef { name: "or", provider: "openrouter" }) else {
+        assert false
+        return
+    }
+    assert or_ep.tls
+    assert or_ep.base_path == "/api"
+    assert build_upstream_request_path(UpstreamPathSpec {
+        provider: "openrouter",
+        base_path: or_ep.base_path,
+        client_path: "/v1/chat/completions",
+        api_version: "",
+    }) == "/api/v1/chat/completions"
+
+    let az_path = build_upstream_request_path(UpstreamPathSpec {
+        provider: "azure_openai",
+        base_path: "/openai/deployments/gpt4o",
+        client_path: "/v1/chat/completions",
+        api_version: "2024-10-21",
+    })
+    assert az_path == "/openai/deployments/gpt4o/chat/completions?api-version=2024-10-21"
+
+    let secret_cfg = FileGatewayConfig {
+        zero_log: true,
+        upstreams: [UpstreamDef {
+            name: "claude",
+            provider: "anthropic",
+            api_key: "sk-ant-super-secret",
+        }],
+        routes: [],
+    }
+    let doc = providers_document_json(secret_cfg)
+    assert !doc.contains("sk-ant-super-secret")
+    assert doc.contains("\"auth_configured\":true")
+    assert doc.contains("\"zero_log\":true")
 }
