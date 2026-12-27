@@ -1,14 +1,17 @@
-<p align="left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/assets/bloodfrost-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="website/assets/bloodfrost-logo-light.svg">
-    <img alt="Bloodfrost" src="website/assets/bloodfrost-logo-dark.svg" height="44">
-  </picture>
-</p>
+<div align="center">
+  <img src="website/assets/bloodfrost-logo-dark.svg#gh-dark-mode-only" alt="Bloodfrost" height="56">
+  <img src="website/assets/bloodfrost-logo-light.svg#gh-light-mode-only" alt="Bloodfrost" height="56">
+  <br><br>
+  <strong>Clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway written in Blood 0.0.25.</strong>
+  <br>
+  Streaming SSE · Model Alias Rewriting · Argon2id Accounts · Teams &amp; RBAC · <code>vk_blood_</code> Virtual Keys · Budgets · Embedded Admin Console
+  <br><br>
+  <a href="https://github.com/getbloodfrost/bloodfrost/actions/workflows/ci.yml"><img src="https://github.com/getbloodfrost/bloodfrost/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-cf3036" alt="Apache-2.0 License"></a>
+  <img src="https://img.shields.io/badge/Blood-0.0.25-93c5fd?labelColor=10141e" alt="Blood 0.0.25">
+</div>
 
-# Bloodfrost
-
-A clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** with streaming SSE, model alias rewriting, Argon2id accounts, teams & strict RBAC, `vk_blood_` virtual keys, request budgets, audit logs, and an embedded admin console.
+<br>
 
 > **Pre-alpha security notice:** Bloodfrost is built on Blood 0.0.25, a pre-alpha toolchain whose standard-library cryptography (`std.crypto`) is unaudited. Terminate TLS in a hardened reverse proxy and bind management endpoints to loopback or a private mesh — see [SECURITY.md](SECURITY.md).
 
