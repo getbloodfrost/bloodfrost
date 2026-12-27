@@ -578,6 +578,13 @@ pub fn main() -> u8 {
         if !args.is_empty() && args[0] == "import-bifrost" {
             return run_import_bifrost_cli(args)
         }
+        if parse_cli_action(args) is .Some(action) {
+            return run_cli_action(action)
+        }
+        if !args.is_empty() && args[0] == "--validate-config" {
+            std.sys.Stdio.eprintln("usage: bloodfrost --validate-config FILE")
+            return 1u8
+        }
         let .Some(parsed) = parse_cli(args) else { return 2 }
         let .Some(cfg) = resolve_gateway_config(parsed) else { return 2 }
         provide { std.tasks.PoolTasks, PluginHost.Noop } {
