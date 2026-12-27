@@ -55,6 +55,34 @@ curl -sS http://127.0.0.1:8081/v1/chat/completions \
   -d '{"model":"local/mistral","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
+## Importing from Bifrost
+
+Bloodfrost includes a zero-dependency importer (`bloodfrost import-bifrost`) plus a stdlib-only Python SQLite extractor (`tools/extract_bifrost.py`). It transfers only what maps cleanly to Bloodfrost without force-fitting unsupported semantics, and prints a JSON report listing every imported and skipped item.
+
+```sh
+# 1. Optional: extract Bifrost SQLite databases (read-only) into a JSON bundle
+python3 tools/extract_bifrost.py \
+  --config-db /path/to/config.db \
+  --logs-db /path/to/logs.db \
+  --out /tmp/bifrost-bundle.json
+
+# 2. Preview what transfers vs. what is skipped (no files modified)
+./bloodfrost import-bifrost \
+  --input /tmp/bifrost-bundle.json \
+  --state ~/.local/state/bloodfrost \
+  --out-config ./gateway.json \
+  --dry-run
+
+# 3. Run the import (also works directly on a Bifrost config.json)
+./bloodfrost import-bifrost \
+  --input /tmp/bifrost-bundle.json \
+  --state ~/.local/state/bloodfrost \
+  --out-config ./gateway.json
+```
+
+- **Imported:** teams, plaintext/decrypted `sk-bf-*` virtual keys (hashed with BLAKE3 and accepted via both `Authorization: Bearer` and `x-bf-vk`), 1-minute (`1m`/`60s`) request RPM limits, plain-HTTP OpenAI-compatible upstreams & routes, cumulative key usage totals, recent request logs (up to the 500-entry retention cap), and audit logs.
+- **Explicitly skipped & reported:** HTTPS/API-key cloud providers and non-OpenAI provider protocols, USD rolling budgets, customer hierarchies, non-1m rate limits, wildcard `"*"` or conflicting per-key model allowlists, encrypted/unresolved `env.*` secrets, user password hashes/SSO identities, and unsupported feature sections (MCP, plugins, guardrails, cache, webhooks, etc.).
+
 ## Supported API Endpoints
 
 | Group | Endpoints |

@@ -24,6 +24,18 @@ pub fn extract_bearer(header_block: str) -> Option<str> {
     .None
 }
 
+pub fn extract_gateway_key(header_block: str) -> Option<str> {
+    for line in header_block.split("\n") {
+        let .Ok(header) = try line.split_once(":") else { continue }
+        if !std.text.eq_ignore_ascii_case(header.before.trim(), "x-bf-vk") { continue }
+        let value = header.after.trim()
+        let parts = value.split_whitespace()
+        if parts.len() != 1 { continue }
+        return .Some(parts[0].clone())
+    }
+    extract_bearer(header_block)
+}
+
 pub fn request_method_and_path(request_line: str) -> Option<(str, str)> {
     let parts = request_line.split(" ")
     if parts.len() != 3 || parts[2] != "HTTP/1.1" || parts[0].is_empty() || parts[1].is_empty() {
@@ -54,6 +66,15 @@ test "bearer extraction accepts case insensitive authorization headers" {
     assert extract_bearer("Authorization: Basic abc123") == .None
     assert extract_bearer("X-Authorization: Bearer abc123") == .None
     assert extract_bearer("Authorization: Bearer") == .None
+}
+
+test "gateway key extraction accepts x-bf-vk and falls back to bearer" {
+    assert extract_gateway_key("Host: example\r\nAuthorization: Bearer vk_blood_1") == .Some("vk_blood_1")
+    assert extract_gateway_key("Host: example\r\nx-bf-vk: sk-bf-123\r\n") == .Some("sk-bf-123")
+    assert extract_gateway_key("X-BF-VK: sk-bf-upper") == .Some("sk-bf-upper")
+    assert extract_gateway_key("Authorization: Bearer dummy\r\nx-bf-vk: sk-bf-real") == .Some("sk-bf-real")
+    assert extract_gateway_key("x-bf-vk:   ") == .None
+    assert extract_gateway_key("x-bf-vk: two tokens") == .None
 }
 
 test "request parsing returns method and path only for HTTP 1.1" {
