@@ -1,899 +1,340 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bloodfrost — Native OpenAI-Compatible LLM Gateway</title>
-<link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
-<link rel="canonical" href="https://getbloodfrost.github.io/bloodfrost/">
-<meta name="description" content="Bloodfrost: one native Blood binary for OpenAI-compatible LLM routing, streaming SSE, Argon2id accounts, team RBAC, virtual keys, budgets, and an embedded admin console.">
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="Bloodfrost">
-<meta property="og:title" content="Bloodfrost — Native OpenAI-Compatible LLM Gateway">
-<meta property="og:description" content="Native single-binary LLM gateway in Blood. Free multi-user Argon2id RBAC, zero-DB state, streaming SSE, virtual keys, budgets, and EU-sovereign cloud on Hetzner Germany.">
-<meta property="og:url" content="https://getbloodfrost.github.io/bloodfrost/">
-<meta property="og:image" content="https://getbloodfrost.github.io/bloodfrost/assets/bloodfrost-social-card.png">
-<meta property="og:image:type" content="image/png">
-<meta property="og:image:width" content="1280">
-<meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood · Apache-2.0 Open-Core">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Bloodfrost — Native OpenAI-Compatible LLM Gateway">
-<meta name="twitter:description" content="Native single-binary LLM gateway in Blood. Free multi-user Argon2id RBAC, zero-DB state, streaming SSE, virtual keys, budgets, and EU-sovereign cloud on Hetzner Germany.">
-<meta name="twitter:image" content="https://getbloodfrost.github.io/bloodfrost/assets/bloodfrost-social-card.png">
-<meta name="twitter:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood · Apache-2.0 Open-Core">
-<style>
-  :root {
-    --bg: #090b10;
-    --surface: #10141e;
-    --surface-2: #151b28;
-    --border: #222b3e;
-    --control-border: #62728e;
-    --text: #eef2f8;
-    --muted: #8b98b2;
-    --code-muted: #8b98b2;
-    --accent: #ef4444;
-    --primary: #cf3036;
-    --primary-hover: #b91c1c;
-    --frost: #93c5fd;
-    --frost-bg: rgba(147, 197, 253, 0.12);
-    --frost-border: rgba(147, 197, 253, 0.34);
-    --focus: #93c5fd;
-    --accent-soft: rgba(239, 68, 68, 0.14);
-    --green: #22c55e;
-    --green-soft: rgba(34, 197, 94, 0.14);
-    --amber-soft: rgba(245, 158, 11, 0.14);
-    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: var(--sans);
-    background: radial-gradient(circle at 86% -8%, rgba(147, 197, 253, 0.1), transparent 42%), radial-gradient(circle at 16% 0%, rgba(239, 68, 68, 0.12), transparent 44%), var(--bg);
-    color: var(--text);
-    line-height: 1.5;
-  }
-  button { font-family: inherit; }
-  :where(a, button):focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 3px;
-  }
-  .skip-link {
-    position: absolute;
-    left: -9999px;
-    top: 8px;
-    background: var(--primary);
-    color: #fff;
-    padding: 8px 14px;
-    border-radius: 8px;
-    font-weight: 600;
-    text-decoration: none;
-    z-index: 50;
-  }
-  .skip-link:focus { left: 12px; }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 14px;
-    padding: 20px 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .brand {
-    font-weight: 700;
-    font-size: 1.05rem;
-    letter-spacing: -0.02em;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    color: var(--text);
-    text-decoration: none;
-  }
-  .dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 999px;
-    background: var(--accent);
-    box-shadow: 0 0 10px rgba(239, 68, 68, 0.7);
-  }
-  nav { display: flex; flex-wrap: wrap; gap: 18px; font-size: 0.92rem; }
-  nav a { color: var(--muted); text-decoration: none; font-weight: 500; }
-  nav a:hover { color: var(--text); }
-
-  .hero { padding: 56px 0 48px; }
-  .hero-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-    gap: 28px;
-    align-items: center;
-  }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 5px 12px;
-    border-radius: 999px;
-    font-size: 0.8rem;
-    font-weight: 600;
-    background: var(--accent-soft);
-    color: #fca5a5;
-    border: 1px solid rgba(239, 68, 68, 0.35);
-    margin-bottom: 18px;
-  }
-  h1 {
-    font-size: clamp(2rem, 4.4vw, 3.2rem);
-    line-height: 1.08;
-    letter-spacing: -0.035em;
-    margin: 0 0 16px;
-  }
-  .lead {
-    font-size: 1.08rem;
-    color: var(--muted);
-    max-width: 54ch;
-    margin: 0 0 26px;
-  }
-  .actions { display: flex; flex-wrap: wrap; gap: 12px; }
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-height: 42px;
-    padding: 10px 18px;
-    border-radius: 8px;
-    font-weight: 600;
-    font-size: 0.94rem;
-    text-decoration: none;
-    border: 1px solid var(--control-border);
-    color: var(--text);
-    background: var(--surface-2);
-    cursor: pointer;
-    transition: background .12s ease, border-color .12s ease;
-  }
-  .btn:hover { background: #1a2233; border-color: #8b98b2; }
-  .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
-  .btn.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
-  .btn.sm { min-height: 32px; padding: 4px 10px; font-size: 0.8rem; }
-
-  .code-shell {
-    min-width: 0;
-    background: #0c0f17;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    overflow: hidden;
-  }
-  .code-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
-    font-size: 0.8rem;
-    color: var(--muted);
-    font-family: var(--mono);
-  }
-  .code-card {
-    margin: 0;
-    padding: 18px 20px;
-    white-space: pre;
-    overflow-x: auto;
-    line-height: 1.65;
-    tab-size: 2;
-    font-family: var(--mono);
-    font-size: 0.85rem;
-    color: #dbe5f5;
-  }
-  .code-card .dim { color: var(--code-muted); }
-
-  .brand-lockup { display: block; height: 28px; width: auto; }
-  .brand-lockup.sm { height: 22px; }
-  .console-preview {
-    margin-top: 28px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    overflow: hidden;
-  }
-  .cp-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
-    background: #0c0f17;
-    font-family: var(--mono);
-    font-size: 0.78rem;
-    color: var(--muted);
-  }
-  .cp-shell {
-    display: grid;
-    grid-template-columns: 196px minmax(0, 1fr);
-  }
-  .cp-side {
-    background: var(--surface);
-    border-right: 1px solid var(--border);
-    padding: 14px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-size: 0.8rem;
-    color: var(--muted);
-  }
-  .cp-nav-item {
-    padding: 6px 10px;
-    border-radius: 6px;
-    border: 1px solid transparent;
-  }
-  .cp-nav-item.active {
-    background: linear-gradient(90deg, rgba(239,68,68,.14), rgba(147,197,253,.08));
-    border-color: var(--frost-border);
-    color: var(--text);
-    font-weight: 600;
-  }
-  .cp-main { padding: 16px 18px; background: var(--bg); }
-  .cp-kpis {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 12px;
-  }
-  .cp-kpi {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-  }
-  .cp-kpi span { display: block; font-size: 0.72rem; color: var(--muted); }
-  .cp-kpi strong { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
-  .cp-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 9px 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface);
-    font-size: 0.8rem;
-  }
-  .cp-pill {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 0.72rem;
-    font-weight: 600;
-    background: var(--green-soft);
-    color: #86efac;
-    border: 1px solid rgba(34,197,94,.3);
-  }
-  .cp-pill.frost {
-    background: var(--frost-bg);
-    color: #dbeafe;
-    border-color: var(--frost-border);
-  }
-  @media (max-width: 720px) {
-    .cp-shell { grid-template-columns: 1fr; }
-    .cp-side { border-right: 0; border-bottom: 1px solid var(--border); flex-direction: row; overflow-x: auto; }
-    .cp-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-  .flow {
-    margin-top: 32px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 18px 20px;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.3fr) auto minmax(0, 1fr);
-    gap: 12px;
-    align-items: center;
-  }
-  .flow-node {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px 14px;
-  }
-  .flow-node.center {
-    border-color: rgba(239, 68, 68, 0.45);
-    background: linear-gradient(180deg, rgba(239, 68, 68, 0.08), rgba(16, 20, 30, 0.9));
-  }
-  .flow-node strong { display: block; font-size: 0.92rem; margin-bottom: 3px; }
-  .flow-node span { display: block; font-size: 0.82rem; color: var(--muted); font-family: var(--mono); }
-  .flow-arrow { color: var(--muted); font-family: var(--mono); font-weight: 700; text-align: center; }
-
-  .notice {
-    margin: 28px 0 36px;
-    padding: 14px 18px;
-    border-radius: 10px;
-    border: 1px solid rgba(245, 158, 11, 0.35);
-    background: var(--amber-soft);
-    color: #fde68a;
-    font-size: 0.88rem;
-  }
-  .notice a { color: #fff; }
-
-  .stats {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
-    gap: 14px;
-    margin: 0 0 56px;
-  }
-  .stat {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 18px 20px;
-  }
-  .stat strong {
-    display: block;
-    font-size: 1.35rem;
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums;
-  }
-  .stat span { color: var(--muted); font-size: 0.86rem; }
-
-  section { margin-bottom: 64px; }
-  h2 { font-size: 1.55rem; letter-spacing: -0.025em; margin: 0 0 18px; }
-  .section-lead { color: var(--muted); margin: -8px 0 22px; max-width: 64ch; font-size: 0.96rem; }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
-    gap: 16px;
-  }
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 20px;
-  }
-  .card h3 { margin: 0 0 8px; font-size: 1.02rem; }
-  .card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
-  code { font-family: var(--mono); font-size: 0.86em; }
-
-  .table-wrap {
-    max-width: 100%;
-    overflow-x: auto;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-  }
-  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; min-width: 620px; }
-  th, td { text-align: left; padding: 13px 16px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; background: rgba(255,255,255,0.02); }
-  tbody th { color: var(--text); font-size: 0.9rem; text-transform: none; letter-spacing: 0; background: transparent; }
-  tr:last-child td, tr:last-child th { border-bottom: none; }
-  .ok { color: #86efac; font-weight: 600; white-space: nowrap; }
-  .frost-text { color: #dbeafe; font-weight: 600; }
-  .muted-cell { color: var(--muted); }
-
-  .tiers {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 16px;
-    margin-bottom: 22px;
-  }
-  .tier {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 22px 20px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  .tier.cloud {
-    border-color: var(--frost-border);
-    background: linear-gradient(180deg, rgba(147, 197, 253, 0.08), rgba(16, 20, 30, 0.96) 46%);
-  }
-  .tier.enterprise {
-    border-color: rgba(239, 68, 68, 0.34);
-  }
-  .tier-head {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 8px;
-  }
-  .tier h3 {
-    margin: 0;
-    font-size: 1.08rem;
-    letter-spacing: -0.015em;
-  }
-  .tier-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 0.74rem;
-    font-weight: 600;
-    border: 1px solid var(--border);
-  }
-  .tier-badge.oss {
-    background: var(--green-soft);
-    color: #86efac;
-    border-color: rgba(34, 197, 94, 0.34);
-  }
-  .tier-badge.ent {
-    background: var(--accent-soft);
-    color: #fca5a5;
-    border-color: rgba(239, 68, 68, 0.38);
-  }
-  .tier-badge.eu {
-    background: var(--frost-bg);
-    color: #dbeafe;
-    border-color: var(--frost-border);
-  }
-  .tier-desc {
-    margin: 0;
-    color: var(--muted);
-    font-size: 0.9rem;
-  }
-  .tier-list {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    display: grid;
-    gap: 8px;
-    font-size: 0.89rem;
-    color: #dbe5f5;
-  }
-  .tier-list li {
-    position: relative;
-    padding-left: 18px;
-  }
-  .tier-list li::before {
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 0.56em;
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    background: var(--green);
-  }
-  .tier.enterprise .tier-list li::before { background: var(--accent); }
-  .tier.cloud .tier-list li::before { background: var(--frost); }
-  .tier-foot {
-    margin-top: auto;
-    padding-top: 8px;
-  }
-  .tier-foot .btn { width: 100%; }
-
-  .steps {
-    display: grid;
-    gap: 16px;
-  }
-  .step-title {
-    margin: 0 0 8px;
-    font-size: 0.95rem;
-    font-weight: 600;
-    color: var(--text);
-  }
-  .step-note {
-    margin: 8px 0 0;
-    font-size: 0.88rem;
-    color: var(--muted);
-  }
-
-  footer {
-    border-top: 1px solid var(--border);
-    padding: 26px 0 44px;
-    color: var(--muted);
-    font-size: 0.88rem;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 12px;
-  }
-  footer a { color: var(--text); text-decoration: none; }
-  footer a:hover { text-decoration: underline; }
-  .footer-links { display: flex; flex-wrap: wrap; gap: 16px; }
-
-  @media (max-width: 960px) {
-    .tiers { grid-template-columns: 1fr; }
-  }
-  @media (max-width: 860px) {
-    .hero-grid { grid-template-columns: 1fr; }
-    .flow { grid-template-columns: 1fr; }
-    .flow-arrow { transform: rotate(90deg); }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    * { transition: none !important; scroll-behavior: auto !important; }
-  }
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bloodfrost — A single-binary LLM gateway</title>
+  <meta name="description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses, route across providers and manage team budgets in one native binary.">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="canonical" href="https://www.bloodfrost.ai/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Bloodfrost">
+  <meta property="og:title" content="Bloodfrost — A single-binary LLM gateway">
+  <meta property="og:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses, route across providers and manage team budgets in one native binary.">
+  <meta property="og:url" content="https://www.bloodfrost.ai/">
+  <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Bloodfrost — A single-binary LLM gateway">
+  <meta name="twitter:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses, route across providers and manage team budgets in one native binary.">
+  <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta name="twitter:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
 </head>
 <body>
-  <a class="skip-link" href="#main-content">Skip to main content</a>
-  <div class="wrap">
-    <header>
-      <a class="brand" href="#"><img class="brand-lockup" src="assets/bloodfrost-logo-dark.svg" alt="Bloodfrost"></a>
-      <nav aria-label="Primary navigation">
-        <a href="#features">Features</a>
-        <a href="#editions">Open-Core &amp; Cloud</a>
-        <a href="#endpoints">API Endpoints</a>
-        <a href="#quickstart">Quickstart</a>
-        <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
-      </nav>
-    </header>
-
-    <main id="main-content">
-      <section class="hero">
-        <div class="hero-grid">
-          <div>
-            <div class="pill">Apache-2.0 · Blood 0.0.25 · Single Native Binary</div>
-            <h1>One gateway for your LLM infrastructure.</h1>
-            <p class="lead">
-              Route OpenAI-compatible requests to your models, issue team-scoped <code>bfrost_</code> keys, and enforce request budgets from a single native binary — no runtime or database required.
-            </p>
-            <div class="actions">
-              <a class="btn primary" href="#quickstart">Run locally</a>
-              <a class="btn" href="#endpoints">Explore the API</a>
-            </div>
-          </div>
-
-          <div class="code-shell">
-            <div class="code-bar">
-              <span>build &amp; launch</span>
-              <button class="btn sm" type="button" data-copy="hero-code">Copy</button>
-            </div>
-            <pre class="code-card"><code id="hero-code"><span class="dim"># Requires Blood 0.0.25</span>
-cd src
-blood build --release -o ../bloodfrost
-
-cd ..
-./bloodfrost \
-  --listen 127.0.0.1:8081 \
-  --upstream 127.0.0.1:8000 \
-  --models local/mistral=mistral-5-nano \
-  --state ~/.local/state/bloodfrost</code></pre>
-          </div>
-        </div>
-
-        <div class="flow" aria-label="Request flow diagram">
-          <div class="flow-node">
-            <strong>Any OpenAI Client</strong>
-            <span>Authorization: Bearer bfrost_...</span>
-          </div>
-          <div class="flow-arrow" aria-hidden="true">-&gt;</div>
-          <div class="flow-node center">
-            <strong>Bloodfrost (:8081)</strong>
-            <span>Argon2id RBAC · Budgets · Model Rewrite · SSE</span>
-          </div>
-          <div class="flow-arrow" aria-hidden="true">-&gt;</div>
-          <div class="flow-node">
-            <strong>Upstream Inference</strong>
-            <span>vLLM / OpenAI-compatible backends</span>
-          </div>
-        </div>
-
-        <div class="console-preview" aria-label="Embedded Bloodfrost Admin Console preview">
-          <div class="cp-bar">
-            <span>GET /admin · Embedded Zero-CDN Console</span>
-            <span class="cp-pill">Online</span>
-          </div>
-          <div class="cp-shell">
-            <div class="cp-side">
-              <div style="padding:2px 6px 8px;"><img class="brand-lockup sm" src="assets/bloodfrost-logo-dark.svg" alt="Bloodfrost"></div>
-              <div class="cp-nav-item active">Overview</div>
-              <div class="cp-nav-item">Virtual Keys</div>
-              <div class="cp-nav-item">Teams &amp; Models</div>
-              <div class="cp-nav-item">Users</div>
-              <div class="cp-nav-item">Usage &amp; Budgets</div>
-              <div class="cp-nav-item">Audit Logs</div>
-            </div>
-            <div class="cp-main">
-              <div class="cp-kpis">
-                <div class="cp-kpi"><span>Models</span><strong>4</strong></div>
-                <div class="cp-kpi"><span>Active Keys</span><strong>12</strong></div>
-                <div class="cp-kpi"><span>Teams</span><strong>3</strong></div>
-                <div class="cp-kpi"><span>Requests</span><strong>18,420</strong></div>
-              </div>
-              <div class="cp-row">
-                <span><strong>fx-workstation</strong> · <code>bfrost_••••••••</code></span>
-                <span><span class="cp-pill frost">local/mistral</span> <span class="cp-pill">Active</span></span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="notice">
-          <strong>Pre-alpha notice:</strong> Bloodfrost is built on Blood 0.0.25 (pre-alpha) whose standard-library cryptography is unaudited. Terminate TLS in a hardened reverse proxy and bind management APIs to loopback or a private mesh — see <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">SECURITY.md</a>.
-        </div>
-
-        <div class="stats">
-          <div class="stat"><strong>Single Binary</strong><span>Zero external runtime dependencies</span></div>
-          <div class="stat"><strong>16 MiB Limit</strong><span>Streaming chat &amp; embedding request bodies</span></div>
-          <div class="stat"><strong>Argon2id + RBAC</strong><span>Salted KDF, 24h TTL, strict team isolation</span></div>
-          <div class="stat"><strong>M1–M10 Verified</strong><span>41/41 checks · 35/35 tests · 0 lint (Blood 0.0.25)</span></div>
-        </div>
-      </section>
-
-      <section id="features">
-        <h2>Engineered for real inference workloads</h2>
-        <div class="grid">
-          <div class="card">
-            <h3>Incremental SSE &amp; Exact Framing</h3>
-            <p>Streams every upstream chunk immediately, handles exact Content-Length and chunked transfer encoding, and detects downstream disconnects promptly via a single reused poller.</p>
-          </div>
-          <div class="card">
-            <h3>Model Alias Rewriting</h3>
-            <p>Expose clean provider-prefixed names like <code>local/mistral</code> while rewriting only the top-level JSON <code>model</code> field for upstream vLLM engines.</p>
-          </div>
-          <div class="card">
-            <h3>Key-Prefix Coexistence</h3>
-            <p>Virtual keys use the <code>bfrost_</code> prefix so any reverse proxy can route traffic side-by-side with existing gateways for zero-downtime migration.</p>
-          </div>
-          <div class="card">
-            <h3>Teams, RBAC &amp; Audit Trails</h3>
-            <p>Bootstrap administrators, isolate teams by allowed models, enforce cross-team key privacy, and record attributed admin actions durably across restarts.</p>
-          </div>
-          <div class="card">
-            <h3>Durable Local State</h3>
-            <p>Atomic file-locked JSON persistence with fsync durability — no external Postgres or Redis required to get started.</p>
-          </div>
-          <div class="card">
-            <h3>Embedded Admin Console</h3>
-            <p>Self-contained management console at <code>/admin</code> with zero external CDN requests, confirmation dialogs, and strict text-only DOM rendering.</p>
-          </div>
-        </div>
-      </section>
-
-      <section id="editions">
-        <h2>Open-Core &amp; EU Sovereign Cloud</h2>
-        <p class="section-lead">
-          Multi-user RBAC and single-binary deployment stay free forever under <strong>Apache-2.0</strong>. Upgrade only when you need enterprise identity, EU PII/DLP guardrails, HA clustering, or dedicated managed hosting in Germany.
-        </p>
-
-        <div class="tiers">
-          <div class="tier">
-            <div class="tier-head">
-              <span class="tier-badge oss">Apache-2.0 · Free Forever</span>
-              <h3>Bloodfrost OSS</h3>
-            </div>
-            <p class="tier-desc">Self-hosted zero-dependency binary with team isolation out of the box.</p>
-            <ul class="tier-list">
-              <li>Single native Blood binary — zero Postgres, Redis, or runtime overhead</li>
-              <li>Free multi-user Argon2id accounts, teams &amp; strict RBAC</li>
-              <li>OpenAI-compatible SSE streaming, failover &amp; model alias rewriting</li>
-              <li><code>bfrost_</code> virtual keys, token accounting, RPM/budget caps &amp; embedded <code>/admin</code></li>
-              <li>Durable atomic file-locked state &amp; attributed admin audit logs</li>
-            </ul>
-            <div class="tier-foot">
-              <a class="btn primary" href="#quickstart">Deploy OSS locally</a>
-            </div>
-          </div>
-
-          <div class="tier enterprise">
-            <div class="tier-head">
-              <span class="tier-badge ent">Self-Hosted Commercial</span>
-              <h3>Bloodfrost Enterprise</h3>
-            </div>
-            <p class="tier-desc">Governance, compliance, and high-availability add-ons for regulated teams.</p>
-            <ul class="tier-list">
-              <li>Everything in Bloodfrost OSS on the same Apache-2.0 core</li>
-              <li>SSO (SAML 2.0 / OIDC) &amp; automated SCIM directory provisioning</li>
-              <li>EU PII / DLP redaction &amp; prompt/response policy guardrails</li>
-              <li>Multi-node HA clustering &amp; distributed rate-limit enforcement</li>
-              <li>SIEM streaming exports, compliance bundles &amp; commercial SLAs</li>
-            </ul>
-            <div class="tier-foot">
-              <a class="btn" href="https://github.com/getbloodfrost/bloodfrost/issues/new/choose">Inquire via GitHub</a>
-            </div>
-          </div>
-
-          <div class="tier cloud">
-            <div class="tier-head">
-              <span class="tier-badge eu">Hetzner Germany · EU-Sovereign</span>
-              <h3>Bloodfrost Cloud</h3>
-            </div>
-            <p class="tier-desc">Managed EU-sovereign LLM gateway hosted exclusively in German data centers.</p>
-            <ul class="tier-list">
-              <li>Hosted exclusively on Hetzner Germany (Falkenstein / Nuremberg)</li>
-              <li>100% EU data residency &amp; GDPR-first — zero US hyperscaler sub-processors</li>
-              <li>Includes Enterprise SSO/SCIM, EU PII/DLP redaction &amp; SIEM forwarding</li>
-              <li>Managed TLS termination, automated upgrades &amp; encrypted snapshots</li>
-              <li>Dedicated single-tenant isolation with predictable European pricing</li>
-            </ul>
-            <div class="tier-foot">
-              <a class="btn" href="https://github.com/getbloodfrost/bloodfrost/issues/new/choose">Request EU Cloud access</a>
-            </div>
-          </div>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Capability</th>
-                <th scope="col">OSS (Apache-2.0)</th>
-                <th scope="col">Enterprise</th>
-                <th scope="col">Bloodfrost Cloud (DE)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th scope="row">Deployment &amp; Storage</th>
-                <td class="ok">Single binary, zero DB</td>
-                <td>Self-hosted HA cluster</td>
-                <td class="frost-text">Managed on Hetzner DE</td>
-              </tr>
-              <tr>
-                <th scope="row">Multi-User RBAC &amp; Team Isolation</th>
-                <td class="ok">Included free</td>
-                <td class="ok">Included + custom roles</td>
-                <td class="ok">Included + custom roles</td>
-              </tr>
-              <tr>
-                <th scope="row">Virtual Keys, Budgets &amp; <code>/admin</code></th>
-                <td class="ok">Included</td>
-                <td class="ok">Included</td>
-                <td class="ok">Included</td>
-              </tr>
-              <tr>
-                <th scope="row">SSO (SAML / OIDC) &amp; SCIM</th>
-                <td class="muted-cell">&mdash;</td>
-                <td class="ok">Included</td>
-                <td class="ok">Included</td>
-              </tr>
-              <tr>
-                <th scope="row">EU PII / DLP Redaction</th>
-                <td class="muted-cell">&mdash;</td>
-                <td class="ok">Included</td>
-                <td class="ok">Included</td>
-              </tr>
-              <tr>
-                <th scope="row">HA Clustering &amp; SIEM Streaming</th>
-                <td class="muted-cell">&mdash;</td>
-                <td class="ok">Included</td>
-                <td class="ok">Included</td>
-              </tr>
-              <tr>
-                <th scope="row">Data Residency</th>
-                <td>Your infrastructure</td>
-                <td>Your infrastructure</td>
-                <td class="frost-text">Germany (EU-sovereign)</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="endpoints">
-        <h2>Supported API endpoints</h2>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th scope="col">Capability</th><th scope="col">Endpoints</th><th scope="col">Status</th></tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>OpenAI Proxy &amp; Failover</td>
-                <td><code>POST /v1/chat/completions</code>, <code>POST /v1/embeddings</code>, <code>GET /v1/models</code>, <code>GET /api/providers</code>, <code>GET /health</code></td>
-                <td class="ok">Verified</td>
-              </tr>
-              <tr>
-                <td>Accounts &amp; Sessions</td>
-                <td><code>POST /api/auth/bootstrap</code>, <code>POST /api/auth/login</code>, <code>POST /api/auth/logout</code>, <code>GET /api/auth/me</code>, <code>POST /api/auth/change-password</code></td>
-                <td class="ok">Verified</td>
-              </tr>
-              <tr>
-                <td>Users, Teams &amp; Strict RBAC</td>
-                <td><code>POST/GET /api/users</code>, <code>PUT /api/users/{id}/status</code>, <code>POST/GET /api/teams</code>, <code>POST /api/teams/{id}/members</code></td>
-                <td class="ok">Verified</td>
-              </tr>
-              <tr>
-                <td>Virtual Keys, Tokens &amp; RPM</td>
-                <td><code>POST/GET /api/virtual-keys</code>, <code>POST /api/virtual-keys/{id}/rotate</code>, <code>DELETE /api/virtual-keys/{id}</code>, <code>429</code> request/token/RPM caps</td>
-                <td class="ok">Verified</td>
-              </tr>
-              <tr>
-                <td>Usage, Request &amp; Audit Logs</td>
-                <td><code>GET /api/governance/usage</code>, <code>GET /api/governance/logs</code>, <code>GET /api/governance/audit-logs</code>, <code>GET /admin</code></td>
-                <td class="ok">Verified</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="quickstart">
-        <h2>Quickstart</h2>
-        <p class="section-lead">
-          Build from source with <strong>Blood 0.0.25</strong>, point <code>--upstream</code> at your local (<code>127.0.0.1:8000</code>) or remote OpenAI-compatible engine, and bootstrap your first admin inside the embedded console.
-        </p>
-
-        <div class="steps">
-          <div class="card">
-            <h3 class="step-title">1. Clone, verify, and build the binary</h3>
-            <div class="code-shell">
-              <div class="code-bar">
-                <span>build</span>
-                <button class="btn sm" type="button" data-copy="qs-build">Copy</button>
-              </div>
-              <pre class="code-card"><code id="qs-build">git clone https://github.com/getbloodfrost/bloodfrost.git
-cd bloodfrost/src
-blood check &amp;&amp; blood --json lint &amp;&amp; blood test
-blood build --release -o ../bloodfrost</code></pre>
-            </div>
-          </div>
-
-          <div class="card">
-            <h3 class="step-title">2. Start the gateway with durable state</h3>
-            <div class="code-shell">
-              <div class="code-bar">
-                <span>run</span>
-                <button class="btn sm" type="button" data-copy="qs-run">Copy</button>
-              </div>
-              <pre class="code-card"><code id="qs-run">cd ..
-./bloodfrost \
-  --listen 127.0.0.1:8081 \
-  --upstream 127.0.0.1:8000 \
-  --models local/mistral=mistral-5-nano \
-  --state ~/.local/state/bloodfrost</code></pre>
-            </div>
-            <p class="step-note">Replace <code>127.0.0.1:8000</code> with any reachable host:port serving an OpenAI-compatible API.</p>
-          </div>
-
-          <div class="card">
-            <h3 class="step-title">3. Bootstrap in the console and send your first request</h3>
-            <p class="step-note" style="margin-top:0;margin-bottom:12px;">
-              Open <code>http://127.0.0.1:8081/admin</code> in your browser, choose <strong>First-run setup</strong> to create your admin account with a strong password, create a team with an allowed model, and issue a <code>bfrost_</code> key.
-            </p>
-            <div class="code-shell">
-              <div class="code-bar">
-                <span>first request</span>
-                <button class="btn sm" type="button" data-copy="qs-curl">Copy</button>
-              </div>
-              <pre class="code-card"><code id="qs-curl">curl -sS http://127.0.0.1:8081/v1/chat/completions \
-  -H 'Authorization: Bearer bfrost_YOUR_KEY' \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"local/mistral","messages":[{"role":"user","content":"Hello"}]}'</code></pre>
-            </div>
-          </div>
-        </div>
-      </section>
-    </main>
-
-    <footer>
-      <span style="display:inline-flex;align-items:center;gap:10px;"><img class="brand-lockup sm" src="assets/bloodfrost-logo-dark.svg" alt="Bloodfrost"> <span>Apache-2.0 Open-Core · Built natively in Blood 0.0.25</span></span>
-      <div class="footer-links">
-        <a href="https://github.com/getbloodfrost/bloodfrost">Repository</a>
-        <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/LICENSE">License</a>
-        <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
-        <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <a class="brand" href="/"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></a>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="#editions">Editions</a>
+      <a class="repo" href="https://github.com/getbloodfrost/bloodfrost">GitHub
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3H13V12" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      </a>
+    </nav>
+  </header>
+  <main id="main">
+    <div class="hero">
+      <h1>An LLM gateway<br>in a single binary<span>.</span></h1>
+      <p>Route OpenAI and Anthropic API calls, stream responses, and set per-key budgets. Bloodfrost is open source with zero runtime dependencies.</p>
+      <div class="actions">
+        <a class="primary" href="#quickstart">Run locally
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1V14M2.5 8.5 8 14l5.5-5.5" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
+        </a>
+        <a href="/docs/">Read the docs
+          <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 8H14M8 2L14 8 8 14" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+        </a>
       </div>
-    </footer>
-  </div>
+      <img class="drawing" src="/assets/gateway.svg" width="640" height="500" alt="">
+    </div>
 
-  <script>
-  document.querySelectorAll("[data-copy]").forEach(btn => {
-    btn.onclick = async () => {
-      const target = document.getElementById(btn.dataset.copy);
-      if (!target) return;
-      const text = target.textContent;
-      const done = () => {
-        const prev = btn.textContent;
-        btn.textContent = "Copied";
-        setTimeout(() => { if (btn.textContent === "Copied") btn.textContent = prev; }, 1600);
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        try { await navigator.clipboard.writeText(text); done(); return; } catch (_) {}
-      }
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try { if (document.execCommand("copy")) done(); } catch (_) {}
-      document.body.removeChild(ta);
-    };
-  });
-  </script>
+    <section class="features" id="features" aria-label="Gateway features">
+      <div>
+        <svg viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M3 14h5c6 0 5-9 11-9h5m-4-4 4 4-4 4M8 14c6 0 5 9 11 9h5m-4-4 4 4-4 4"/>
+          <path stroke="#cf3036" d="M3 14h5"/>
+        </svg>
+        <h2>6 providers &amp; translation</h2>
+        <p>Translate between OpenAI <code>/v1/chat/completions</code> and Anthropic <code>/v1/messages</code>. Route <code>/v1/embeddings</code> to compatible models. Get TLS 1.3, incremental SSE and automatic failover.</p>
+        <p><a href="/docs/configuration/#providers">Provider guide</a></p>
+      </div>
+      <div>
+        <svg viewBox="0 0 28 28" aria-hidden="true">
+          <rect x="2" y="10" width="8" height="8" rx="1.5"/><path d="M10 14h5m5-9h-3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3"/>
+          <circle cx="23" cy="5" r="3" stroke="#c12e35"/><circle cx="23" cy="23" r="3"/>
+        </svg>
+        <h2>MCP gateway</h2>
+        <p>Connect tools through one Model Context Protocol JSON-RPC endpoint at <code>/mcp</code>. Prefix tool names by server and restrict access with <code>allowed_teams</code>.</p>
+        <p><a href="/docs/configuration/#mcp">Configure MCP</a></p>
+      </div>
+      <div>
+        <svg viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M14 19a6 6 0 1 1-5-5L20.5 2.5H26V8h-4v4h-4v3z"/>
+          <circle cx="7" cy="21" r="1.3" stroke="#cf3036"/>
+        </svg>
+        <h2>Virtual keys &amp; budgets</h2>
+        <p>Rotate <code>bfrost_</code> keys instantly. Set team model allowlists and cap requests, tokens or RPM per key. Clients get <code>429</code> at the limit. Imported <code>sk-bf-*</code> keys work with <code>x-bf-vk</code>.</p>
+        <p><a href="/docs/api/#keys">Manage keys</a></p>
+      </div>
+      <div>
+        <svg viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M3 4v20h22M7 17l6-6 4 4 8-10"/><path stroke="#c12e35" d="M19 5h6v6"/>
+        </svg>
+        <h2>Exact-match cache &amp; metrics</h2>
+        <p>Bound local response caching by entry count and TTL. Scrape <code>bloodfrost_*</code> metrics with Prometheus at <code>/metrics</code>. Use <code>--zero-log</code> for metadata-only request logs.</p>
+        <p><a href="/docs/api/#metrics">See all metrics</a></p>
+      </div>
+      <div>
+        <svg viewBox="0 0 28 28" aria-hidden="true">
+          <rect x="2" y="4" width="24" height="20" rx="2"/>
+          <path d="M2 10h24M9 10v14"/><path d="M6 7h2" stroke="#cf3036"/>
+        </svg>
+        <h2>Zero-DB admin console</h2>
+        <p>Manage Argon2id accounts, teams and role-based access at <code>/admin</code>. The embedded console needs no CDN. File locks, atomic writes and <code>fsync</code> keep state on disk without Postgres or Redis.</p>
+        <p><a href="/docs/architecture/#state">Explore storage</a></p>
+      </div>
+      <div>
+        <svg viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M3 6h4c6 0 7 8 13 8h5m-6-6 6 6-6 6"/><path d="M3 22h4c5 0 6-6 10-7" stroke="#c12e35"/>
+        </svg>
+        <h2>Drop-in Bifrost migration</h2>
+        <p>Extract SQLite data read-only. Preview imports and skipped records with the zero-dependency <code>bloodfrost import-bifrost --dry-run</code> command before moving traffic.</p>
+        <p><a href="/migrate/bifrost/">Migrate from Bifrost</a></p>
+      </div>
+      <p class="provider-list"><strong>Providers</strong> <code>openai</code> <code>anthropic</code> <code>gemini</code> <code>openrouter</code> <code>azure_openai</code> <code>openai_compat</code> (vLLM, Ollama)</p>
+    </section>
+
+    <section class="split" id="quickstart">
+      <div class="intro">
+        <h2>Quickstart</h2>
+        <p>Run a gateway on loopback with an OpenAI API key and a local model for failover. For a local-only setup, follow <a href="/docs/">Getting started</a>.</p>
+        <p class="security"><strong>Pre-alpha.</strong> Blood 0.0.25 uses unaudited cryptography. Terminate TLS at a hardened reverse proxy and keep management endpoints private. <a href="/docs/architecture/#security">Security guidance</a></p>
+      </div>
+      <ol class="steps">
+        <li>
+          <h3>Download a single binary</h3>
+          <p>Choose your platform for <a href="https://github.com/getbloodfrost/bloodfrost/releases/tag/v0.1.0-alpha.19">v0.1.0-alpha.19</a>. Run these commands in an empty directory to download, verify and unpack the archive.</p>
+          <div class="tabs" data-label="Operating system and architecture">
+            <div class="panel" id="linux-x86_64" data-tab="Linux x86_64">
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-linux-x86_64.tar.gz">Linux x86_64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <div class="sample">
+                <div class="sample-bar">Linux x86_64</div>
+                <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.19
+pkg=bloodfrost-0.1.0-alpha.19-linux-x86_64
+curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
+curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
+grep -F "  $pkg.tar.gz" SHA256SUMS.txt | sha256sum -c - &amp;&amp;
+tar -xzf "$pkg.tar.gz" &amp;&amp;
+cd "$pkg"</code></pre>
+              </div>
+            </div>
+            <div class="panel" id="linux-arm64" data-tab="Linux arm64">
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-linux-arm64.tar.gz">Linux arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <div class="sample">
+                <div class="sample-bar">Linux arm64</div>
+                <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.19
+pkg=bloodfrost-0.1.0-alpha.19-linux-arm64
+curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
+curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
+grep -F "  $pkg.tar.gz" SHA256SUMS.txt | sha256sum -c - &amp;&amp;
+tar -xzf "$pkg.tar.gz" &amp;&amp;
+cd "$pkg"</code></pre>
+              </div>
+            </div>
+            <div class="panel" id="macos-arm64" data-tab="macOS arm64">
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-macos-arm64.tar.gz">macOS arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <div class="sample">
+                <div class="sample-bar">macOS arm64</div>
+                <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.19
+pkg=bloodfrost-0.1.0-alpha.19-macos-arm64
+curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
+curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
+grep -F "  $pkg.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - &amp;&amp;
+tar -xzf "$pkg.tar.gz" &amp;&amp;
+cd "$pkg"</code></pre>
+              </div>
+            </div>
+          </div>
+          <details>
+            <summary>Build from source</summary>
+            <p>Install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.25">Blood 0.0.25</a>, then build from a fresh checkout. The final command puts you in the repository root with the binary.</p>
+            <div class="sample">
+              <div class="sample-bar">Shell</div>
+              <pre class="code-card"><code>git clone https://github.com/getbloodfrost/bloodfrost.git
+cd bloodfrost/src
+blood pkg fetch
+TERM=dumb blood check
+TERM=dumb blood --json lint
+TERM=dumb blood test
+TERM=dumb blood build --release -o ../bloodfrost
+cd ..</code></pre>
+            </div>
+          </details>
+        </li>
+        <li>
+          <h3>Configure failover, cache &amp; MCP</h3>
+          <p>Save this as <code>gateway.json</code>. Set <code>OPENAI_API_KEY</code> in the gateway environment. Replace <code>local-model</code> with the model served on port 8000 and point <code>catalog</code> at your MCP server, or omit <code>mcp_servers</code>.</p>
+          <div class="sample">
+            <div class="sample-bar">gateway.json</div>
+            <pre class="code-card"><code>{
+  "listen": "127.0.0.1:8081",
+  "state_dir": "./state",
+  "upstreams": [
+    {"name": "primary", "provider": "openai",
+     "api_key_env": "OPENAI_API_KEY"},
+    {"name": "local", "provider": "openai_compat",
+     "addr": "127.0.0.1:8000"}
+  ],
+  "routes": [
+    {"model": "chat", "targets": [
+      {"upstream": "primary", "model": "gpt-4o-mini"},
+      {"upstream": "local", "model": "local-model"}
+    ]},
+    {"model": "local-chat", "targets": [
+      {"upstream": "local", "model": "local-model"}
+    ]}
+  ],
+  "cache_max_entries": 128,
+  "cache_ttl_secs": 300,
+  "mcp_servers": [
+    {"name": "catalog", "addr": "127.0.0.1:9100",
+     "prefix": "docs", "allowed_teams": ["engineering"]}
+  ]
+}</code></pre>
+          </div>
+          <p>The <code>chat</code> route tries OpenAI first. The separate <code>local-chat</code> route can use the <a href="/docs/configuration/#cache">cache</a>.</p>
+          <p>Check the file if you built from current source. Skip this check on <code>v0.1.0-alpha.19</code>, which predates the validation flag.</p>
+          <div class="sample">
+            <div class="sample-bar">Source build only</div>
+            <pre class="code-card"><code>./bloodfrost --validate-config gateway.json</code></pre>
+          </div>
+          <div class="sample">
+            <div class="sample-bar">Start the gateway</div>
+            <pre class="code-card"><code>./bloodfrost --config gateway.json</code></pre>
+          </div>
+        </li>
+        <li>
+          <h3>Swap your SDK <code>base_url</code></h3>
+          <p>Open <a href="http://127.0.0.1:8081/admin">/admin</a>, choose <strong>First-run setup</strong> and create an administrator. Sign in, add the <code>engineering</code> team, allow <code>chat</code> and <code>local-chat</code>, then issue a virtual key. In a second terminal, set <code>BLOODFROST_KEY</code> to that key.</p>
+          <div class="tabs" data-label="Client example">
+            <div class="panel" id="openai-python" data-tab="OpenAI · Python">
+              <div class="sample">
+                <div class="sample-bar">OpenAI Python</div>
+                <pre class="code-card"><code>import os
+from openai import OpenAI
+
+client = OpenAI(
+    api_key=os.environ["BLOODFROST_KEY"],
+    base_url="http://127.0.0.1:8081/v1",
+)
+reply = client.chat.completions.create(
+    model="chat",
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(reply.choices[0].message.content)</code></pre>
+              </div>
+            </div>
+            <div class="panel" id="openai-js" data-tab="OpenAI · JS">
+              <div class="sample">
+                <div class="sample-bar">OpenAI JavaScript</div>
+                <pre class="code-card"><code>import OpenAI from "openai";
+
+const client = new OpenAI({
+  apiKey: process.env.BLOODFROST_KEY,
+  baseURL: "http://127.0.0.1:8081/v1",
+});
+const reply = await client.chat.completions.create({
+  model: "chat",
+  messages: [{ role: "user", content: "Hello" }],
+});
+console.log(reply.choices[0].message.content);</code></pre>
+              </div>
+            </div>
+            <div class="panel" id="anthropic" data-tab="Anthropic">
+              <div class="sample">
+                <div class="sample-bar">Anthropic Python</div>
+                <pre class="code-card"><code>import os
+from anthropic import Anthropic
+
+client = Anthropic(
+    api_key=os.environ["BLOODFROST_KEY"],
+    base_url="http://127.0.0.1:8081",
+)
+reply = client.messages.create(
+    model="chat",
+    max_tokens=128,
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(reply.content[0].text)</code></pre>
+              </div>
+            </div>
+            <div class="panel" id="curl" data-tab="curl">
+              <div class="sample">
+                <div class="sample-bar">curl</div>
+                <pre class="code-card"><code>curl -sS http://127.0.0.1:8081/v1/chat/completions \
+  -H "Authorization: Bearer $BLOODFROST_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "chat",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'</code></pre>
+              </div>
+            </div>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section class="split editions" id="editions">
+      <div class="intro">
+        <h2>Editions</h2>
+        <p>Bloodfrost follows an open-core model. The gateway is a clean-room implementation written in Blood. <a href="/docs/">Read the docs</a>.</p>
+      </div>
+      <dl>
+        <div>
+          <dt>Bloodfrost OSS</dt>
+          <dd>Free under <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/LICENSE">Apache-2.0</a>, including multi-user RBAC, budgets and the console. <a href="/migrate/bifrost/">Migrate from Bifrost</a>.</dd>
+        </div>
+        <div>
+          <dt>Bloodfrost Enterprise</dt>
+          <dd>Commercial plugins for SSO via OIDC or SAML, SCIM provisioning, EU PII/DLP guardrails, high-availability clustering, and SIEM exports.</dd>
+        </div>
+        <div>
+          <dt>Bloodfrost Cloud</dt>
+          <dd>Managed, EU-sovereign hosting on Hetzner infrastructure in Germany.</dd>
+        </div>
+      </dl>
+    </section>
+  </main>
+  <footer>
+    <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
+    <div>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+    </div>
+  </footer>
+
+  <template id="copy-button">
+    <button class="copy" type="button">
+      <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.3" fill="none" aria-hidden="true">
+        <rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>
+        <path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/>
+      </svg>
+      <span>Copy</span>
+    </button>
+  </template>
+  <div id="copy-status" class="sr-only" role="status"></div>
 </body>
 </html>

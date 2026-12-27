@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Getting started · Bloodfrost</title>
+  <meta name="description" content="Install Bloodfrost, connect a local model, set up your first team and make a request through the OpenAI or Anthropic SDK.">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="canonical" href="https://www.bloodfrost.ai/docs/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Bloodfrost">
+  <meta property="og:title" content="Getting started · Bloodfrost">
+  <meta property="og:description" content="Install Bloodfrost, connect a local model, set up your first team and make a request through the OpenAI or Anthropic SDK.">
+  <meta property="og:url" content="https://www.bloodfrost.ai/docs/">
+  <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Getting started · Bloodfrost">
+  <meta name="twitter:description" content="Install Bloodfrost, connect a local model, set up your first team and make a request through the OpenAI or Anthropic SDK.">
+  <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta name="twitter:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <a class="brand" href="/"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></a>
+    <nav aria-label="Main">
+      <a href="/#features">Features</a>
+      <a href="/docs/" aria-current="location">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="/#editions">Editions</a>
+      <a class="repo" href="https://github.com/getbloodfrost/bloodfrost">GitHub
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3H13V12" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      </a>
+    </nav>
+  </header>
+  <main class="guide">
+    <aside class="sidebar">
+      <nav aria-label="Documentation">
+        <p class="eyebrow">Documentation</p>
+        <a href="/docs/" aria-current="page">Getting started</a>
+        <div class="pagemap">
+          <a href="#install">Install a binary</a>
+          <a href="#build">Build from source</a>
+          <a href="#start">Start a local gateway</a>
+          <a href="#bootstrap">Create your first team</a>
+          <a href="#clients">Send a request</a>
+        </div>
+        <a href="/docs/configuration/">Configuration</a>
+        <a href="/docs/api/">API &amp; metrics</a>
+        <a href="/docs/architecture/">Architecture</a>
+        <a href="/migrate/bifrost/" class="migration">Migrate from Bifrost</a>
+      </nav>
+    </aside>
+    <article id="main">
+      <p class="eyebrow">Quickstart</p>
+      <h1>Getting started</h1>
+      <p class="lead">Put a gateway in front of a local model, create a team and send your first request with a virtual key.</p>
+      <p class="note"><strong>Pre-alpha.</strong> Blood 0.0.25 uses unaudited cryptography. Terminate TLS at a hardened reverse proxy and keep management endpoints private. <a href="/docs/architecture/#security">Security guidance</a></p>
+
+      <h2 id="install">Install a binary</h2>
+      <p>Choose your platform for <a href="https://github.com/getbloodfrost/bloodfrost/releases/tag/v0.1.0-alpha.19">v0.1.0-alpha.19</a>. Run these commands in an empty directory to download, verify and unpack the archive.</p>
+      <div class="tabs" data-label="Operating system and architecture">
+        <div class="panel" id="linux-x86_64" data-tab="Linux x86_64">
+          <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-linux-x86_64.tar.gz">Linux x86_64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+          <div class="sample">
+            <div class="sample-bar">Linux x86_64</div>
+            <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.19
+pkg=bloodfrost-0.1.0-alpha.19-linux-x86_64
+curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
+curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
+grep -F "  $pkg.tar.gz" SHA256SUMS.txt | sha256sum -c - &amp;&amp;
+tar -xzf "$pkg.tar.gz" &amp;&amp;
+cd "$pkg"</code></pre>
+          </div>
+        </div>
+        <div class="panel" id="linux-arm64" data-tab="Linux arm64">
+          <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-linux-arm64.tar.gz">Linux arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+          <div class="sample">
+            <div class="sample-bar">Linux arm64</div>
+            <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.19
+pkg=bloodfrost-0.1.0-alpha.19-linux-arm64
+curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
+curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
+grep -F "  $pkg.tar.gz" SHA256SUMS.txt | sha256sum -c - &amp;&amp;
+tar -xzf "$pkg.tar.gz" &amp;&amp;
+cd "$pkg"</code></pre>
+          </div>
+        </div>
+        <div class="panel" id="macos-arm64" data-tab="macOS arm64">
+          <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-macos-arm64.tar.gz">macOS arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+          <div class="sample">
+            <div class="sample-bar">macOS arm64</div>
+            <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.19
+pkg=bloodfrost-0.1.0-alpha.19-macos-arm64
+curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
+curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
+grep -F "  $pkg.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - &amp;&amp;
+tar -xzf "$pkg.tar.gz" &amp;&amp;
+cd "$pkg"</code></pre>
+          </div>
+        </div>
+      </div>
+      <h2 id="build">Build from source</h2>
+      <p>Install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.25">Blood 0.0.25</a>, then build from a fresh checkout. The final command puts you in the repository root with the binary.</p>
+      <div class="sample">
+        <div class="sample-bar">Shell</div>
+        <pre class="code-card"><code>git clone https://github.com/getbloodfrost/bloodfrost.git
+cd bloodfrost/src
+blood pkg fetch
+TERM=dumb blood check
+TERM=dumb blood --json lint
+TERM=dumb blood test
+TERM=dumb blood build --release -o ../bloodfrost
+cd ..</code></pre>
+      </div>
+
+      <h2 id="start">Start a local gateway</h2>
+      <p>Use an OpenAI-compatible server such as vLLM on port 8000. Replace <code>local-model</code> with the model ID your server exposes. Applications will use the shorter alias <code>chat</code>.</p>
+      <div class="sample">
+        <div class="sample-bar">Shell</div>
+        <pre class="code-card"><code>./bloodfrost \
+  --listen 127.0.0.1:8081 \
+  --upstream 127.0.0.1:8000 \
+  --models chat=local-model \
+  --state ./state</code></pre>
+      </div>
+      <p>Keep the process running. From a second terminal, check the listener and confirm that <code>chat</code> appears in the model list. These checks do not contact your model server.</p>
+      <div class="sample">
+        <div class="sample-bar">Check the gateway</div>
+        <pre class="code-card"><code>curl -fsS http://127.0.0.1:8081/health
+curl -fsS http://127.0.0.1:8081/v1/models</code></pre>
+      </div>
+      <p>For a hosted model, multiple targets or MCP, use the <a href="/docs/configuration/#example">JSON configuration</a> in place of these flags.</p>
+
+      <h2 id="bootstrap">Create your first team</h2>
+      <ol>
+        <li>Visit <a href="http://127.0.0.1:8081/admin">http://127.0.0.1:8081/admin</a> before exposing the listener. Choose <strong>First-run setup</strong>, enter an email and a password of at least 12 characters, then sign in.</li>
+        <li>In <strong>Teams &amp; Models</strong>, create a team named <code>engineering</code> and select <code>chat</code> as an allowed model.</li>
+        <li>Open <strong>Virtual Keys</strong>. Select the team, name the key and set any request, token or RPM limits. Copy the <code>bfrost_</code> secret when it appears. You can rotate it later.</li>
+      </ol>
+      <p>Set <code>BLOODFROST_KEY</code> in your client environment to that secret. Keep provider credentials on the gateway.</p>
+
+      <h2 id="clients">Send a request</h2>
+      <p>Use your installed SDK or curl. OpenAI clients include <code>/v1</code> in the base URL. The Anthropic client appends <code>/v1/messages</code> itself. Bloodfrost translates the request for your local server.</p>
+      <div class="tabs" data-label="Client example">
+        <div class="panel" id="openai-python" data-tab="OpenAI · Python">
+          <div class="sample">
+            <div class="sample-bar">OpenAI Python</div>
+            <pre class="code-card"><code>import os
+from openai import OpenAI
+
+client = OpenAI(
+    api_key=os.environ["BLOODFROST_KEY"],
+    base_url="http://127.0.0.1:8081/v1",
+)
+reply = client.chat.completions.create(
+    model="chat",
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(reply.choices[0].message.content)</code></pre>
+          </div>
+        </div>
+        <div class="panel" id="openai-js" data-tab="OpenAI · JS">
+          <div class="sample">
+            <div class="sample-bar">OpenAI JavaScript</div>
+            <pre class="code-card"><code>import OpenAI from "openai";
+
+const client = new OpenAI({
+  apiKey: process.env.BLOODFROST_KEY,
+  baseURL: "http://127.0.0.1:8081/v1",
+});
+const reply = await client.chat.completions.create({
+  model: "chat",
+  messages: [{ role: "user", content: "Hello" }],
+});
+console.log(reply.choices[0].message.content);</code></pre>
+          </div>
+        </div>
+        <div class="panel" id="anthropic" data-tab="Anthropic">
+          <div class="sample">
+            <div class="sample-bar">Anthropic Python</div>
+            <pre class="code-card"><code>import os
+from anthropic import Anthropic
+
+client = Anthropic(
+    api_key=os.environ["BLOODFROST_KEY"],
+    base_url="http://127.0.0.1:8081",
+)
+reply = client.messages.create(
+    model="chat",
+    max_tokens=128,
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(reply.content[0].text)</code></pre>
+          </div>
+        </div>
+        <div class="panel" id="curl" data-tab="curl">
+          <div class="sample">
+            <div class="sample-bar">curl</div>
+            <pre class="code-card"><code>curl -sS http://127.0.0.1:8081/v1/chat/completions \
+  -H "Authorization: Bearer $BLOODFROST_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "chat",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'</code></pre>
+          </div>
+        </div>
+      </div>
+      <p>If you see <code>401</code>, check the virtual key. For <code>403</code>, confirm that the team allows the public alias. A <code>429</code> means the key has reached a budget or rate limit. See the <a href="/docs/api/#governance">usage endpoint</a> for current totals.</p>
+      <nav class="pager" aria-label="Continue reading">
+        <a href="/" rel="prev"><small>← Previous</small>Home</a>
+        <a href="/docs/configuration/" rel="next"><small>Next →</small>Configuration</a>
+      </nav>
+    </article>
+  </main>
+  <footer>
+    <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
+    <div>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+    </div>
+  </footer>
+
+  <template id="copy-button">
+    <button class="copy" type="button">
+      <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.3" fill="none" aria-hidden="true">
+        <rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>
+        <path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/>
+      </svg>
+      <span>Copy</span>
+    </button>
+  </template>
+  <div id="copy-status" class="sr-only" role="status"></div>
+</body>
+</html>

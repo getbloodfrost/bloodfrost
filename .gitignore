@@ -8,3 +8,5 @@ __pycache__/
 .ruff_cache/
 .blood/
 state/
+.vercel
+.env*

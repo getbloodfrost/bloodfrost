@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Migrate from Bifrost · Bloodfrost</title>
+  <meta name="description" content="Extract Bifrost data read-only, preview imports and skipped records, then move traffic gradually with existing virtual keys.">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="canonical" href="https://www.bloodfrost.ai/migrate/bifrost/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Bloodfrost">
+  <meta property="og:title" content="Migrate from Bifrost · Bloodfrost">
+  <meta property="og:description" content="Extract Bifrost data read-only, preview imports and skipped records, then move traffic gradually with existing virtual keys.">
+  <meta property="og:url" content="https://www.bloodfrost.ai/migrate/bifrost/">
+  <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Migrate from Bifrost · Bloodfrost">
+  <meta name="twitter:description" content="Extract Bifrost data read-only, preview imports and skipped records, then move traffic gradually with existing virtual keys.">
+  <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta name="twitter:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <a class="brand" href="/"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></a>
+    <nav aria-label="Main">
+      <a href="/#features">Features</a>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/" aria-current="page">Migrate</a>
+      <a href="/#editions">Editions</a>
+      <a class="repo" href="https://github.com/getbloodfrost/bloodfrost">GitHub
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3H13V12" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      </a>
+    </nav>
+  </header>
+  <main class="guide">
+    <aside class="sidebar">
+      <nav aria-label="Documentation">
+        <p class="eyebrow">Documentation</p>
+        <a href="/docs/">Getting started</a>
+        <a href="/docs/configuration/">Configuration</a>
+        <a href="/docs/api/">API &amp; metrics</a>
+        <a href="/docs/architecture/">Architecture</a>
+        <a href="/migrate/bifrost/" class="migration" aria-current="page">Migrate from Bifrost</a>
+        <div class="pagemap">
+          <a href="#extract">01. Extract read-only</a>
+          <a href="#preview">02. Preview the import</a>
+          <a href="#import">03. Import &amp; validate</a>
+          <a href="#coverage">What transfers</a>
+          <a href="#cutover">Plan a zero-downtime cutover</a>
+        </div>
+      </nav>
+    </aside>
+    <article id="main">
+      <p class="eyebrow">Migration guide</p>
+      <h1>Migrate from Bifrost</h1>
+      <p class="lead">Keep Bifrost serving traffic while you test Bloodfrost with existing keys. Preview the import, resolve skipped policies and move one client at a time.</p>
+      <p>Bloodfrost runs as one native binary without Postgres, Redis or a Node runtime. Multi-user RBAC comes free under Apache-2.0. You can inspect the <a href="https://github.com/getbloodfrost/bloodfrost">clean-room implementation</a> and use <a href="/docs/architecture/#privacy"><code>--zero-log</code></a> to keep request logs limited to metadata.</p>
+      <p>Start with a <a href="/docs/#build">source checkout</a> for the SQLite extractor. If you downloaded a release, place the <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/tools/extract_bifrost.py">extractor</a> under <code>tools/</code> next to the binary. The importer itself has no runtime dependencies.</p>
+
+      <h2 id="extract">01. Extract read-only</h2>
+      <p>Use Python 3.9 or later with the standard library. Replace the paths with your SQLite files. Omit <code>--logs-db</code> if you only need configuration. The extractor opens the databases read-only.</p>
+      <p class="note">The bundle may contain plaintext keys. On shared hosts, replace <code>/tmp/bifrost-bundle.json</code> throughout with an unused path inside a private directory. Restrict file permissions and remove the bundle after verification.</p>
+      <div class="sample">
+        <div class="sample-bar">SQLite to JSON</div>
+        <pre class="code-card"><code>umask 077
+python3 tools/extract_bifrost.py \
+  --config-db /path/to/config.db \
+  --logs-db /path/to/logs.db \
+  --out /tmp/bifrost-bundle.json</code></pre>
+      </div>
+      <p>Already have a Bifrost <code>config.json</code>? Skip extraction and use its path as <code>--input</code> in both commands below.</p>
+
+      <h2 id="preview">02. Preview the import</h2>
+      <p>Choose a fresh state directory and an unused output path. The dry run reads any existing state and prints a JSON report without writing state or configuration.</p>
+      <div class="sample">
+        <div class="sample-bar">Dry run</div>
+        <pre class="code-card"><code>./bloodfrost import-bifrost \
+  --input /tmp/bifrost-bundle.json \
+  --state ~/.local/state/bloodfrost \
+  --out-config ./gateway.json \
+  --dry-run</code></pre>
+      </div>
+      <p>Compare the <code>imported</code> counts with your inventory. Each item in <code>skipped</code> has a <code>kind</code>, <code>name</code> and <code>reason</code>. Review <a href="#coverage">what transfers</a> before proceeding. A key can import even when a budget attached to it cannot.</p>
+
+      <details>
+        <summary>Read a sample dry-run report</summary>
+        <p>In this example, a local route and one team transfer. The hosted provider needs a new upstream definition. The preview leaves <code>config_written</code> false even when a route can transfer.</p>
+        <div class="sample">
+          <div class="sample-bar">Report excerpt</div>
+          <pre class="code-card"><code>{
+  "dry_run": true,
+  "config_written": false,
+  "imported": {
+    "teams": 1,
+    "virtual_keys": 0,
+    "upstreams": 1,
+    "routes": 1,
+    "request_logs": 0,
+    "audit_logs": 0
+  }
+}</code></pre>
+        </div>
+        <p>In the full report, look for a <code>skipped</code> record with <code>kind</code> set to <code>provider</code>. Use its name to match the missing upstream to your inventory.</p>
+      </details>
+
+      <h2 id="import">03. Import &amp; validate</h2>
+      <p>Back up any existing destination files. Run the same command without <code>--dry-run</code> to write the state and, when possible, the gateway configuration.</p>
+      <div class="sample">
+        <div class="sample-bar">Apply the import</div>
+        <pre class="code-card"><code>./bloodfrost import-bifrost \
+  --input /tmp/bifrost-bundle.json \
+  --state ~/.local/state/bloodfrost \
+  --out-config ./gateway.json</code></pre>
+      </div>
+      <p>Check <code>config_written</code>. Bloodfrost writes <code>--out-config</code> only when at least one upstream imports. If the value is false, <a href="/docs/configuration/#example">create your own configuration</a> with the imported state directory. Rebuild any skipped routes and policies before sending traffic.</p>
+      <p>A current source build can check the file without starting the listener. Skip this command on <code>v0.1.0-alpha.19</code>, which predates the flag.</p>
+      <div class="sample">
+        <div class="sample-bar">Source build only</div>
+        <pre class="code-card"><code>./bloodfrost --validate-config ./gateway.json</code></pre>
+      </div>
+      <p>Start on a separate loopback port so the original listener stays available. Confirm that port 8082 is free.</p>
+      <div class="sample">
+        <div class="sample-bar">Parallel listener</div>
+        <pre class="code-card"><code>./bloodfrost --config ./gateway.json \
+  --state ~/.local/state/bloodfrost \
+  --listen 127.0.0.1:8082</code></pre>
+      </div>
+
+      <h2 id="coverage">What transfers</h2>
+      <p>The importer handles a subset of the gateway’s native capabilities. Configure hosted providers, tool servers and caching separately in <a href="/docs/configuration/">Bloodfrost JSON</a>.</p>
+      <table class="compare">
+        <thead><tr><th scope="col">Imported</th><th scope="col">Skipped and reported</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Teams and explicit model names. Existing teams match by name.</th><td>Customer hierarchies, customer ownership, wildcard <code>*</code> model entries and conflicting per-key allowlists.</td></tr>
+          <tr><th scope="row">Plaintext or decrypted <code>sk-bf-*</code> keys, stored as BLAKE3 hashes. Inactive keys stay revoked.</th><td>Missing or encrypted secrets, unresolved <code>env.*</code> references, unknown teams, customer-scoped keys and duplicates.</td></tr>
+          <tr><th scope="row">One-minute request limits (<code>1m</code> or <code>60s</code>) become <code>rpm_limit</code>.</th><td>Rolling USD budgets, other request windows and token rate limits. Recreate required controls before cutover.</td></tr>
+          <tr><th scope="row">Plain HTTP OpenAI-compatible servers with an explicit host and port, an optional <code>/v1</code> path and named model routes.</th><td>HTTPS and default cloud endpoints, upstream API-key credentials, unsupported URL paths and non-OpenAI protocols.</td></tr>
+          <tr><th scope="row">Cumulative key usage, matched request logs up to the 500-entry cap and audit entries with an action.</th><td>Unmatched requests, excess retained request entries and audit entries missing an action.</td></tr>
+          <tr><th scope="row">No account or integration settings transfer.</th><td>User passwords and SSO identities, MCP, plugins, guardrails, cache, routing rules, webhooks, prompt repository and OAuth sections.</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="cutover">Plan a zero-downtime cutover</h2>
+      <p>Bootstrap an administrator at <a href="http://127.0.0.1:8082/admin">the new console</a> and restore user memberships. Verify the model list and test an allowed and a denied request. Set <code>BIFROST_KEY</code> to an imported secret and replace <code>chat</code> with a permitted alias.</p>
+      <div class="sample">
+        <div class="sample-bar">Test an imported key</div>
+        <pre class="code-card"><code>curl -sS http://127.0.0.1:8082/v1/chat/completions \
+  -H "x-bf-vk: $BIFROST_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "chat",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'</code></pre>
+      </div>
+      <p>Imported keys work with <code>x-bf-vk</code> or <code>Authorization: Bearer</code> alongside new <code>bfrost_</code> keys. Keep the existing listener live, move a small group of clients and compare responses, usage and errors. The two gateways do not synchronize counters or revocations.</p>
+      <p>To roll back, restore the original client base URL while the old keys are still valid. After the last client moves, rotate credentials and retire the old listener.</p>
+      <nav class="pager" aria-label="Continue reading">
+        <a href="/docs/architecture/" rel="prev"><small>← Previous</small>Architecture</a>
+        <a href="/" rel="next"><small>Next →</small>Home</a>
+      </nav>
+    </article>
+  </main>
+  <footer>
+    <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
+    <div>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+    </div>
+  </footer>
+
+  <template id="copy-button">
+    <button class="copy" type="button">
+      <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.3" fill="none" aria-hidden="true">
+        <rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>
+        <path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/>
+      </svg>
+      <span>Copy</span>
+    </button>
+  </template>
+  <div id="copy-status" class="sr-only" role="status"></div>
+</body>
+</html>

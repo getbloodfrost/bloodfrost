@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Configuration &amp; providers · Bloodfrost</title>
+  <meta name="description" content="Configure gateway flags, six provider types, ordered model failover, the exact-match cache and team access to MCP servers.">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="canonical" href="https://www.bloodfrost.ai/docs/configuration/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Bloodfrost">
+  <meta property="og:title" content="Configuration &amp; providers · Bloodfrost">
+  <meta property="og:description" content="Configure gateway flags, six provider types, ordered model failover, the exact-match cache and team access to MCP servers.">
+  <meta property="og:url" content="https://www.bloodfrost.ai/docs/configuration/">
+  <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Configuration &amp; providers · Bloodfrost">
+  <meta name="twitter:description" content="Configure gateway flags, six provider types, ordered model failover, the exact-match cache and team access to MCP servers.">
+  <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta name="twitter:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <a class="brand" href="/"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></a>
+    <nav aria-label="Main">
+      <a href="/#features">Features</a>
+      <a href="/docs/" aria-current="location">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="/#editions">Editions</a>
+      <a class="repo" href="https://github.com/getbloodfrost/bloodfrost">GitHub
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3H13V12" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      </a>
+    </nav>
+  </header>
+  <main class="guide">
+    <aside class="sidebar">
+      <nav aria-label="Documentation">
+        <p class="eyebrow">Documentation</p>
+        <a href="/docs/">Getting started</a>
+        <a href="/docs/configuration/" aria-current="page">Configuration</a>
+        <div class="pagemap">
+          <a href="#example">A working configuration</a>
+          <a href="#cli">Command-line flags</a>
+          <a href="#fields">JSON fields</a>
+          <a href="#providers">Six provider kinds</a>
+          <a href="#routing">Routing &amp; failover</a>
+          <a href="#cache">Exact-match cache</a>
+          <a href="#mcp">MCP isolation</a>
+        </div>
+        <a href="/docs/api/">API &amp; metrics</a>
+        <a href="/docs/architecture/">Architecture</a>
+        <a href="/migrate/bifrost/" class="migration">Migrate from Bifrost</a>
+      </nav>
+    </aside>
+    <article id="main">
+      <p class="eyebrow">Reference</p>
+      <h1>Configuration &amp; providers</h1>
+      <p class="lead">Give clients a stable model name. Behind it, choose upstream credentials, fallback targets and which requests can use the cache.</p>
+
+      <h2 id="example">A working configuration</h2>
+      <p>Save this file as <code>gateway.json</code>. Set <code>OPENAI_API_KEY</code> in the gateway process environment. Replace <code>local-model</code> with your server’s model ID and change the address of the optional MCP server to match your installation.</p>
+      <div class="sample">
+        <div class="sample-bar">gateway.json</div>
+        <pre class="code-card"><code>{
+  "listen": "127.0.0.1:8081",
+  "state_dir": "./state",
+  "upstreams": [
+    {"name": "primary", "provider": "openai",
+     "api_key_env": "OPENAI_API_KEY"},
+    {"name": "local", "provider": "openai_compat",
+     "addr": "127.0.0.1:8000"}
+  ],
+  "routes": [
+    {"model": "chat", "targets": [
+      {"upstream": "primary", "model": "gpt-4o-mini"},
+      {"upstream": "local", "model": "local-model"}
+    ]},
+    {"model": "local-chat", "targets": [
+      {"upstream": "local", "model": "local-model"}
+    ]}
+  ],
+  "cache_max_entries": 128,
+  "cache_ttl_secs": 300,
+  "mcp_servers": [
+    {"name": "catalog", "addr": "127.0.0.1:9100",
+     "prefix": "docs", "allowed_teams": ["engineering"]}
+  ]
+}</code></pre>
+      </div>
+      <p>Check the file if you built from current source. Skip this check on <code>v0.1.0-alpha.19</code>, which predates the validation flag.</p>
+      <div class="sample">
+        <div class="sample-bar">Source build only</div>
+        <pre class="code-card"><code>./bloodfrost --validate-config gateway.json</code></pre>
+      </div>
+      <div class="sample">
+        <div class="sample-bar">Start the gateway</div>
+        <pre class="code-card"><code>./bloodfrost --config gateway.json</code></pre>
+      </div>
+      <p>Allow <code>chat</code> and <code>local-chat</code> for the <a href="/docs/#bootstrap">engineering team</a>. The first alias can fail over to your local server. The second keeps requests local and supports caching.</p>
+
+      <h2 id="cli">Command-line flags</h2>
+      <p>Use <code>--config</code> for a JSON file or pair <code>--upstream</code> with <code>--models</code> for a single server. Combining these two modes is invalid. The legacy form <code>bloodfrost &lt;port&gt; &lt;models&gt;</code> selects an upstream on loopback.</p>
+      <table class="reference">
+        <thead><tr><th scope="col">Option</th><th scope="col">Description</th></tr></thead>
+        <tbody>
+          <tr><th scope="row"><code>--listen ADDR</code></th><td>Bind to an address and port. Overrides the file’s <code>listen</code> value. Port <code>0</code> selects a free port, printed on startup.</td></tr>
+          <tr><th scope="row"><code>--upstream ADDR</code></th><td>Set one OpenAI-compatible endpoint, for example <code>127.0.0.1:8000</code>.</td></tr>
+          <tr><th scope="row"><code>--models SPEC</code></th><td>Separate names or aliases with commas, as in <code>chat=org/model,embed=org/vector</code>.</td></tr>
+          <tr><th scope="row"><code>--state DIR</code></th><td>Enable persistence and access controls. Overrides <code>state_dir</code>.</td></tr>
+          <tr><th scope="row"><code>--config FILE</code></th><td>Load upstreams, model routes and optional services from JSON.</td></tr>
+          <tr><th scope="row"><code>--zero-log</code></th><td>Force metadata-only request logging even if <code>zero_log</code> is false.</td></tr>
+          <tr><th scope="row"><code>--validate-config FILE</code></th><td>Check JSON decoding, listener, provider kinds, upstream endpoints and MCP names and addresses. Print a summary and exit. This does not test credentials, reachability or route references.</td></tr>
+          <tr><th scope="row"><code>-h, --help</code></th><td>Print usage and exit.</td></tr>
+          <tr><th scope="row"><code>-V, --version</code></th><td>Print the binary version and exit.</td></tr>
+        </tbody>
+      </table>
+      <p class="note">The last three options require a <a href="/docs/#build">current source build</a>. Run each on its own. For <code>import-bifrost</code> options, see the <a href="/migrate/bifrost/">migration guide</a>.</p>
+
+      <h2 id="fields">JSON fields</h2>
+      <table class="reference">
+        <thead><tr><th scope="col">Top-level field</th><th scope="col">Description</th></tr></thead>
+        <tbody>
+          <tr><th scope="row"><code>listen</code></th><td>String, default <code>127.0.0.1:0</code>. Use a fixed port for a stable SDK URL.</td></tr>
+          <tr><th scope="row"><code>state_dir</code></th><td>String, default <code>""</code>. An empty value runs a stateless proxy without virtual-key enforcement, team restrictions or account management.</td></tr>
+          <tr><th scope="row"><code>zero_log</code></th><td>Boolean, default <code>false</code>. Retain request metadata and usage counters. See <a href="/docs/architecture/#privacy">privacy limits</a>.</td></tr>
+          <tr><th scope="row"><code>upstreams</code></th><td>Array of named provider definitions. Defaults to <code>[]</code>.</td></tr>
+          <tr><th scope="row"><code>routes</code></th><td>Array of public model names and ordered target lists. Defaults to <code>[]</code>.</td></tr>
+          <tr><th scope="row"><code>cache_max_entries</code></th><td>Unsigned integer, default <code>0</code> (off). Caps entries in process memory.</td></tr>
+          <tr><th scope="row"><code>cache_ttl_secs</code></th><td>Unsigned integer, default <code>300</code>. A zero lifetime disables caching.</td></tr>
+          <tr><th scope="row"><code>cache_default_enabled</code></th><td>Boolean, default <code>false</code>. Opt eligible requests into caching without a header or zero temperature.</td></tr>
+          <tr><th scope="row"><code>mcp_servers</code></th><td>Array of tool server definitions. Defaults to <code>[]</code>.</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="providers">Six provider kinds</h2>
+      <p>Give each upstream a unique <code>name</code>. Set <code>provider</code> and supply <code>api_key_env</code> as the name of an environment variable. Bloodfrost reads it at startup. An inline <code>api_key</code> takes precedence. An unset variable can leave the request unauthenticated.</p>
+      <div class="sample">
+        <div class="sample-bar">Example upstreams</div>
+        <pre class="code-card"><code>{
+  "upstreams": [
+    {"name": "oa", "provider": "openai",
+     "api_key_env": "OPENAI_API_KEY"},
+    {"name": "ant", "provider": "anthropic",
+     "api_key_env": "ANTHROPIC_API_KEY"},
+    {"name": "google", "provider": "gemini",
+     "api_key_env": "GEMINI_API_KEY"},
+    {"name": "router", "provider": "openrouter",
+     "api_key_env": "OPENROUTER_API_KEY"},
+    {"name": "azure", "provider": "azure_openai",
+     "addr": "https://example.openai.azure.com",
+     "base_path": "/openai/deployments/my-chat",
+     "api_key_env": "AZURE_OPENAI_API_KEY"},
+    {"name": "private", "provider": "openai_compat",
+     "addr": "127.0.0.1:8000",
+     "api_key_env": "LOCAL_API_KEY"}
+  ]
+}</code></pre>
+      </div>
+      <table class="reference">
+        <thead><tr><th scope="col">Provider</th><th scope="col">Description</th></tr></thead>
+        <tbody>
+          <tr><th scope="row"><code>openai</code></th><td>Defaults to <code>api.openai.com</code> over HTTPS. Sends a bearer token.</td></tr>
+          <tr><th scope="row"><code>anthropic</code></th><td>Defaults to <code>api.anthropic.com</code> over HTTPS. Sends <code>x-api-key</code> and an <code>anthropic-version</code> header. Set <code>anthropic_version</code> to override <code>2023-06-01</code>.</td></tr>
+          <tr><th scope="row"><code>gemini</code></th><td>Uses the OpenAI-compatible HTTPS endpoint at <code>generativelanguage.googleapis.com/v1beta/openai</code> with bearer authentication.</td></tr>
+          <tr><th scope="row"><code>openrouter</code></th><td>Uses <code>https://openrouter.ai/api</code> with bearer authentication. The gateway appends the client’s versioned path.</td></tr>
+          <tr><th scope="row"><code>azure_openai</code></th><td>Set your resource address and deployment path. Sends <code>api-key</code> and adds <code>api-version</code> from <code>api_version</code>, default <code>2024-10-21</code>.</td></tr>
+          <tr><th scope="row"><code>openai_compat</code></th><td>Default kind. Supply <code>addr</code> for vLLM, Ollama or another compatible server. Omit the key for an unauthenticated local server.</td></tr>
+        </tbody>
+      </table>
+      <p>Use <code>addr</code> to override a default host. An HTTPS URL selects TLS. For a bare host and port, <code>tls: true</code> enables it explicitly. A nonempty <code>base_path</code> replaces the address path.</p>
+
+      <h2 id="routing">Routing &amp; failover</h2>
+      <p>Each route maps a public <code>model</code> to a <code>targets</code> array. Each target pairs an <code>upstream</code> name with the provider’s <code>model</code> ID. The gateway rewrites the model before forwarding. Teams grant access to the public name.</p>
+      <p>Targets run in order. A connection failure or HTTP <code>502</code>, <code>503</code> or <code>504</code> can trigger the next target before a response starts. A <code>401</code> or <code>429</code> does not trigger failover. Choose fallback providers that may receive the same data.</p>
+      <p>The gateway translates chat requests, responses and incremental SSE events between OpenAI and Anthropic formats. Route embeddings to a target that implements the OpenAI embeddings API.</p>
+
+      <h2 id="cache">Exact-match cache</h2>
+      <p>Set a positive capacity and TTL. All targets on a cached route must use plain HTTP <code>openai_compat</code> without a key or custom base path. Streaming requests and <code>/v1/messages</code> bypass the cache.</p>
+      <ul>
+        <li>Eligible requests with <code>temperature: 0</code> opt in automatically. Otherwise send <code>X-Bloodfrost-Cache: enable</code> (<code>true</code> or <code>1</code> also work), or set <code>cache_default_enabled</code>.</li>
+        <li>Send <code>Cache-Control: no-store</code> or <code>X-Bloodfrost-Cache: bypass</code> to skip lookup and storage. The latter also accepts <code>disable</code>, <code>off</code>, <code>false</code> and <code>0</code>.</li>
+        <li>The response header <code>X-Bloodfrost-Cache</code> reports <code>HIT</code> or <code>MISS</code>. Only non-SSE HTTP 200 bodies up to 1 MiB enter the cache. Entries expire after the TTL, with least-recently-used eviction at capacity.</li>
+      </ul>
+      <p class="note">The cache key combines the path, public model and canonical JSON body. It has no team or key identifier. Leave caching disabled when teams require separate response storage.</p>
+
+      <h2 id="mcp">MCP isolation</h2>
+      <p>Each <code>mcp_servers</code> entry needs a <code>name</code> and a plain HTTP <code>addr</code> in host:port form. The <code>path</code> defaults to <code>/mcp</code>. A missing or empty <code>prefix</code> uses the server name. Give servers distinct prefixes.</p>
+      <p>For example, <code>tools/list</code> exposes <code>search</code> from the catalog as <code>docs__search</code>. Send that name to <code>tools/call</code>. The gateway removes the prefix before forwarding.</p>
+      <p>With state enabled, <code>allowed_teams</code> accepts team names or decimal IDs as strings. An empty list adds no server restriction. If the team has any <code>mcp:</code> grants in its model allowlist, it also needs <code>mcp:catalog</code>, <code>mcp:docs</code> or <code>mcp:*</code> in this example. Stateless mode skips team checks.</p>
+      <nav class="pager" aria-label="Continue reading">
+        <a href="/docs/" rel="prev"><small>← Previous</small>Getting started</a>
+        <a href="/docs/api/" rel="next"><small>Next →</small>API &amp; metrics</a>
+      </nav>
+    </article>
+  </main>
+  <footer>
+    <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
+    <div>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+    </div>
+  </footer>
+
+  <template id="copy-button">
+    <button class="copy" type="button">
+      <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.3" fill="none" aria-hidden="true">
+        <rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>
+        <path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/>
+      </svg>
+      <span>Copy</span>
+    </button>
+  </template>
+  <div id="copy-status" class="sr-only" role="status"></div>
+</body>
+</html>

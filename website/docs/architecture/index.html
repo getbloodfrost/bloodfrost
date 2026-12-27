@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture, security &amp; plugins · Bloodfrost</title>
+  <meta name="description" content="Understand Bloodfrost’s HTTP streaming, file-backed state, access controls, pre-alpha security boundaries and Enterprise plugin hooks.">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="canonical" href="https://www.bloodfrost.ai/docs/architecture/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Bloodfrost">
+  <meta property="og:title" content="Architecture, security &amp; plugins · Bloodfrost">
+  <meta property="og:description" content="Understand Bloodfrost’s HTTP streaming, file-backed state, access controls, pre-alpha security boundaries and Enterprise plugin hooks.">
+  <meta property="og:url" content="https://www.bloodfrost.ai/docs/architecture/">
+  <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Architecture, security &amp; plugins · Bloodfrost">
+  <meta name="twitter:description" content="Understand Bloodfrost’s HTTP streaming, file-backed state, access controls, pre-alpha security boundaries and Enterprise plugin hooks.">
+  <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta name="twitter:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <a class="brand" href="/"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></a>
+    <nav aria-label="Main">
+      <a href="/#features">Features</a>
+      <a href="/docs/" aria-current="location">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="/#editions">Editions</a>
+      <a class="repo" href="https://github.com/getbloodfrost/bloodfrost">GitHub
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3H13V12" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      </a>
+    </nav>
+  </header>
+  <main class="guide">
+    <aside class="sidebar">
+      <nav aria-label="Documentation">
+        <p class="eyebrow">Documentation</p>
+        <a href="/docs/">Getting started</a>
+        <a href="/docs/configuration/">Configuration</a>
+        <a href="/docs/api/">API &amp; metrics</a>
+        <a href="/docs/architecture/" aria-current="page">Architecture</a>
+        <div class="pagemap">
+          <a href="#security">Deployment boundary</a>
+          <a href="#transport">Request handling</a>
+          <a href="#state">State &amp; identity</a>
+          <a href="#privacy">What zero-log retains</a>
+          <a href="#plugins">Enterprise plugin lifecycle</a>
+        </div>
+        <a href="/migrate/bifrost/" class="migration">Migrate from Bifrost</a>
+      </nav>
+    </aside>
+    <article id="main">
+      <p class="eyebrow">Reference</p>
+      <h1>Architecture, security &amp; plugins</h1>
+      <p class="lead">One native process accepts HTTP requests, enforces team policy and streams provider responses. A local state directory adds accounts, budgets and an audit trail.</p>
+
+      <h2 id="security">Deployment boundary</h2>
+      <p class="note"><strong>Pre-alpha cryptography.</strong> Bloodfrost uses Blood 0.0.25. Its standard-library cryptography has not been audited. Follow the project’s <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">security policy</a> before exposing a listener.</p>
+      <p>Bind the gateway to loopback or a private network. Terminate incoming TLS at a hardened reverse proxy. Publish only the inference routes your clients need. Keep <code>/</code>, <code>/admin</code>, management APIs and <code>/metrics</code> private. Complete first-run setup before opening access.</p>
+      <p>Upstream HTTPS connections use TLS 1.3. Set provider credentials through <a href="/docs/configuration/#providers">environment variables</a>. A fallback receives the request content too, so check every target’s data policy.</p>
+
+      <h2 id="transport">Request handling</h2>
+      <ol>
+        <li><strong>Parse.</strong> The gateway accepts HTTP/1.1 requests with a 16 MiB body limit. Oversized bodies receive <code>413 Payload Too Large</code>.</li>
+        <li><strong>Authorize.</strong> In stateful mode, check the virtual key, team’s public model allowlist, lifetime budgets and per-minute request window.</li>
+        <li><strong>Forward.</strong> Rewrite the alias and translate chat formats when needed. Build a fresh upstream request with host, JSON content type, content length and connection close. Strip client credentials and arbitrary headers such as <code>X-Internal</code>. Add authentication and version headers from provider settings.</li>
+        <li><strong>Stream.</strong> Preserve HTTP framing for fixed-length and chunked responses. Forward SSE events as they arrive. A reused poll loop detects downstream disconnects even while the upstream is idle.</li>
+      </ol>
+
+      <h2 id="state">State &amp; identity</h2>
+      <p>Set <code>--state DIR</code> or <code>state_dir</code> to enable the single-node store. Bloodfrost coordinates readers and writers through shared and exclusive file locks. Atomic updates to <code>state.json</code> use <code>fsync</code> for durability. Restrict access to this directory and its backups. The core requires neither Postgres nor Redis.</p>
+      <p>Local accounts use salted Argon2id password hashes and constant-time secret verification. Sessions expire after 24 hours. Virtual keys use a separate hashed secret and can be rotated or revoked independently of account passwords.</p>
+      <p>Administrators manage users, memberships and team model lists. Members can manage keys and inspect usage and request logs for their own teams. Only administrators can read audit logs. Omitting state removes these access controls.</p>
+
+      <h2 id="privacy">What zero-log retains</h2>
+      <p>Use <code>--zero-log</code> or set <code>"zero_log": true</code> for metadata-only request logging. Prompts and completions stay out of request logs. IDs, model name, timestamp, status and token counts remain available. Bloodfrost keeps up to 500 request entries.</p>
+      <p>Budgets, audit records and metrics still operate. The response cache is independent. Leave <code>cache_max_entries</code> at zero to avoid keeping cached response bodies in memory. Review logging separately at the reverse proxy and provider.</p>
+
+      <h2 id="plugins">Enterprise plugin lifecycle</h2>
+      <p>The Apache-2.0 core defines the <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/src/plugin.blood">PluginHost contract</a>. The default <code>PluginHost.Noop</code> skips the active pipeline. Enterprise builds compose native plugins at compile time.</p>
+      <table class="reference">
+        <thead><tr><th scope="col">Hook</th><th scope="col">Description</th></tr></thead>
+        <tbody>
+          <tr><th scope="row"><code>before_auth</code></th><td>Inspect credentials, reject the request, provide a principal or continue to local virtual-key authentication.</td></tr>
+          <tr><th scope="row"><code>before_route</code></th><td>Apply routing policy or change the primary model and upstream while preserving the ordered fallback list.</td></tr>
+          <tr><th scope="row"><code>before_forward</code></th><td>Inspect, rewrite or reject the outbound request body. Track how many plugins ran.</td></tr>
+          <tr><th scope="row"><code>after_response</code></th><td>Unwind entered forwarding hooks in strict reverse order, including on rejection. Receive response status without buffering a full SSE stream.</td></tr>
+          <tr><th scope="row"><code>on_audit</code></th><td>Observe committed audit events for export to an external system.</td></tr>
+          <tr><th scope="row"><code>custom_routes</code></th><td>Handle additional endpoints outside reserved core paths. This runs during route dispatch, independently of forwarding hooks.</td></tr>
+        </tbody>
+      </table>
+      <h3>Signed licenses</h3>
+      <p>The verifier checks a <code>bflic1.&lt;payload&gt;.&lt;signature&gt;</code> envelope using a caller-supplied Ed25519 public key. The payload and signature use unpadded base64url. Validity dates and the signed grace period determine entitlement status. Commercial keys live outside the open-source core. See the <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/docs/enterprise-architecture.md">Enterprise architecture</a> for the contract.</p>
+      <nav class="pager" aria-label="Continue reading">
+        <a href="/docs/api/" rel="prev"><small>← Previous</small>API &amp; metrics</a>
+        <a href="/migrate/bifrost/" rel="next"><small>Next →</small>Migrate from Bifrost</a>
+      </nav>
+    </article>
+  </main>
+  <footer>
+    <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
+    <div>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+    </div>
+  </footer>
+
+  <template id="copy-button">
+    <button class="copy" type="button">
+      <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.3" fill="none" aria-hidden="true">
+        <rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>
+        <path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/>
+      </svg>
+      <span>Copy</span>
+    </button>
+  </template>
+  <div id="copy-status" class="sr-only" role="status"></div>
+</body>
+</html>

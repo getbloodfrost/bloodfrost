@@ -1,0 +1,15 @@
+{
+  "redirects": [
+    {
+      "source": "/:path*",
+      "has": [
+        {
+          "type": "host",
+          "value": "docs.bloodfrost.ai"
+        }
+      ],
+      "destination": "https://www.bloodfrost.ai/docs/:path*",
+      "permanent": true
+    }
+  ]
+}

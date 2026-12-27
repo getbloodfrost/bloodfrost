@@ -1,0 +1,1177 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Bloodfrost API",
+    "version": "0.1.0",
+    "description": "OpenAPI description of the endpoints implemented by the Bloodfrost gateway and embedded administration console."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:8081",
+      "description": "Default local gateway listener"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": ["Gateway"],
+        "summary": "Report gateway health",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "Gateway is healthy",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Health"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": ["Observability"],
+        "summary": "Expose Prometheus gateway metrics",
+        "operationId": "getMetrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition metrics",
+            "content": {
+              "text/plain": {
+                "schema": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "tags": ["Gateway"],
+        "summary": "List public model aliases",
+        "operationId": "listModels",
+        "responses": {
+          "200": {
+            "description": "Configured public model aliases",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ModelList"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "tags": ["Gateway"],
+        "summary": "Proxy a chat completion request",
+        "description": "The request is forwarded to the configured upstream targets. Stateful deployments require a virtual key; streaming upstream responses are forwarded as server-sent events.",
+        "operationId": "createChatCompletion",
+        "security": [{"virtualKey": []}, {}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ChatRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream completion response, or an SSE stream when requested",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "additionalProperties": true}
+              },
+              "text/event-stream": {
+                "schema": {"type": "string"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"$ref": "#/components/responses/RateLimit"}
+        }
+      }
+    },
+    "/v1/embeddings": {
+      "post": {
+        "tags": ["Gateway"],
+        "summary": "Proxy an embeddings request",
+        "description": "The request is forwarded to the configured upstream targets. Stateful deployments require a virtual key.",
+        "operationId": "createEmbeddings",
+        "security": [{"virtualKey": []}, {}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/EmbeddingRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream embeddings response",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "additionalProperties": true}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"$ref": "#/components/responses/RateLimit"}
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "tags": ["Gateway"],
+        "summary": "Proxy an Anthropic messages request",
+        "description": "The request is forwarded to the configured upstream targets. Stateful deployments require a virtual key; streaming upstream responses are forwarded as server-sent events.",
+        "operationId": "createMessage",
+        "security": [{"virtualKey": []}, {}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ChatRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream message response, or an SSE stream when requested",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "additionalProperties": true}
+              },
+              "text/event-stream": {
+                "schema": {"type": "string"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"$ref": "#/components/responses/RateLimit"}
+        }
+      }
+    },
+    "/mcp": {
+      "post": {
+        "tags": ["MCP"],
+        "summary": "Dispatch a JSON-RPC MCP request",
+        "description": "Supports initialize, notifications/initialized, ping, tools/list, and tools/call. JSON-RPC errors are returned in HTTP 200 responses. Stateful deployments authenticate with a virtual key and apply team and budget restrictions.",
+        "operationId": "dispatchMcp",
+        "security": [{"virtualKey": []}, {}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/JsonRpcRequest"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "JSON-RPC result or error envelope",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/JsonRpcResponse"}
+              }
+            }
+          },
+          "202": {
+            "description": "Initialized notification accepted"
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "429": {"$ref": "#/components/responses/RateLimit"}
+        }
+      }
+    },
+    "/api/providers": {
+      "get": {
+        "tags": ["Management"],
+        "summary": "List configured upstreams and routes",
+        "description": "Stateful deployments require an authenticated console session; the stateless endpoint is public.",
+        "operationId": "getProviders",
+        "security": [{"sessionAuth": []}, {}],
+        "responses": {
+          "200": {
+            "description": "Configured providers and model routes",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ProviderDocument"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/auth/bootstrap": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Create the initial administrator",
+        "operationId": "bootstrapAuth",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/Credentials"}
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Administrator created",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/User"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "409": {"$ref": "#/components/responses/Conflict"}
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Create a console session",
+        "operationId": "login",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/Credentials"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Session token created; it expires after 24 hours",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/LoginResponse"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "End the current console session",
+        "operationId": "logout",
+        "security": [{"sessionAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Session ended",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Ok"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "tags": ["Authentication"],
+        "summary": "Return the current console user",
+        "operationId": "getCurrentUser",
+        "security": [{"sessionAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Authenticated user",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/User"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/auth/change-password": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Change the current user's password",
+        "operationId": "changePassword",
+        "security": [{"sessionAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/PasswordChange"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password changed",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Ok"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/users": {
+      "get": {
+        "tags": ["Users"],
+        "summary": "List users",
+        "description": "Administrator only.",
+        "operationId": "listUsers",
+        "security": [{"sessionAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Users",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/UsersResponse"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      },
+      "post": {
+        "tags": ["Users"],
+        "summary": "Create a user",
+        "description": "Administrator only.",
+        "operationId": "createUser",
+        "security": [{"sessionAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/UserInput"}
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "User created",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/User"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"$ref": "#/components/responses/Conflict"}
+        }
+      }
+    },
+    "/api/users/{id}/status": {
+      "put": {
+        "tags": ["Users"],
+        "summary": "Enable or disable a user",
+        "description": "Administrator only.",
+        "operationId": "setUserStatus",
+        "security": [{"sessionAuth": []}],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "integer", "minimum": 1}
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/UserStatus"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated user",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/User"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/teams": {
+      "get": {
+        "tags": ["Teams"],
+        "summary": "List visible teams",
+        "description": "Administrators see all teams; members see teams to which they belong.",
+        "operationId": "listTeams",
+        "security": [{"sessionAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Visible teams",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/TeamsResponse"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      },
+      "post": {
+        "tags": ["Teams"],
+        "summary": "Create a team",
+        "description": "Administrator only.",
+        "operationId": "createTeam",
+        "security": [{"sessionAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/TeamInput"}
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Team created",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Team"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
+    "/api/teams/{id}/members": {
+      "post": {
+        "tags": ["Teams"],
+        "summary": "Add or update a team member",
+        "description": "Administrator only. An existing membership is updated; a new membership returns 201.",
+        "operationId": "addTeamMember",
+        "security": [{"sessionAuth": []}],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "integer", "minimum": 1}
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/MemberInput"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing membership updated",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Member"}
+              }
+            }
+          },
+          "201": {
+            "description": "Membership created",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Member"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/virtual-keys": {
+      "get": {
+        "tags": ["Virtual keys"],
+        "summary": "List visible virtual keys",
+        "description": "Administrators see all keys; team members see keys belonging to their teams. Secret material is not returned.",
+        "operationId": "listVirtualKeys",
+        "security": [{"sessionAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Visible virtual keys",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/KeysResponse"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      },
+      "post": {
+        "tags": ["Virtual keys"],
+        "summary": "Create a virtual key",
+        "description": "Administrators and members of the specified team may create a key. The secret is returned once.",
+        "operationId": "createVirtualKey",
+        "security": [{"sessionAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/VirtualKeyInput"}
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Virtual key created with its one-time secret",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/KeySecret"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/virtual-keys/{id}/rotate": {
+      "post": {
+        "tags": ["Virtual keys"],
+        "summary": "Rotate a virtual key secret",
+        "description": "Administrators and members of the key's team may rotate it. The new secret is returned once.",
+        "operationId": "rotateVirtualKey",
+        "security": [{"sessionAuth": []}],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "integer", "minimum": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rotated virtual key with its new one-time secret",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/KeySecret"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/virtual-keys/{id}": {
+      "delete": {
+        "tags": ["Virtual keys"],
+        "summary": "Revoke a virtual key",
+        "description": "Administrators and members of the key's team may revoke it.",
+        "operationId": "revokeVirtualKey",
+        "security": [{"sessionAuth": []}],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "integer", "minimum": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked virtual key",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/VirtualKey"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/governance/usage": {
+      "get": {
+        "tags": ["Governance"],
+        "summary": "List key usage and budgets",
+        "description": "Administrators see all usage; team members see usage for their teams.",
+        "operationId": "listUsage",
+        "security": [{"sessionAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Visible key usage records",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/UsageResponse"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/governance/logs": {
+      "get": {
+        "tags": ["Governance"],
+        "summary": "List request logs",
+        "description": "Administrators see all logs; team members see logs for their teams. Retained request logs are capped at 500 entries.",
+        "operationId": "listRequestLogs",
+        "security": [{"sessionAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Visible request logs",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/LogsResponse"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/governance/audit-logs": {
+      "get": {
+        "tags": ["Governance"],
+        "summary": "List audit logs",
+        "description": "Administrator only.",
+        "operationId": "listAuditLogs",
+        "security": [{"sessionAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Audit log entries",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/AuditResponse"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
+    "/admin": {
+      "get": {
+        "tags": ["Console"],
+        "summary": "Serve the embedded administration console",
+        "operationId": "getAdminConsole",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Self-contained HTML administration console",
+            "content": {
+              "text/html": {
+                "schema": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/": {
+      "get": {
+        "tags": ["Console"],
+        "summary": "Serve the administration console at the root",
+        "operationId": "getRootConsole",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Self-contained HTML administration console",
+            "content": {
+              "text/html": {
+                "schema": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "virtualKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "virtual key",
+        "description": "Virtual key issued by Bloodfrost. Required for gateway and MCP requests when --state is configured."
+      },
+      "sessionAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "session token",
+        "description": "Console session token returned by /api/auth/login. Sessions expire after 24 hours."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Malformed JSON or request",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"}
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Authentication required or credentials rejected",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"}
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Insufficient role or team access",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"}
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Resource or route not found",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"}
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Resource already exists or bootstrap is complete",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"}
+          }
+        }
+      },
+      "RateLimit": {
+        "description": "Request, token, or rate budget exhausted",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"}
+          }
+        }
+      },
+      "InternalError": {
+        "description": "State or randomness failure",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"}
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["type", "message"],
+            "properties": {
+              "type": {"type": "string"},
+              "message": {"type": "string"}
+            }
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {"type": "string", "enum": ["ok"]}
+        }
+      },
+      "Model": {
+        "type": "object",
+        "required": ["id", "object"],
+        "properties": {
+          "id": {"type": "string"},
+          "object": {"type": "string", "enum": ["model"]}
+        }
+      },
+      "ModelList": {
+        "type": "object",
+        "required": ["object", "data"],
+        "properties": {
+          "object": {"type": "string", "enum": ["list"]},
+          "data": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Model"}
+          }
+        }
+      },
+      "ChatMessage": {
+        "type": "object",
+        "required": ["role"],
+        "properties": {
+          "role": {"type": "string"},
+          "content": {
+            "description": "Message content in the form accepted by the configured upstream"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ChatRequest": {
+        "type": "object",
+        "required": ["model", "messages"],
+        "properties": {
+          "model": {"type": "string", "description": "Public model alias"},
+          "messages": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/ChatMessage"}
+          },
+          "stream": {"type": "boolean", "default": false}
+        },
+        "additionalProperties": true
+      },
+      "EmbeddingRequest": {
+        "type": "object",
+        "required": ["model", "input"],
+        "properties": {
+          "model": {"type": "string", "description": "Public model alias"},
+          "input": {
+            "description": "Input accepted by the configured upstream"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Upstream": {
+        "type": "object",
+        "required": ["name", "addr"],
+        "properties": {
+          "name": {"type": "string"},
+          "addr": {"type": "string", "description": "Upstream host and port"}
+        }
+      },
+      "RouteTarget": {
+        "type": "object",
+        "required": ["upstream", "model"],
+        "properties": {
+          "upstream": {"type": "string"},
+          "model": {"type": "string"}
+        }
+      },
+      "Route": {
+        "type": "object",
+        "required": ["model", "targets"],
+        "properties": {
+          "model": {"type": "string"},
+          "targets": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/RouteTarget"}
+          }
+        }
+      },
+      "ProviderDocument": {
+        "type": "object",
+        "required": ["upstreams", "routes"],
+        "properties": {
+          "upstreams": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Upstream"}
+          },
+          "routes": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Route"}
+          }
+        }
+      },
+      "Credentials": {
+        "type": "object",
+        "required": ["email", "password"],
+        "properties": {
+          "email": {"type": "string", "format": "email"},
+          "password": {"type": "string", "format": "password", "writeOnly": true}
+        }
+      },
+      "PasswordChange": {
+        "type": "object",
+        "required": ["current_password", "new_password"],
+        "properties": {
+          "current_password": {"type": "string", "format": "password", "writeOnly": true},
+          "new_password": {"type": "string", "format": "password", "writeOnly": true}
+        }
+      },
+      "UserInput": {
+        "type": "object",
+        "required": ["email", "password", "role"],
+        "properties": {
+          "email": {"type": "string", "format": "email"},
+          "password": {"type": "string", "format": "password", "writeOnly": true},
+          "role": {"type": "string", "enum": ["admin", "member"]}
+        }
+      },
+      "User": {
+        "type": "object",
+        "required": ["id", "email", "role", "disabled"],
+        "properties": {
+          "id": {"type": "integer", "minimum": 1},
+          "email": {"type": "string", "format": "email"},
+          "role": {"type": "string", "enum": ["admin", "member"]},
+          "disabled": {"type": "boolean"}
+        }
+      },
+      "UserStatus": {
+        "type": "object",
+        "required": ["disabled"],
+        "properties": {
+          "disabled": {"type": "boolean"}
+        }
+      },
+      "TeamInput": {
+        "type": "object",
+        "required": ["name", "allowed_models"],
+        "properties": {
+          "name": {"type": "string"},
+          "allowed_models": {
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        }
+      },
+      "Team": {
+        "type": "object",
+        "required": ["id", "name", "allowed_models"],
+        "properties": {
+          "id": {"type": "integer", "minimum": 1},
+          "name": {"type": "string"},
+          "allowed_models": {
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        }
+      },
+      "MemberInput": {
+        "type": "object",
+        "required": ["user_id", "role"],
+        "properties": {
+          "user_id": {"type": "integer", "minimum": 1},
+          "role": {"type": "string", "enum": ["admin", "member"]}
+        }
+      },
+      "Member": {
+        "type": "object",
+        "required": ["user_id", "role"],
+        "properties": {
+          "user_id": {"type": "integer", "minimum": 1},
+          "role": {"type": "string", "enum": ["admin", "member"]}
+        }
+      },
+      "LoginResponse": {
+        "type": "object",
+        "required": ["token"],
+        "properties": {
+          "token": {"type": "string", "description": "Console session token"}
+        }
+      },
+      "Ok": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": {
+          "ok": {"type": "boolean", "enum": [true]}
+        }
+      },
+      "UsersResponse": {
+        "type": "object",
+        "required": ["users"],
+        "properties": {
+          "users": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/User"}
+          }
+        }
+      },
+      "TeamsResponse": {
+        "type": "object",
+        "required": ["teams"],
+        "properties": {
+          "teams": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Team"}
+          }
+        }
+      },
+      "VirtualKeyInput": {
+        "type": "object",
+        "required": ["team_id", "name"],
+        "properties": {
+          "team_id": {"type": "integer", "minimum": 1},
+          "name": {"type": "string"},
+          "max_requests": {"type": "integer", "minimum": 0, "default": 0},
+          "max_tokens": {"type": "integer", "minimum": 0, "default": 0},
+          "rpm_limit": {"type": "integer", "minimum": 0, "default": 0}
+        }
+      },
+      "VirtualKey": {
+        "type": "object",
+        "required": ["id", "team_id", "name", "revoked"],
+        "properties": {
+          "id": {"type": "integer", "minimum": 1},
+          "team_id": {"type": "integer", "minimum": 1},
+          "name": {"type": "string"},
+          "revoked": {"type": "boolean"}
+        }
+      },
+      "KeySecret": {
+        "type": "object",
+        "required": ["id", "team_id", "name", "key"],
+        "properties": {
+          "id": {"type": "integer", "minimum": 1},
+          "team_id": {"type": "integer", "minimum": 1},
+          "name": {"type": "string"},
+          "key": {"type": "string", "description": "One-time virtual key secret"}
+        }
+      },
+      "KeysResponse": {
+        "type": "object",
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/VirtualKey"}
+          }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "required": ["key_id", "team_id", "requests", "max_requests", "prompt_tokens", "completion_tokens", "total_tokens", "max_tokens", "rpm_limit"],
+        "properties": {
+          "key_id": {"type": "integer", "minimum": 1},
+          "team_id": {"type": "integer", "minimum": 1},
+          "requests": {"type": "integer", "minimum": 0},
+          "max_requests": {"type": "integer", "minimum": 0},
+          "prompt_tokens": {"type": "integer", "minimum": 0},
+          "completion_tokens": {"type": "integer", "minimum": 0},
+          "total_tokens": {"type": "integer", "minimum": 0},
+          "max_tokens": {"type": "integer", "minimum": 0},
+          "rpm_limit": {"type": "integer", "minimum": 0}
+        }
+      },
+      "UsageResponse": {
+        "type": "object",
+        "required": ["usage"],
+        "properties": {
+          "usage": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Usage"}
+          }
+        }
+      },
+      "RequestLog": {
+        "type": "object",
+        "required": ["id", "key_id", "team_id", "model", "status", "prompt_tokens", "completion_tokens", "total_tokens", "timestamp"],
+        "properties": {
+          "id": {"type": "integer", "minimum": 1},
+          "key_id": {"type": "integer", "minimum": 1},
+          "team_id": {"type": "integer", "minimum": 1},
+          "model": {"type": "string"},
+          "status": {"type": "integer", "minimum": 100, "maximum": 599},
+          "prompt_tokens": {"type": "integer", "minimum": 0},
+          "completion_tokens": {"type": "integer", "minimum": 0},
+          "total_tokens": {"type": "integer", "minimum": 0},
+          "timestamp": {"type": "integer", "minimum": 0, "description": "Unix timestamp in seconds"}
+        }
+      },
+      "LogsResponse": {
+        "type": "object",
+        "required": ["logs"],
+        "properties": {
+          "logs": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/RequestLog"}
+          }
+        }
+      },
+      "AuditLog": {
+        "type": "object",
+        "required": ["actor", "action", "target", "detail"],
+        "properties": {
+          "actor": {"type": "string"},
+          "action": {"type": "string"},
+          "target": {"type": "string"},
+          "detail": {"type": "string"}
+        }
+      },
+      "AuditResponse": {
+        "type": "object",
+        "required": ["logs"],
+        "properties": {
+          "logs": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/AuditLog"}
+          }
+        }
+      },
+      "JsonRpcRequest": {
+        "type": "object",
+        "required": ["jsonrpc", "method"],
+        "properties": {
+          "jsonrpc": {"type": "string", "const": "2.0"},
+          "id": {"description": "String, number, or null request identifier"},
+          "method": {"type": "string"},
+          "params": {"description": "JSON-RPC parameters"}
+        }
+      },
+      "JsonRpcResponse": {
+        "type": "object",
+        "required": ["jsonrpc", "id"],
+        "properties": {
+          "jsonrpc": {"type": "string", "const": "2.0"},
+          "id": {"description": "String, number, or null request identifier"},
+          "result": {"description": "JSON-RPC result"},
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": {"type": "integer"},
+              "message": {"type": "string"}
+            }
+          }
+        }
+      }
+    }
+  }
+}
