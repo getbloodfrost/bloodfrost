@@ -35,6 +35,7 @@ pub struct Team {
 pub struct VirtualKey {
     pub id: u64,
     pub team_id: u64,
+    pub owner_user_id: u64 = 0,
     pub name: str,
     pub secret_hash: str,
     pub revoked: bool,

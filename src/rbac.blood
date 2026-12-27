@@ -4,6 +4,29 @@ pub fn is_admin(role: str) -> bool {
     role == "admin"
 }
 
+pub fn is_team_admin_role(role: str) -> bool {
+    role == "admin"
+}
+
+pub fn can_create_team_key(user_role: str, team_role: Option<str>) -> bool {
+    if is_admin(user_role) { return true }
+    team_role.is_some()
+}
+
+pub fn can_manage_key(user_role: str, team_role: Option<str>, actor_id: u64, owner_user_id: u64) -> bool {
+    if is_admin(user_role) { return true }
+    match team_role {
+        .Some(role) => {
+            if is_team_admin_role(role) {
+                true
+            } else {
+                owner_user_id != 0 && owner_user_id == actor_id
+            }
+        },
+        .None => false,
+    }
+}
+
 priv fn can_manage_team(user_role: str, is_member: bool) -> bool {
     is_admin(user_role) || is_member
 }
@@ -72,6 +95,26 @@ test "admins can manage other teams but nonmembers cannot" {
     assert can_manage_team("admin", false)
     assert can_manage_team("member", true)
     assert !can_manage_team("member", false)
+}
+
+test "per-user key isolation enforces global admin, team admin, and team member boundaries" {
+    // Global admin accesses any key across any team
+    assert can_manage_key("admin", .None, 1, 99)
+    assert can_manage_key("admin", .None, 1, 0)
+    // Team admin accesses all keys in their team (including legacy owner_user_id == 0)
+    assert can_manage_key("member", .Some("admin"), 2, 99)
+    assert can_manage_key("member", .Some("admin"), 2, 0)
+    // Team member accesses ONLY keys they own
+    assert can_manage_key("member", .Some("member"), 3, 3)
+    assert !can_manage_key("member", .Some("member"), 3, 4)
+    assert !can_manage_key("member", .Some("member"), 3, 0)
+    // Non-member cannot access even if owner_user_id matches
+    assert !can_manage_key("member", .None, 3, 3)
+    // Key creation allowed for global admin or any team member
+    assert can_create_team_key("admin", .None)
+    assert can_create_team_key("member", .Some("member"))
+    assert can_create_team_key("member", .Some("admin"))
+    assert !can_create_team_key("member", .None)
 }
 
 test "team model allowlists require an exact model name" {

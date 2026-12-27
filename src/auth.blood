@@ -31,6 +31,12 @@ pub struct TeamRequest {
 }
 
 @derive(std.Json)
+pub struct TeamUpdateRequest {
+    pub name: str = "",
+    pub allowed_models: Vec<str>,
+}
+
+@derive(std.Json)
 pub struct MemberRequest {
     pub user_id: u64,
     pub role: str,
@@ -93,13 +99,29 @@ priv fn allowed_models_json(models: Vec<str>) -> str {
     body
 }
 
-priv fn team_json(team: Team) -> str {
+priv fn team_members_json(members: Vec<TeamMember>, include_all: bool, viewer_id: u64) -> str {
+    let body = "["
+    let first = true
+    for i in 0..members.len() {
+        if include_all || members[i].user_id == viewer_id {
+            if !first { body.push(",") }
+            body.push(member_json(members[i]))
+            first = false
+        }
+    }
+    body.push("]")
+    body
+}
+
+priv fn team_json(team: Team, include_all_members: bool, viewer_id: u64) -> str {
     let body = "{\"id\":"
     body.push_u64(team.id)
     body.push(",\"name\":")
     body.push(std.json.encode(team.name.clone()))
     body.push(",\"allowed_models\":")
     body.push(allowed_models_json(team.allowed_models))
+    body.push(",\"members\":")
+    body.push(team_members_json(team.members, include_all_members, viewer_id))
     body.push("}")
     body
 }
@@ -118,10 +140,22 @@ priv fn key_json(key: VirtualKey) -> str {
     body.push_u64(key.id)
     body.push(",\"team_id\":")
     body.push_u64(key.team_id)
+    body.push(",\"owner_user_id\":")
+    body.push_u64(key.owner_user_id)
     body.push(",\"name\":")
     body.push(std.json.encode(key.name.clone()))
     body.push(",\"revoked\":")
     body.push(if key.revoked { "true" } else { "false" })
+    body.push(",\"requests\":")
+    body.push_u64(key.requests)
+    body.push(",\"max_requests\":")
+    body.push_u64(key.max_requests)
+    body.push(",\"total_tokens\":")
+    body.push_u64(key.total_tokens)
+    body.push(",\"max_tokens\":")
+    body.push_u64(key.max_tokens)
+    body.push(",\"rpm_limit\":")
+    body.push_u64(key.rpm_limit)
     body.push("}")
     body
 }
@@ -161,11 +195,24 @@ priv fn principal(state: GatewayState, token: str) -> Option<User>
     .None
 }
 
-priv fn team_has_member(team: Team, user_id: u64) -> bool {
+priv fn team_member_role(team: Team, user_id: u64) -> Option<str> {
     for i in 0..team.members.len() {
-        if team.members[i].user_id == user_id { return true }
+        if team.members[i].user_id == user_id { return .Some(team.members[i].role.clone()) }
     }
-    false
+    .None
+}
+
+priv fn team_has_member(team: Team, user_id: u64) -> bool {
+    team_member_role(team, user_id).is_some()
+}
+
+priv fn can_access_key(actor: User, state: GatewayState, key: VirtualKey) -> bool {
+    let role: Option<str> = if team_index(state, key.team_id) is .Some(team_at) {
+        team_member_role(state.teams[team_at], actor.id)
+    } else {
+        .None
+    }
+    can_manage_key(actor.role, role, actor.id, key.owner_user_id)
 }
 
 priv fn team_index(state: GatewayState, id: u64) -> Option<u64> {
@@ -188,6 +235,15 @@ priv fn unauthorized() -> str {
 
 priv fn forbidden() -> str {
     json_error("403 Forbidden", "forbidden", "insufficient role")
+}
+
+priv fn auth_status(dir: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let body = "{\"bootstrapped\":"
+    body.push(if !state.users.is_empty() { "true" } else { "false" })
+    body.push("}")
+    json_response("200 OK", body)
 }
 
 priv fn bootstrap(dir: str, body: str) -> str
@@ -224,6 +280,7 @@ priv fn login(dir: str, body: str) -> str
     let expires_at = now_epoch_secs() + 86400u64
     transact(dir, { mut state =>
         let found: Option<u64> = .None
+        let found_user: Option<User> = .None
         let disabled_user = false
         for i in 0..state.users.len() {
             if state.users[i].email == request.email && verify_password(state.users[i], request.password) {
@@ -231,6 +288,7 @@ priv fn login(dir: str, body: str) -> str
                     disabled_user = true
                 } else {
                     found = .Some(state.users[i].id)
+                    found_user = .Some(state.users[i].clone())
                 }
             }
         }
@@ -238,6 +296,10 @@ priv fn login(dir: str, body: str) -> str
             state.sessions.push(Session { token: token.clone(), user_id: user_id, expires_at: expires_at })
             let response = "{\"token\":"
             response.push(std.json.encode(token.clone()))
+            if found_user is .Some(u) {
+                response.push(",\"user\":")
+                response.push(user_json(u))
+            }
             response.push("}")
             json_response("200 OK", response)
         } else if disabled_user {
@@ -421,7 +483,7 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
                     allowed_models: request.allowed_models.clone(),
                     members: [],
                 }
-                let response = team_json(team)
+                let response = team_json(team, true, actor.id)
                 state.teams.push(team)
                 add_audit(mut state, AuditDetails {
                     actor: actor.email.clone(),
@@ -430,6 +492,36 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
                     detail: request.name.clone(),
                 })
                 json_response("201 Created", response)
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let request: TeamUpdateRequest = std.json.decode(body)?
+    let token = extract_bearer(header_block) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if !is_admin(actor.role) {
+                forbidden()
+            } else if team_index(state, team_id) is .Some(team_at) {
+                if !request.name.trim().is_empty() {
+                    state.teams[team_at].name = request.name.trim().clone()
+                }
+                state.teams[team_at].allowed_models = request.allowed_models.clone()
+                let response = team_json(state.teams[team_at], true, actor.id)
+                add_audit(mut state, AuditDetails {
+                    actor: actor.email.clone(),
+                    action: "team.update",
+                    target: decimal(team_id),
+                    detail: state.teams[team_at].name.clone(),
+                })
+                json_response("200 OK", response)
+            } else {
+                json_error("404 Not Found", "not_found", "team not found")
             }
         } else {
             unauthorized()
@@ -446,9 +538,11 @@ priv fn list_teams(dir: str, header_block: str) -> str
         let body = "{\"teams\":["
         let first = true
         for i in 0..state.teams.len() {
-            if admin || team_has_member(state.teams[i], actor.id) {
+            let member_role = team_member_role(state.teams[i], actor.id)
+            if admin || member_role.is_some() {
                 if !first { body.push(",") }
-                body.push(team_json(state.teams[i]))
+                let show_all = admin || member_role == .Some("admin")
+                body.push(team_json(state.teams[i], show_all, actor.id))
                 first = false
             }
         }
@@ -520,6 +614,49 @@ priv fn add_member(dir: str, header_block: str, body: str, team_id: u64) -> str
     })?
 }
 
+priv fn remove_member(dir: str, header_block: str, team_id: u64, user_id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let token = extract_bearer(header_block) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if !is_admin(actor.role) {
+                forbidden()
+            } else if team_index(state, team_id) is .Some(team_at) {
+                let kept: Vec<TeamMember> = []
+                let removed = false
+                for i in 0..state.teams[team_at].members.len() {
+                    if state.teams[team_at].members[i].user_id == user_id {
+                        removed = true
+                    } else {
+                        kept.push(state.teams[team_at].members[i].clone())
+                    }
+                }
+                if !removed {
+                    json_error("404 Not Found", "not_found", "member not found")
+                } else {
+                    state.teams[team_at].members = kept
+                    add_audit(mut state, AuditDetails {
+                        actor: actor.email.clone(),
+                        action: "team.member.remove",
+                        target: decimal(user_id),
+                        detail: decimal(team_id),
+                    })
+                    let response = "{\"ok\":true,\"team_id\":"
+                    response.push_u64(team_id)
+                    response.push(",\"user_id\":")
+                    response.push_u64(user_id)
+                    response.push("}")
+                    json_response("200 OK", response)
+                }
+            } else {
+                json_error("404 Not Found", "not_found", "team not found")
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
 priv fn create_key(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: VirtualKeyRequest = std.json.decode(body)?
@@ -529,9 +666,11 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if team_index(state, request.team_id) is .Some(team_at) {
-                if is_admin(actor.role) || team_has_member(state.teams[team_at], actor.id) {
+                let role = team_member_role(state.teams[team_at], actor.id)
+                if can_create_team_key(actor.role, role) {
                     let id = allocate_id(mut state)
                     let key = make_virtual_key(id, request.team_id, request.name, secret)
+                    key.owner_user_id = actor.id
                     key.max_requests = request.max_requests
                     key.max_tokens = request.max_tokens
                     key.rpm_limit = request.rpm_limit
@@ -539,6 +678,8 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                     response.push_u64(id)
                     response.push(",\"team_id\":")
                     response.push_u64(request.team_id)
+                    response.push(",\"owner_user_id\":")
+                    response.push_u64(actor.id)
                     response.push(",\"name\":")
                     response.push(std.json.encode(request.name.clone()))
                     response.push(",\"key\":")
@@ -572,13 +713,7 @@ priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if key_index(state, key_id) is .Some(key_at) {
-                let allowed = is_admin(actor.role)
-                if !allowed {
-                    if team_index(state, state.keys[key_at].team_id) is .Some(team_at) {
-                        allowed = team_has_member(state.teams[team_at], actor.id)
-                    }
-                }
-                if !allowed {
+                if !can_access_key(actor, state, state.keys[key_at]) {
                     forbidden()
                 } else {
                     state.keys[key_at].secret_hash = hash_secret(secret.clone(), decimal(key_id))
@@ -586,6 +721,8 @@ priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
                     response.push_u64(state.keys[key_at].id)
                     response.push(",\"team_id\":")
                     response.push_u64(state.keys[key_at].team_id)
+                    response.push(",\"owner_user_id\":")
+                    response.push_u64(state.keys[key_at].owner_user_id)
                     response.push(",\"name\":")
                     response.push(std.json.encode(state.keys[key_at].name.clone()))
                     response.push(",\"key\":")
@@ -616,13 +753,7 @@ priv fn list_keys(dir: str, header_block: str) -> str
         let body = "{\"keys\":["
         let first = true
         for i in 0..state.keys.len() {
-            let include = is_admin(actor.role)
-            if !include {
-                if team_index(state, state.keys[i].team_id) is .Some(team_at) {
-                    include = team_has_member(state.teams[team_at], actor.id)
-                }
-            }
-            if include {
+            if can_access_key(actor, state, state.keys[i]) {
                 if !first { body.push(",") }
                 body.push(key_json(state.keys[i]))
                 first = false
@@ -666,13 +797,7 @@ priv fn list_usage(dir: str, header_block: str) -> str
         let body = "{\"usage\":["
         let first = true
         for i in 0..state.keys.len() {
-            let include = is_admin(actor.role)
-            if !include {
-                if team_index(state, state.keys[i].team_id) is .Some(team_at) {
-                    include = team_has_member(state.teams[team_at], actor.id)
-                }
-            }
-            if include {
+            if can_access_key(actor, state, state.keys[i]) {
                 if !first { body.push(",") }
                 body.push(usage_json(state.keys[i]))
                 first = false
@@ -719,7 +844,16 @@ priv fn list_request_logs(dir: str, header_block: str) -> str
             let include = is_admin(actor.role)
             if !include {
                 if team_index(state, state.request_logs[i].team_id) is .Some(team_at) {
-                    include = team_has_member(state.teams[team_at], actor.id)
+                    match team_member_role(state.teams[team_at], actor.id) {
+                        .Some(role) => {
+                            if is_team_admin_role(role) {
+                                include = true
+                            } else if key_index(state, state.request_logs[i].key_id) is .Some(key_at) {
+                                include = state.keys[key_at].owner_user_id != 0 && state.keys[key_at].owner_user_id == actor.id
+                            }
+                        },
+                        .None => {},
+                    }
                 }
             }
             if include {
@@ -805,13 +939,7 @@ priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if key_index(state, key_id) is .Some(key_at) {
-                let allowed = is_admin(actor.role)
-                if !allowed {
-                    if team_index(state, state.keys[key_at].team_id) is .Some(team_at) {
-                        allowed = team_has_member(state.teams[team_at], actor.id)
-                    }
-                }
-                if !allowed {
+                if !can_access_key(actor, state, state.keys[key_at]) {
                     forbidden()
                 } else {
                     state.keys[key_at].revoked = true
@@ -881,6 +1009,19 @@ priv fn member_team_id(path: str) -> Option<u64> {
     if id == 0 { .None } else { .Some(id) }
 }
 
+priv fn member_delete_ids(path: str) -> Option<(u64, u64)> {
+    let prefix = "/api/teams/"
+    if !path.starts_with(prefix) { return .None }
+    let rest = path[prefix.len()..]
+    let .Ok(parts) = try rest.split_once("/members/") else { return .None }
+    if parts.before.is_empty() || parts.before.contains("/") || parts.after.is_empty() || parts.after.contains("/") {
+        return .None
+    }
+    let team_id = std.num.parse_u64(parts.before) ?? 0
+    let user_id = std.num.parse_u64(parts.after) ?? 0
+    if team_id == 0 || user_id == 0 { .None } else { .Some((team_id, user_id)) }
+}
+
 pub struct ManagementRequest {
     pub request_line: str,
     pub header_block: str,
@@ -892,7 +1033,9 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
     let ManagementRequest { request_line, header_block, body } = request
     let .Some((method, path)) = request_method_and_path(request_line) else { return .None }
     let response: Option<str> = try {
-        if method == "POST" && path == "/api/auth/bootstrap" {
+        if method == "GET" && path == "/api/auth/status" {
+            .Some(auth_status(dir)?)
+        } else if method == "POST" && path == "/api/auth/bootstrap" {
             .Some(bootstrap(dir, body)?)
         } else if method == "POST" && path == "/api/auth/login" {
             .Some(login(dir, body)?)
@@ -916,11 +1059,23 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             .Some(create_team(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/teams" {
             .Some(list_teams(dir, header_block)?)
+        } else if (method == "PUT" || method == "PATCH") && path.starts_with("/api/teams/") {
+            if id_after(path, "/api/teams/") is .Some(team_id) {
+                .Some(update_team(dir, header_block, body, team_id)?)
+            } else {
+                .Some(json_error("404 Not Found", "not_found", "team not found"))
+            }
         } else if method == "POST" && path.starts_with("/api/teams/") && path.ends_with("/members") {
             if member_team_id(path) is .Some(team_id) {
                 .Some(add_member(dir, header_block, body, team_id)?)
             } else {
                 .Some(json_error("404 Not Found", "not_found", "team not found"))
+            }
+        } else if method == "DELETE" && path.starts_with("/api/teams/") && path.contains("/members/") {
+            if member_delete_ids(path) is .Some((team_id, user_id)) {
+                .Some(remove_member(dir, header_block, team_id, user_id)?)
+            } else {
+                .Some(json_error("404 Not Found", "not_found", "member not found"))
             }
         } else if method == "POST" && path == "/api/virtual-keys" {
             .Some(create_key(dir, header_block, body)?)
@@ -1105,6 +1260,203 @@ test "issued and rotated virtual keys use bfrost prefix" {
             let existing_access = gateway_access_details(dir, "Authorization: Bearer bfrost_existingkey\r\n", "model")
             assert existing_access.0 == 1
             assert existing_access.1 == 1
+        })?
+    }
+}
+
+test "shared team isolates member keys usage and logs while team admin sees all" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_team_isolation", { dir =>
+            let legacy_key = make_virtual_key(50, 10, "legacy-service", "bfrost_legacy000")
+            let state = GatewayState {
+                users: [
+                    User { id: 1, email: "admin@example.test", password_salt: "s", password_hash: "h", role: "admin" },
+                    User { id: 2, email: "lead@example.test", password_salt: "s", password_hash: "h", role: "member" },
+                    User { id: 3, email: "alice@example.test", password_salt: "s", password_hash: "h", role: "member" },
+                    User { id: 4, email: "bob@example.test", password_salt: "s", password_hash: "h", role: "member" },
+                ],
+                sessions: [
+                    Session { token: "tok-admin", user_id: 1 },
+                    Session { token: "tok-lead", user_id: 2 },
+                    Session { token: "tok-alice", user_id: 3 },
+                    Session { token: "tok-bob", user_id: 4 },
+                ],
+                teams: [Team {
+                    id: 10,
+                    name: "friends",
+                    allowed_models: ["m1"],
+                    members: [
+                        TeamMember { user_id: 2, role: "admin" },
+                        TeamMember { user_id: 3, role: "member" },
+                        TeamMember { user_id: 4, role: "member" },
+                    ],
+                }],
+                keys: [legacy_key],
+                audit_logs: [],
+                request_logs: [],
+                next_id: 100,
+            }
+            save_state(dir, state)?
+
+            // Alice and Bob each create their own key in the shared friends team
+            let alice_create = create_key(dir, "Authorization: Bearer tok-alice\r\n", "{\"team_id\":10,\"name\":\"alice-key\"}")?
+            assert alice_create.starts_with("HTTP/1.1 201 Created")
+            assert alice_create.contains("\"owner_user_id\":3")
+            let bob_create = create_key(dir, "Authorization: Bearer tok-bob\r\n", "{\"team_id\":10,\"name\":\"bob-key\"}")?
+            assert bob_create.starts_with("HTTP/1.1 201 Created")
+            assert bob_create.contains("\"owner_user_id\":4")
+
+            let after_create = load_state(dir)?
+            let alice_key_id = after_create.keys[1].id
+            let bob_key_id = after_create.keys[2].id
+            assert record_request(dir, alice_key_id, 10, "m1", 200, .Some(TokenUsage { prompt_tokens: 5, completion_tokens: 7, total_tokens: 12 }))
+            assert record_request(dir, bob_key_id, 10, "m1", 200, .Some(TokenUsage { prompt_tokens: 9, completion_tokens: 11, total_tokens: 20 }))
+            assert record_request(dir, 50, 10, "m1", 200, .Some(TokenUsage { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 }))
+
+            // Alice sees ONLY her own key, usage, and request log
+            let alice_keys = list_keys(dir, "Authorization: Bearer tok-alice\r\n")?
+            assert alice_keys.contains("alice-key")
+            assert !alice_keys.contains("bob-key")
+            assert !alice_keys.contains("legacy-service")
+
+            let alice_usage = list_usage(dir, "Authorization: Bearer tok-alice\r\n")?
+            assert alice_usage.contains("\"total_tokens\":12")
+            assert !alice_usage.contains("\"total_tokens\":20")
+            assert !alice_usage.contains("\"total_tokens\":3")
+
+            let alice_logs = list_request_logs(dir, "Authorization: Bearer tok-alice\r\n")?
+            assert alice_logs.contains("\"total_tokens\":12")
+            assert !alice_logs.contains("\"total_tokens\":20")
+            assert !alice_logs.contains("\"total_tokens\":3")
+
+            // Alice cannot rotate or revoke Bob's key or legacy shared key, but CAN rotate her own
+            assert rotate_key(dir, "Authorization: Bearer tok-alice\r\n", bob_key_id)?.starts_with("HTTP/1.1 403 Forbidden")
+            assert revoke_key(dir, "Authorization: Bearer tok-alice\r\n", bob_key_id)?.starts_with("HTTP/1.1 403 Forbidden")
+            assert revoke_key(dir, "Authorization: Bearer tok-alice\r\n", 50)?.starts_with("HTTP/1.1 403 Forbidden")
+            assert rotate_key(dir, "Authorization: Bearer tok-alice\r\n", alice_key_id)?.starts_with("HTTP/1.1 200 OK")
+
+            // Team admin (lead) sees and can manage all keys, usage, and logs in friends team
+            let lead_keys = list_keys(dir, "Authorization: Bearer tok-lead\r\n")?
+            assert lead_keys.contains("alice-key")
+            assert lead_keys.contains("bob-key")
+            assert lead_keys.contains("legacy-service")
+            let lead_logs = list_request_logs(dir, "Authorization: Bearer tok-lead\r\n")?
+            assert lead_logs.contains("\"total_tokens\":12")
+            assert lead_logs.contains("\"total_tokens\":20")
+            assert lead_logs.contains("\"total_tokens\":3")
+            assert revoke_key(dir, "Authorization: Bearer tok-lead\r\n", bob_key_id)?.starts_with("HTTP/1.1 200 OK")
+
+            // Global admin sees everything too
+            let admin_keys = list_keys(dir, "Authorization: Bearer tok-admin\r\n")?
+            assert admin_keys.contains("alice-key")
+            assert admin_keys.contains("bob-key")
+            assert admin_keys.contains("legacy-service")
+        })?
+    }
+}
+
+test "team model updates member removal and auth status work end to end" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_team_lifecycle", { dir =>
+            // Before bootstrap: status reports bootstrapped:false
+            let pre_status = management_response(dir, ManagementRequest {
+                request_line: "GET /api/auth/status HTTP/1.1",
+                header_block: "",
+                body: "",
+            }) ?? ""
+            assert pre_status.starts_with("HTTP/1.1 200 OK")
+            assert pre_status.contains("\"bootstrapped\":false")
+
+            let boot = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/bootstrap HTTP/1.1",
+                header_block: "",
+                body: "{\"email\":\"admin@example.test\",\"password\":\"supersecure123\"}",
+            }) ?? ""
+            assert boot.starts_with("HTTP/1.1 201 Created")
+
+            let post_status = management_response(dir, ManagementRequest {
+                request_line: "GET /api/auth/status HTTP/1.1",
+                header_block: "",
+                body: "",
+            }) ?? ""
+            assert post_status.contains("\"bootstrapped\":true")
+
+            // Login returns user object with role
+            let logged = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/login HTTP/1.1",
+                header_block: "",
+                body: "{\"email\":\"admin@example.test\",\"password\":\"supersecure123\"}",
+            }) ?? ""
+            assert logged.starts_with("HTTP/1.1 200 OK")
+            assert logged.contains("\"role\":\"admin\"")
+            let login_doc = std.json.Doc.parse(logged.split("\r\n\r\n")[1].clone())?
+            let .Some(tok_v) = login_doc.root().get("token") else { assert false; return }
+            let .Some(admin_tok) = tok_v.as_str() else { assert false; return }
+            let admin_hdr = "Authorization: Bearer $admin_tok\r\n"
+
+            // Create member user and team
+            let mk_user = management_response(dir, ManagementRequest {
+                request_line: "POST /api/users HTTP/1.1",
+                header_block: admin_hdr.clone(),
+                body: "{\"email\":\"friend@example.test\",\"password\":\"friendpass1234\",\"role\":\"member\"}",
+            }) ?? ""
+            assert mk_user.starts_with("HTTP/1.1 201 Created")
+            let u_doc = std.json.Doc.parse(mk_user.split("\r\n\r\n")[1].clone())?
+            let .Some(u_id_v) = u_doc.root().get("id") else { assert false; return }
+            let .Some(friend_id) = u_id_v.as_u64() else { assert false; return }
+
+            let mk_team = management_response(dir, ManagementRequest {
+                request_line: "POST /api/teams HTTP/1.1",
+                header_block: admin_hdr.clone(),
+                body: "{\"name\":\"friends\",\"allowed_models\":[\"m1\"]}",
+            }) ?? ""
+            assert mk_team.starts_with("HTTP/1.1 201 Created")
+            let t_doc = std.json.Doc.parse(mk_team.split("\r\n\r\n")[1].clone())?
+            let .Some(t_id_v) = t_doc.root().get("id") else { assert false; return }
+            let .Some(team_id) = t_id_v.as_u64() else { assert false; return }
+
+            // Add member, then update allowed_models via PUT & PATCH
+            let add_m = management_response(dir, ManagementRequest {
+                request_line: "POST /api/teams/$team_id/members HTTP/1.1",
+                header_block: admin_hdr.clone(),
+                body: "{\"user_id\":$friend_id,\"role\":\"member\"}",
+            }) ?? ""
+            assert add_m.starts_with("HTTP/1.1 201 Created")
+
+            let put_t = management_response(dir, ManagementRequest {
+                request_line: "PUT /api/teams/$team_id HTTP/1.1",
+                header_block: admin_hdr.clone(),
+                body: "{\"allowed_models\":[\"m1\",\"m2\"]}",
+            }) ?? ""
+            assert put_t.starts_with("HTTP/1.1 200 OK")
+            assert put_t.contains("\"m2\"")
+            assert put_t.contains("\"user_id\":$friend_id")
+
+            let patch_t = management_response(dir, ManagementRequest {
+                request_line: "PATCH /api/teams/$team_id HTTP/1.1",
+                header_block: admin_hdr.clone(),
+                body: "{\"name\":\"close-friends\",\"allowed_models\":[\"m2\"]}",
+            }) ?? ""
+            assert patch_t.starts_with("HTTP/1.1 200 OK")
+            assert patch_t.contains("\"close-friends\"")
+            assert !patch_t.contains("\"m1\"")
+
+            // Remove member via DELETE /api/teams/{id}/members/{user_id}
+            let del_m = management_response(dir, ManagementRequest {
+                request_line: "DELETE /api/teams/$team_id/members/$friend_id HTTP/1.1",
+                header_block: admin_hdr.clone(),
+                body: "",
+            }) ?? ""
+            assert del_m.starts_with("HTTP/1.1 200 OK")
+            assert del_m.contains("\"ok\":true")
+
+            // Removing again yields 404
+            let del_again = management_response(dir, ManagementRequest {
+                request_line: "DELETE /api/teams/$team_id/members/$friend_id HTTP/1.1",
+                header_block: admin_hdr.clone(),
+                body: "",
+            }) ?? ""
+            assert del_again.starts_with("HTTP/1.1 404 Not Found")
         })?
     }
 }

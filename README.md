@@ -88,8 +88,8 @@ python3 tools/extract_bifrost.py \
 | Group | Endpoints |
 |---|---|
 | Gateway | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /api/providers` |
-| Auth | `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password` |
-| Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `POST/GET /api/teams`, `POST /api/teams/{id}/members`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/audit-logs` |
+| Auth | `GET /api/auth/status`, `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password` |
+| Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `POST/GET /api/teams`, `PUT/PATCH /api/teams/{id}`, `POST /api/teams/{id}/members`, `DELETE /api/teams/{id}/members/{user_id}`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/audit-logs` |
 | Console | `GET /admin`, `GET /` |
 
 ## Open-Core, Enterprise Plugins & Cloud
@@ -100,8 +100,8 @@ Bloodfrost follows a three-repository open-core model: **100% Apache-2.0** for t
 |---|---|---|
 | OpenAI-compatible SSE proxy (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`, `/health`) | Included | Included (inherits OSS core) |
 | Multi-upstream failover (`--config`), alias rewriting & `GET /api/providers` | Included | Weighted/latency routing, semantic caching |
-| Argon2id accounts, 24h sessions, password change, teams & basic RBAC | Included | **OIDC / SAML 2.0 SSO**, custom RBAC policies |
-| User lifecycle & team APIs (`/api/users`, `/api/teams`) | Included | **SCIM 2.0** automated provisioning & offboarding |
+| Argon2id accounts, 24h sessions, password change, teams (`admin`/`member`) & per-user key/log isolation inside shared teams | Included | **Organizations** above teams/workspaces, **OIDC / SAML 2.0 SSO**, granular & custom RBAC (`owner`, `team_admin`, `billing`, `viewer`, custom policies) |
+| User lifecycle & team APIs (`/api/users`, `/api/teams`, member add/remove, model updates) | Included | **SCIM 2.0** automated provisioning, group-to-team sync & offboarding |
 | `bfrost_` virtual keys, key rotation, token/RPM limits, request & audit logs | Included | Hierarchical org budgets, **SIEM / webhook audit export** |
 | Request/response safety | Header stripping & 16 MiB cap | **Custom request/response guardrails** (PII/DLP, prompt safety) |
 | State backend & hosting | Atomic file-locked `fsync` state | **Multi-node HA clustering** & shared Postgres/Valkey state (plus **Bloodfrost Cloud** managed shared pool & dedicated silos) |
