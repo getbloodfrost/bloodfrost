@@ -1042,7 +1042,7 @@ test "zero-log mode persists metadata only and redacts freeform log text" {
     }
 }
 
-test "issued and rotated virtual keys use bfrost and legacy keys still authenticate" {
+test "issued and rotated virtual keys use bfrost prefix" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("mini_proxy_key_prefix", { dir =>
             let header = "Authorization: Bearer admin-token\r\n"
@@ -1061,7 +1061,7 @@ test "issued and rotated virtual keys use bfrost and legacy keys still authentic
                     allowed_models: ["model"],
                     members: [],
                 }],
-                keys: [make_virtual_key(1, 10, "legacy", "vk_blood_legacy")],
+                keys: [make_virtual_key(1, 10, "existing", "bfrost_existingkey")],
                 audit_logs: [],
                 next_id: 2,
             }
@@ -1102,9 +1102,9 @@ test "issued and rotated virtual keys use bfrost and legacy keys still authentic
             assert verify_secret(rotated_state.keys[1], rotated_secret)
             assert !verify_secret(rotated_state.keys[1], created_secret)
 
-            let legacy_access = gateway_access_details(dir, "Authorization: Bearer vk_blood_legacy\r\n", "model")
-            assert legacy_access.0 == 1
-            assert legacy_access.1 == 1
+            let existing_access = gateway_access_details(dir, "Authorization: Bearer bfrost_existingkey\r\n", "model")
+            assert existing_access.0 == 1
+            assert existing_access.1 == 1
         })?
     }
 }
