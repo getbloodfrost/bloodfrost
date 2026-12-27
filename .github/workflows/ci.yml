@@ -35,8 +35,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check Python scripts compile
-        run: python3 -m py_compile milestones/prepare.py milestones/accept_suite.py parity/inventory.py
       - name: Check admin_ui self-containment and security invariants
         run: |
           python3 - <<'PY'

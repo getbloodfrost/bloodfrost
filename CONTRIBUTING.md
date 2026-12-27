@@ -33,7 +33,7 @@ This section applies to maintainers and invited collaborators opening pull reque
 
 1. Install **Blood 0.0.25** (Linux x86_64 or macOS).
 2. Create a topic branch from `main` using a descriptive prefix (`feat/...`, `fix/...`, `docs/...`, `refactor/...`).
-3. Add or update unit tests (and black-box tests in `milestones/accept_suite.py` for HTTP/API changes) before or alongside your fix.
+3. Add or update Blood unit tests (and black-box HTTP checks for API changes) before or alongside your fix.
 4. Run the full verification gate inside `src/`:
 
 ```sh

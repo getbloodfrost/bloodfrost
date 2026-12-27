@@ -97,8 +97,6 @@ See [docs/enterprise-architecture.md](docs/enterprise-architecture.md) for the f
 - `src/` — Blood 0.0.25 gateway source, plugin hook SDK (`src/plugin.blood`), & unit tests
 - `docs/` — Architecture & design specifications ([`docs/enterprise-architecture.md`](docs/enterprise-architecture.md))
 - `website/` — Self-contained static landing page (`website/index.html`)
-- `milestones/` — Black-box Linux/Bubblewrap acceptance suite & milestone specifications
-- `parity/` — Read-only OpenAPI compatibility inventory scanner
 - `AGENTS.md` — Engineering, security, and Conventional Commits guidelines
 
 ## Contributing
@@ -107,4 +105,4 @@ Bloodfrost is issues-first: file a structured [bug report or feature request](ht
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE). Bloodfrost is an independent clean-room project and is not affiliated with Maxim AI or any third-party gateway vendor.
+Apache-2.0 — see [LICENSE](LICENSE). Bloodfrost is an independent clean-room open-source project.
