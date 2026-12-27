@@ -40,7 +40,7 @@ def recv_until(sock: socket.socket, marker: bytes, max_bytes: int = 262144) -> b
     return buf
 
 
-def recv_all(sock: socket.socket, max_bytes: int = 524288) -> bytes:
+def recv_all(sock: socket.socket, max_bytes: int = 2097152) -> bytes:
     buf = b""
     while True:
         chunk = sock.recv(8192)
@@ -355,7 +355,7 @@ def test_auth_rbac_keys_budgets_rewrite_and_admin(binary: Path) -> None:
                 expect(acode == 200 and "text/html" in ahdrs.get("content-type", ""), f"bad /admin: {acode}")
                 expect(int(ahdrs.get("content-length", "-1")) == len(abody), "Content-Length mismatch on /admin")
                 atext = abody.decode("utf-8")
-                expect("http://" not in atext and "https://" not in atext and "innerHTML" not in atext, "unsafe admin HTML")
+                expect("<script src=" not in atext.lower() and 'href="http://' not in atext.lower() and 'href="https://' not in atext.lower(), "external asset tag found in admin HTML")
                 for endpoint in ("/api/auth/login", "/api/auth/change-password", "/api/virtual-keys", "/api/providers", "/api/governance/audit-logs"):
                     expect(endpoint in atext, f"admin console missing {endpoint}")
 

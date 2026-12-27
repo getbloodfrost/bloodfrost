@@ -1,28 +1,22 @@
 import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+import { viteSingleFile } from "vite-plugin-singlefile";
 import { resolve } from "node:path";
 
 export default defineConfig({
+  plugins: [react(), tailwindcss(), viteSingleFile()],
+  resolve: {
+    alias: {
+      "@": resolve(__dirname, "src"),
+    },
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,
     target: "es2022",
-    minify: "esbuild",
     cssCodeSplit: false,
-    assetsInlineLimit: 0,
-    lib: {
-      entry: resolve(__dirname, "src/main.ts"),
-      name: "BloodfrostConsole",
-      formats: ["iife"],
-      fileName: () => "app.js",
-    },
-    rollupOptions: {
-      output: {
-        assetFileNames: (info) =>
-          info.names && info.names.some((n) => n.endsWith(".css"))
-            ? "app.css"
-            : "[name][extname]",
-      },
-    },
+    assetsInlineLimit: 100000000,
   },
   esbuild: {
     keepNames: true,

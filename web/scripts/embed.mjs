@@ -1,44 +1,50 @@
-import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webDir = resolve(__dirname, "..");
 const repoRoot = resolve(webDir, "..");
 
-const templatePath = resolve(webDir, "index.template.html");
-const cssPath = resolve(webDir, "dist/app.css");
-const jsPath = resolve(webDir, "dist/app.js");
+const distHtmlPath = resolve(webDir, "dist/index.html");
 const outBloodPath = resolve(repoRoot, "src/admin_ui.blood");
 
-const template = readFileSync(templatePath, "utf8");
-const css = readFileSync(cssPath, "utf8").trim();
-const js = readFileSync(jsPath, "utf8").trim();
-
-if (js.includes("</script") || css.includes("</style")) {
-  throw new Error("Bundle contains closing script/style tag that would break HTML embedding");
+// 1. Source-level security & air-gap audit on web/src/ and web/index.html
+function collectSourceFiles(dir, out = []) {
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) collectSourceFiles(full, out);
+    else if (/\.(ts|tsx|css|html)$/.test(entry)) out.push(full);
+  }
+  return out;
 }
 
-const html = template
-  .replace("/*__INLINE_CSS__*/", () => css)
-  .replace("/*__INLINE_JS__*/", () => js)
-  .trim();
-
-const forbidden = [
-  "http://",
-  "https://",
-  "innerHTML",
-  "http",
-  "event.currentTarget.reset()",
-  '"##',
-];
-
-for (const token of forbidden) {
-  if (html.includes(token)) {
-    const idx = html.indexOf(token);
-    const snippet = html.slice(Math.max(0, idx - 40), idx + 60);
-    throw new Error(`Forbidden token ${JSON.stringify(token)} found in bundled HTML near: ${JSON.stringify(snippet)}`);
+const sourceFiles = [resolve(webDir, "index.html"), ...collectSourceFiles(resolve(webDir, "src"))];
+const forbiddenInSource = ["dangerouslySetInnerHTML", "innerHTML", "outerHTML", "insertAdjacentHTML", "http://", "https://"];
+for (const file of sourceFiles) {
+  const content = readFileSync(file, "utf8");
+  for (const token of forbiddenInSource) {
+    if (content.includes(token)) {
+      throw new Error(`Forbidden token ${JSON.stringify(token)} in source file ${file}`);
+    }
   }
+}
+
+// 2. Compiled single-file HTML air-gap & framing checks
+const html = readFileSync(distHtmlPath, "utf8").trim();
+
+if (html.includes('"##')) {
+  throw new Error('Bundled HTML contains Blood raw string terminator "##');
+}
+if (/<script[^>]+src=/i.test(html)) {
+  throw new Error("Bundled HTML contains external <script src=...>");
+}
+if (/<link[^>]+href=["']https?:/i.test(html)) {
+  throw new Error("Bundled HTML contains external <link href=http(s):...>");
+}
+if (/@import\s+url\(["']?https?:/i.test(html)) {
+  throw new Error("Bundled HTML contains external CSS @import URL");
 }
 
 const required = [
@@ -92,7 +98,7 @@ test "admin response has status content type and close framing" {
     assert response.contains("\\r\\nConnection: close\\r\\n\\r\\n")
 }
 
-test "admin response has exact length and self contained console markers" {
+test "admin response has exact length and self contained air gapped console" {
     let response = admin_html_response()
     let sections = response.split("\\r\\n\\r\\n")
     assert sections.len() == 2
@@ -107,15 +113,15 @@ test "admin response has exact length and self contained console markers" {
     assert declared == "\${body.len()}"
     assert body.starts_with("<!DOCTYPE html>")
     assert body.ends_with("</html>")
-    assert body.contains("<script>")
+    assert body.contains("<script")
+    assert !body.contains("<script src=")
+    assert !body.contains("href=\\"http://")
+    assert !body.contains("href=\\"https://")
     assert body.contains("/api/auth/login")
     assert body.contains("/api/teams")
     assert body.contains("/api/virtual-keys")
     assert body.contains("/api/governance/usage")
     assert body.contains("/api/governance/audit-logs")
-    assert !body.contains("http")
-    assert !body.contains("innerHTML")
-    assert !body.contains("event.currentTarget.reset()")
 }
 
 test "admin console includes hardened lifecycle invites and signup endpoints" {
@@ -152,4 +158,4 @@ test "admin console includes hardened lifecycle invites and signup endpoints" {
 
 writeFileSync(outBloodPath, bloodSource, "utf8");
 const kb = (Buffer.byteLength(html, "utf8") / 1024).toFixed(1);
-console.log(`Embedded Bloodfrost Admin Console into src/admin_ui.blood (${kb} KiB HTML)`);
+console.log(`Embedded Bloodfrost React Console into src/admin_ui.blood (${kb} KiB single-file HTML)`);
