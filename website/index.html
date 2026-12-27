@@ -5,7 +5,23 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bloodfrost — Native OpenAI-Compatible LLM Gateway</title>
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+<link rel="canonical" href="https://getbloodfrost.github.io/bloodfrost/">
 <meta name="description" content="Bloodfrost: one native Blood binary for OpenAI-compatible LLM routing, streaming SSE, Argon2id accounts, team RBAC, virtual keys, budgets, and an embedded admin console.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Bloodfrost">
+<meta property="og:title" content="Bloodfrost — Native OpenAI-Compatible LLM Gateway">
+<meta property="og:description" content="Native single-binary LLM gateway in Blood. Free multi-user Argon2id RBAC, zero-DB state, streaming SSE, virtual keys, budgets, and EU-sovereign cloud on Hetzner Germany.">
+<meta property="og:url" content="https://getbloodfrost.github.io/bloodfrost/">
+<meta property="og:image" content="https://getbloodfrost.github.io/bloodfrost/assets/bloodfrost-social-card.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood · Apache-2.0 Open-Core">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Bloodfrost — Native OpenAI-Compatible LLM Gateway">
+<meta name="twitter:description" content="Native single-binary LLM gateway in Blood. Free multi-user Argon2id RBAC, zero-DB state, streaming SSE, virtual keys, budgets, and EU-sovereign cloud on Hetzner Germany.">
+<meta name="twitter:image" content="https://getbloodfrost.github.io/bloodfrost/assets/bloodfrost-social-card.png">
+<meta name="twitter:image:alt" content="Bloodfrost — Native single-binary LLM gateway in Blood · Apache-2.0 Open-Core">
 <style>
   :root {
     --bg: #090b10;
@@ -348,8 +364,104 @@
   table { width: 100%; border-collapse: collapse; font-size: 0.9rem; min-width: 620px; }
   th, td { text-align: left; padding: 13px 16px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; background: rgba(255,255,255,0.02); }
-  tr:last-child td { border-bottom: none; }
+  tbody th { color: var(--text); font-size: 0.9rem; text-transform: none; letter-spacing: 0; background: transparent; }
+  tr:last-child td, tr:last-child th { border-bottom: none; }
   .ok { color: #86efac; font-weight: 600; white-space: nowrap; }
+  .frost-text { color: #dbeafe; font-weight: 600; }
+  .muted-cell { color: var(--muted); }
+
+  .tiers {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 22px;
+  }
+  .tier {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 22px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .tier.cloud {
+    border-color: var(--frost-border);
+    background: linear-gradient(180deg, rgba(147, 197, 253, 0.08), rgba(16, 20, 30, 0.96) 46%);
+  }
+  .tier.enterprise {
+    border-color: rgba(239, 68, 68, 0.34);
+  }
+  .tier-head {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .tier h3 {
+    margin: 0;
+    font-size: 1.08rem;
+    letter-spacing: -0.015em;
+  }
+  .tier-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    border: 1px solid var(--border);
+  }
+  .tier-badge.oss {
+    background: var(--green-soft);
+    color: #86efac;
+    border-color: rgba(34, 197, 94, 0.34);
+  }
+  .tier-badge.ent {
+    background: var(--accent-soft);
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.38);
+  }
+  .tier-badge.eu {
+    background: var(--frost-bg);
+    color: #dbeafe;
+    border-color: var(--frost-border);
+  }
+  .tier-desc {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.9rem;
+  }
+  .tier-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 8px;
+    font-size: 0.89rem;
+    color: #dbe5f5;
+  }
+  .tier-list li {
+    position: relative;
+    padding-left: 18px;
+  }
+  .tier-list li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0.56em;
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--green);
+  }
+  .tier.enterprise .tier-list li::before { background: var(--accent); }
+  .tier.cloud .tier-list li::before { background: var(--frost); }
+  .tier-foot {
+    margin-top: auto;
+    padding-top: 8px;
+  }
+  .tier-foot .btn { width: 100%; }
 
   .steps {
     display: grid;
@@ -382,100 +494,12 @@
   footer a:hover { text-decoration: underline; }
   .footer-links { display: flex; flex-wrap: wrap; gap: 16px; }
 
+  @media (max-width: 960px) {
+    .tiers { grid-template-columns: 1fr; }
+  }
   @media (max-width: 860px) {
     .hero-grid { grid-template-columns: 1fr; }
-    .brand-lockup { display: block; height: 28px; width: auto; }
-  .brand-lockup.sm { height: 22px; }
-  .console-preview {
-    margin-top: 28px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    overflow: hidden;
-  }
-  .cp-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
-    background: #0c0f17;
-    font-family: var(--mono);
-    font-size: 0.78rem;
-    color: var(--muted);
-  }
-  .cp-shell {
-    display: grid;
-    grid-template-columns: 196px minmax(0, 1fr);
-  }
-  .cp-side {
-    background: var(--surface);
-    border-right: 1px solid var(--border);
-    padding: 14px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-size: 0.8rem;
-    color: var(--muted);
-  }
-  .cp-nav-item {
-    padding: 6px 10px;
-    border-radius: 6px;
-    border: 1px solid transparent;
-  }
-  .cp-nav-item.active {
-    background: linear-gradient(90deg, rgba(239,68,68,.14), rgba(147,197,253,.08));
-    border-color: var(--frost-border);
-    color: var(--text);
-    font-weight: 600;
-  }
-  .cp-main { padding: 16px 18px; background: var(--bg); }
-  .cp-kpis {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 12px;
-  }
-  .cp-kpi {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-  }
-  .cp-kpi span { display: block; font-size: 0.72rem; color: var(--muted); }
-  .cp-kpi strong { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
-  .cp-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 9px 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface);
-    font-size: 0.8rem;
-  }
-  .cp-pill {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 0.72rem;
-    font-weight: 600;
-    background: var(--green-soft);
-    color: #86efac;
-    border: 1px solid rgba(34,197,94,.3);
-  }
-  .cp-pill.frost {
-    background: var(--frost-bg);
-    color: #dbeafe;
-    border-color: var(--frost-border);
-  }
-  @media (max-width: 720px) {
-    .cp-shell { grid-template-columns: 1fr; }
-    .cp-side { border-right: 0; border-bottom: 1px solid var(--border); flex-direction: row; overflow-x: auto; }
-    .cp-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-  .flow { grid-template-columns: 1fr; }
+    .flow { grid-template-columns: 1fr; }
     .flow-arrow { transform: rotate(90deg); }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -490,6 +514,7 @@
       <a class="brand" href="#"><img class="brand-lockup" src="assets/bloodfrost-logo-dark.svg" alt="Bloodfrost"></a>
       <nav aria-label="Primary navigation">
         <a href="#features">Features</a>
+        <a href="#editions">Open-Core &amp; Cloud</a>
         <a href="#endpoints">API Endpoints</a>
         <a href="#quickstart">Quickstart</a>
         <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
@@ -615,6 +640,126 @@ cd ..
             <h3>Embedded Admin Console</h3>
             <p>Self-contained management console at <code>/admin</code> with zero external CDN requests, confirmation dialogs, and strict text-only DOM rendering.</p>
           </div>
+        </div>
+      </section>
+
+      <section id="editions">
+        <h2>Open-Core &amp; EU Sovereign Cloud</h2>
+        <p class="section-lead">
+          Multi-user RBAC and single-binary deployment stay free forever under <strong>Apache-2.0</strong>. Upgrade only when you need enterprise identity, EU PII/DLP guardrails, HA clustering, or dedicated managed hosting in Germany.
+        </p>
+
+        <div class="tiers">
+          <div class="tier">
+            <div class="tier-head">
+              <span class="tier-badge oss">Apache-2.0 · Free Forever</span>
+              <h3>Bloodfrost OSS</h3>
+            </div>
+            <p class="tier-desc">Self-hosted zero-dependency binary with team isolation out of the box.</p>
+            <ul class="tier-list">
+              <li>Single native Blood binary — zero Postgres, Redis, or runtime overhead</li>
+              <li>Free multi-user Argon2id accounts, teams &amp; strict RBAC</li>
+              <li>OpenAI-compatible SSE streaming, failover &amp; model alias rewriting</li>
+              <li><code>vk_blood_</code> virtual keys, token accounting, RPM/budget caps &amp; embedded <code>/admin</code></li>
+              <li>Durable atomic file-locked state &amp; attributed admin audit logs</li>
+            </ul>
+            <div class="tier-foot">
+              <a class="btn primary" href="#quickstart">Deploy OSS locally</a>
+            </div>
+          </div>
+
+          <div class="tier enterprise">
+            <div class="tier-head">
+              <span class="tier-badge ent">Self-Hosted Commercial</span>
+              <h3>Bloodfrost Enterprise</h3>
+            </div>
+            <p class="tier-desc">Governance, compliance, and high-availability add-ons for regulated teams.</p>
+            <ul class="tier-list">
+              <li>Everything in Bloodfrost OSS on the same Apache-2.0 core</li>
+              <li>SSO (SAML 2.0 / OIDC) &amp; automated SCIM directory provisioning</li>
+              <li>EU PII / DLP redaction &amp; prompt/response policy guardrails</li>
+              <li>Multi-node HA clustering &amp; distributed rate-limit enforcement</li>
+              <li>SIEM streaming exports, compliance bundles &amp; commercial SLAs</li>
+            </ul>
+            <div class="tier-foot">
+              <a class="btn" href="https://github.com/getbloodfrost/bloodfrost/issues/new/choose">Inquire via GitHub</a>
+            </div>
+          </div>
+
+          <div class="tier cloud">
+            <div class="tier-head">
+              <span class="tier-badge eu">Hetzner Germany · EU-Sovereign</span>
+              <h3>Bloodfrost Cloud</h3>
+            </div>
+            <p class="tier-desc">Managed EU-sovereign LLM gateway hosted exclusively in German data centers.</p>
+            <ul class="tier-list">
+              <li>Hosted exclusively on Hetzner Germany (Falkenstein / Nuremberg)</li>
+              <li>100% EU data residency &amp; GDPR-first — zero US hyperscaler sub-processors</li>
+              <li>Includes Enterprise SSO/SCIM, EU PII/DLP redaction &amp; SIEM forwarding</li>
+              <li>Managed TLS termination, automated upgrades &amp; encrypted snapshots</li>
+              <li>Dedicated single-tenant isolation with predictable European pricing</li>
+            </ul>
+            <div class="tier-foot">
+              <a class="btn" href="https://github.com/getbloodfrost/bloodfrost/issues/new/choose">Request EU Cloud access</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col">OSS (Apache-2.0)</th>
+                <th scope="col">Enterprise</th>
+                <th scope="col">Bloodfrost Cloud (DE)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Deployment &amp; Storage</th>
+                <td class="ok">Single binary, zero DB</td>
+                <td>Self-hosted HA cluster</td>
+                <td class="frost-text">Managed on Hetzner DE</td>
+              </tr>
+              <tr>
+                <th scope="row">Multi-User RBAC &amp; Team Isolation</th>
+                <td class="ok">Included free</td>
+                <td class="ok">Included + custom roles</td>
+                <td class="ok">Included + custom roles</td>
+              </tr>
+              <tr>
+                <th scope="row">Virtual Keys, Budgets &amp; <code>/admin</code></th>
+                <td class="ok">Included</td>
+                <td class="ok">Included</td>
+                <td class="ok">Included</td>
+              </tr>
+              <tr>
+                <th scope="row">SSO (SAML / OIDC) &amp; SCIM</th>
+                <td class="muted-cell">&mdash;</td>
+                <td class="ok">Included</td>
+                <td class="ok">Included</td>
+              </tr>
+              <tr>
+                <th scope="row">EU PII / DLP Redaction</th>
+                <td class="muted-cell">&mdash;</td>
+                <td class="ok">Included</td>
+                <td class="ok">Included</td>
+              </tr>
+              <tr>
+                <th scope="row">HA Clustering &amp; SIEM Streaming</th>
+                <td class="muted-cell">&mdash;</td>
+                <td class="ok">Included</td>
+                <td class="ok">Included</td>
+              </tr>
+              <tr>
+                <th scope="row">Data Residency</th>
+                <td>Your infrastructure</td>
+                <td>Your infrastructure</td>
+                <td class="frost-text">Germany (EU-sovereign)</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
 
