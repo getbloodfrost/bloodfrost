@@ -251,6 +251,14 @@ jobs:
         with:
           version: '0.0.25'
 
+      - name: Fetch locked Blood packages
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [[ -f package.lock ]]; then
+            env -u BLOOD_OFFLINE blood pkg fetch
+          fi
+
       - name: Run Blood 0.0.25 verification gate
         working-directory: src
         run: |
