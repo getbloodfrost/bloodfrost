@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Bloodfrost — A single-binary LLM gateway</title>
   <meta name="description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses, route across providers and manage team budgets in one native binary.">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
@@ -28,14 +29,15 @@
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <header>
-    <a class="brand" href="/"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></a>
+    <a class="brand" href="/"><picture><source srcset="/assets/bloodfrost-logo-dark.svg" media="(prefers-color-scheme: dark)"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></picture></a>
     <nav aria-label="Main">
       <a href="#features">Features</a>
       <a href="/docs/">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="#editions">Editions</a>
-      <a class="repo" href="https://github.com/getbloodfrost/bloodfrost">GitHub
-        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3H13V12" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      <a class="repo" href="https://github.com/getbloodfrost/bloodfrost">
+        <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 10 5.6l4.5.65-3.25 3.17.77 4.48L8 11.78 3.98 13.9l.77-4.48L1.5 6.25 6 5.6Z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+        Star on GitHub
       </a>
     </nav>
   </header>
@@ -51,14 +53,17 @@
           <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 8H14M8 2L14 8 8 14" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
         </a>
       </div>
-      <img class="drawing" src="/assets/gateway.svg" width="640" height="500" alt="">
+      <picture class="drawing">
+        <source srcset="/assets/gateway-dark.svg" media="(prefers-color-scheme: dark)">
+        <img src="/assets/gateway.svg" width="640" height="500" alt="">
+      </picture>
     </div>
 
     <section class="features" id="features" aria-label="Gateway features">
       <div>
         <svg viewBox="0 0 28 28" aria-hidden="true">
           <path d="M3 14h5c6 0 5-9 11-9h5m-4-4 4 4-4 4M8 14c6 0 5 9 11 9h5m-4-4 4 4-4 4"/>
-          <path stroke="#cf3036" d="M3 14h5"/>
+          <path class="accent" d="M3 14h5"/>
         </svg>
         <h2>6 providers &amp; translation</h2>
         <p>Translate between OpenAI <code>/v1/chat/completions</code> and Anthropic <code>/v1/messages</code>. Route <code>/v1/embeddings</code> to compatible models. Get TLS 1.3, incremental SSE and automatic failover.</p>
@@ -67,7 +72,7 @@
       <div>
         <svg viewBox="0 0 28 28" aria-hidden="true">
           <rect x="2" y="10" width="8" height="8" rx="1.5"/><path d="M10 14h5m5-9h-3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3"/>
-          <circle cx="23" cy="5" r="3" stroke="#c12e35"/><circle cx="23" cy="23" r="3"/>
+          <circle cx="23" cy="5" r="3" class="accent"/><circle cx="23" cy="23" r="3"/>
         </svg>
         <h2>MCP gateway</h2>
         <p>Connect tools through one Model Context Protocol JSON-RPC endpoint at <code>/mcp</code>. Prefix tool names by server and restrict access with <code>allowed_teams</code>.</p>
@@ -76,7 +81,7 @@
       <div>
         <svg viewBox="0 0 28 28" aria-hidden="true">
           <path d="M14 19a6 6 0 1 1-5-5L20.5 2.5H26V8h-4v4h-4v3z"/>
-          <circle cx="7" cy="21" r="1.3" stroke="#cf3036"/>
+          <circle cx="7" cy="21" r="1.3" class="accent"/>
         </svg>
         <h2>Virtual keys &amp; budgets</h2>
         <p>Rotate <code>bfrost_</code> keys instantly. Set team model allowlists and cap requests, tokens or RPM per key. Clients get <code>429</code> at the limit. Imported <code>sk-bf-*</code> keys work with <code>x-bf-vk</code>.</p>
@@ -84,7 +89,7 @@
       </div>
       <div>
         <svg viewBox="0 0 28 28" aria-hidden="true">
-          <path d="M3 4v20h22M7 17l6-6 4 4 8-10"/><path stroke="#c12e35" d="M19 5h6v6"/>
+          <path d="M3 4v20h22M7 17l6-6 4 4 8-10"/><path class="accent" d="M19 5h6v6"/>
         </svg>
         <h2>Exact-match cache &amp; metrics</h2>
         <p>Bound local response caching by entry count and TTL. Scrape <code>bloodfrost_*</code> metrics with Prometheus at <code>/metrics</code>. Use <code>--zero-log</code> for metadata-only request logs.</p>
@@ -93,7 +98,7 @@
       <div>
         <svg viewBox="0 0 28 28" aria-hidden="true">
           <rect x="2" y="4" width="24" height="20" rx="2"/>
-          <path d="M2 10h24M9 10v14"/><path d="M6 7h2" stroke="#cf3036"/>
+          <path d="M2 10h24M9 10v14"/><path d="M6 7h2" class="accent"/>
         </svg>
         <h2>Zero-DB admin console</h2>
         <p>Manage Argon2id accounts, teams and role-based access at <code>/admin</code>. The embedded console needs no CDN. File locks, atomic writes and <code>fsync</code> keep state on disk without Postgres or Redis.</p>
@@ -101,7 +106,7 @@
       </div>
       <div>
         <svg viewBox="0 0 28 28" aria-hidden="true">
-          <path d="M3 6h4c6 0 7 8 13 8h5m-6-6 6 6-6 6"/><path d="M3 22h4c5 0 6-6 10-7" stroke="#c12e35"/>
+          <path d="M3 6h4c6 0 7 8 13 8h5m-6-6 6 6-6 6"/><path d="M3 22h4c5 0 6-6 10-7" class="accent"/>
         </svg>
         <h2>Drop-in Bifrost migration</h2>
         <p>Extract SQLite data read-only. Preview imports and skipped records with the zero-dependency <code>bloodfrost import-bifrost --dry-run</code> command before moving traffic.</p>
@@ -297,7 +302,7 @@ print(reply.content[0].text)</code></pre>
     <section class="split editions" id="editions">
       <div class="intro">
         <h2>Editions</h2>
-        <p>Bloodfrost follows an open-core model. The gateway is a clean-room implementation written in Blood. <a href="/docs/">Read the docs</a>.</p>
+        <p>Bloodfrost follows an open-core model. The gateway is a clean-room implementation written in Blood. <a href="https://github.com/getbloodfrost/bloodfrost">Star on GitHub</a> to follow releases, or <a href="/docs/">read the docs</a>.</p>
       </div>
       <dl>
         <div>
