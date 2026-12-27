@@ -1,0 +1,27 @@
+namespace mini_proxy
+
+test "the configured model can use chat" {
+    assert accepts("POST /v1/chat/completions HTTP/1.1", "m", "m")
+}
+
+test "model names must match exactly" {
+    assert !accepts("POST /v1/chat/completions HTTP/1.1", "model", "m")
+}
+
+test "reject a different method" {
+    assert !accepts("GET /v1/chat/completions HTTP/1.1", "m", "m")
+}
+
+test "a model can match one alias in a comma-separated list" {
+    let aliases = "alpha/model,beta/model,embed-1"
+    assert accepts_model("beta/model", aliases)
+    assert !accepts_model("beta", aliases)
+    assert accepts_path("POST /v1/chat/completions HTTP/1.1", "beta/model", aliases) == .Some("/v1/chat/completions")
+}
+
+test "embeddings routing requires an exact request line and matching alias" {
+    let aliases = "alpha/model,beta/model,embed-1"
+    assert accepts_path("POST /v1/embeddings HTTP/1.1", "embed-1", aliases) == .Some("/v1/embeddings")
+    assert accepts_path("GET /v1/embeddings HTTP/1.1", "embed-1", aliases) == .None
+    assert accepts_path("POST /v1/embeddings HTTP/1.1", "other", aliases) == .None
+}

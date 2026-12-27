@@ -1,0 +1,309 @@
+namespace mini_proxy
+
+priv const MAX_HEADER_BYTES: u64 = 65536
+priv const MAX_V1_BODY_BYTES: u64 = 16777216
+priv const MAX_API_BODY_BYTES: u64 = 262144
+
+priv fn send_payload_too_large(client: std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(client, json_error("413 Payload Too Large", "payload_too_large", "request body too large"))?
+}
+
+priv fn send_header_too_large(client: std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(client, json_error("431 Request Header Fields Too Large", "header_too_large", "request headers too large"))?
+}
+
+priv fn request_body_limit(request_line: str) -> u64 {
+    let .Some((_, path)) = request_method_and_path(request_line) else {
+        return MAX_HEADER_BYTES
+    }
+    if path == "/v1/chat/completions" || path == "/v1/embeddings" {
+        return MAX_V1_BODY_BYTES
+    }
+    if path.starts_with("/api/") { return MAX_API_BODY_BYTES }
+    MAX_HEADER_BYTES
+}
+
+// Read one request without letting the body count toward the header limit.
+priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let header_end = loop {
+        let raw = bytes.view_of()
+        let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+        if end != raw.len() {
+            if end + 4 > MAX_HEADER_BYTES {
+                send_header_too_large(client)?
+                return .None
+            }
+            break end
+        }
+        if raw.len() >= MAX_HEADER_BYTES {
+            send_header_too_large(client)?
+            return .None
+        }
+        if std.sys.Net.recv_upto(client, mut bytes, 4096)? == 0 { return .None }
+    }
+    let raw = bytes.view_of()
+    let .Ok(header) = try std.text.from_utf8_slice(raw[0..header_end]) else {
+        reply(client, "400 Bad Request")?
+        return .None
+    }
+    let lines = header.split("\r\n")
+    if lines.is_empty() {
+        reply(client, "400 Bad Request")?
+        return .None
+    }
+    let request_line = lines[0].clone()
+    let body_limit = request_body_limit(request_line)
+    let content_length: Option<u64> = .None
+    for line in lines {
+        let .Ok(field) = try line.split_once(":") else { continue }
+        if std.text.eq_ignore_ascii_case(field.before.trim(), "content-length") {
+            let length = std.num.parse_u64(field.after.trim()) ?? std.u64.MAX
+            if length > body_limit {
+                send_payload_too_large(client)?
+                return .None
+            }
+            content_length = .Some(length)
+        }
+    }
+    let has_length = content_length.is_some()
+    let length = content_length ?? 0
+    let body_start = header_end + 4
+    if bytes.len() - body_start > body_limit {
+        send_payload_too_large(client)?
+        return .None
+    }
+    if has_length && bytes.len() - body_start > length {
+        reply(client, "400 Bad Request")?
+        return .None
+    }
+    while has_length && bytes.len() - body_start < length {
+        if std.sys.Net.recv_upto(client, mut bytes, 4096)? == 0 { return .None }
+        if bytes.len() - body_start > body_limit {
+            send_payload_too_large(client)?
+            return .None
+        }
+        if bytes.len() - body_start > length {
+            reply(client, "400 Bad Request")?
+            return .None
+        }
+    }
+    let body = if has_length {
+        let raw = bytes.view_of()
+        let .Ok(body) = try std.text.from_utf8_slice(raw[body_start..raw.len()]) else {
+            reply(client, "400 Bad Request")?
+            return .None
+        }
+        body
+    } else {
+        ""
+    }
+    .Some((request_line, header, body))
+}
+
+// The fixture accepts one HTTP/1.1 request with canonical Content-Length.
+// The parsed configuration supplies listener, upstream, and public model aliases.
+priv fn serve(cfg: GatewayConfig)
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("$port\n")?
+    let _ = all {
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+        accept_loop(listener, cfg),
+    }
+}
+
+priv fn serve_stateful(cfg: GatewayConfig)
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("$port\n")?
+    let _ = all {
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+        accept_loop_stateful(listener, cfg),
+    }
+}
+
+priv fn accept_loop(listener: std.os.Fd, cfg: GatewayConfig)
+    needs { std.sys.Net } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let client = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => continue
+        }
+        handle_client(move client, cfg) catch {
+            std.sys.IoError { .. } => continue
+        }
+    }
+}
+
+priv fn accept_loop_stateful(listener: std.os.Fd, cfg: GatewayConfig)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let client = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => continue
+        }
+        handle_client_stateful(move client, cfg) catch {
+            std.sys.IoError { .. } => continue
+        }
+    }
+}
+
+priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move client)
+    let .Some((request_line, header, body)) = read_request(client)? else { return }
+    if request_line == "GET /admin HTTP/1.1" || request_line == "GET / HTTP/1.1" {
+        std.sys.Net.send(client, admin_html_response())?
+        return
+    }
+    if request_line == "GET /health HTTP/1.1" {
+        std.sys.Net.send(client, health_response())?
+        return
+    }
+    if request_line == "GET /v1/models HTTP/1.1" {
+        std.sys.Net.send(client, models_response(public_model_aliases(cfg.models)))?
+        return
+    }
+    let .Some((method, path)) = request_method_and_path(request_line) else {
+        reply(client, "404 Not Found")?
+        return
+    }
+    if path.starts_with("/api/") {
+        if management_response(cfg.state_dir, ManagementRequest {
+            request_line: request_line.clone(),
+            header_block: header.clone(),
+            body: body.clone(),
+        }) is .Some(response) {
+            std.sys.Net.send(client, response)?
+        } else {
+            reply(client, "404 Not Found")?
+        }
+        return
+    }
+    if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings") {
+        let model = model_name(body) ?? ""
+        let .Some(outbound) = rewritten_body(cfg, body, model) else {
+            reply(client, "404 Not Found")?
+            return
+        }
+        let access = gateway_access(cfg.state_dir, header, model)
+        if access == 0 {
+            reply(client, "401 Unauthorized")?
+            return
+        }
+        if access == 2 {
+            reply(client, "403 Forbidden")?
+            return
+        }
+        if access == 3 {
+            std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted"))?
+            return
+        }
+        forward(client, cfg.upstream, outbound, path)?
+        return
+    }
+    reply(client, "404 Not Found")?
+    return
+}
+
+priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move client)
+    let .Some((request_line, _header, body)) = read_request(client)? else { return }
+    if request_line == "GET /admin HTTP/1.1" || request_line == "GET / HTTP/1.1" {
+        std.sys.Net.send(client, admin_html_response())?
+        return
+    }
+    if request_line == "GET /health HTTP/1.1" {
+        std.sys.Net.send(client, health_response())?
+        return
+    }
+    if request_line == "GET /v1/models HTTP/1.1" {
+        std.sys.Net.send(client, models_response(public_model_aliases(cfg.models)))?
+        return
+    }
+    let model = model_name(body) ?? ""
+    if !accepts(request_line, model, public_model_aliases(cfg.models)) {
+        reply(client, "404 Not Found")?
+        return
+    }
+    let .Some(path) = accepts_path(request_line, model, public_model_aliases(cfg.models)) else {
+        reply(client, "404 Not Found")?
+        return
+    }
+    let .Some(outbound) = rewritten_body(cfg, body, model) else {
+        reply(client, "404 Not Found")?
+        return
+    }
+    forward(client, cfg.upstream, outbound, path)?
+    return
+}
+
+priv fn model_name(body: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(body).field("model")?.as_str()?
+}
+
+priv fn rewritten_body(cfg: GatewayConfig, body: str, model: str) -> Option<str> {
+    if !accepts_model(model, public_model_aliases(cfg.models)) { return .None }
+    let .Some(upstream_model) = resolve_upstream_model(cfg.models, model) else { return .None }
+    .Some(rewrite_model_field(body, model, upstream_model))
+}
+
+priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(client, "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(cfg) = parse_cli(std.os.args()) else { return 2 }
+        provide { std.tasks.PoolTasks } {
+            try {
+                if cfg.state_dir.is_empty() {
+                    serve(cfg)?
+                } else {
+                    serve_stateful(cfg)?
+                }
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+                std.Malformed { .. } => 2u8
+            }
+        }
+    }
+}

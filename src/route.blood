@@ -1,0 +1,20 @@
+namespace mini_proxy
+
+pub fn accepts_model(model: str, aliases: str) -> bool {
+    aliases.split(",").contains(model)
+}
+
+pub fn accepts_path(request_line: str, model: str, aliases: str) -> Option<str> {
+    if !accepts_model(model, aliases) { return .None }
+    if request_line == "POST /v1/chat/completions HTTP/1.1" {
+        .Some("/v1/chat/completions")
+    } else if request_line == "POST /v1/embeddings HTTP/1.1" {
+        .Some("/v1/embeddings")
+    } else {
+        .None
+    }
+}
+
+pub fn accepts(request_line: str, model: str, alias: str) -> bool {
+    accepts_path(request_line, model, alias).is_some()
+}
