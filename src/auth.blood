@@ -735,7 +735,31 @@ priv fn list_request_logs(dir: str, header_block: str) -> str
     }
 }
 
+priv fn sanitize_zero_log_text(value: str, zero_log: bool) -> str {
+    if zero_log { "redacted" } else { value.clone() }
+}
+
+priv fn zero_log_metadata_only(log: RequestLog, zero_log: bool) -> RequestLog {
+    if !zero_log { return log.clone() }
+    RequestLog {
+        id: log.id,
+        key_id: log.key_id,
+        team_id: log.team_id,
+        model: log.model.clone(),
+        status: log.status,
+        prompt_tokens: log.prompt_tokens,
+        completion_tokens: log.completion_tokens,
+        total_tokens: log.total_tokens,
+        timestamp: log.timestamp,
+    }
+}
+
 pub fn record_request(dir: str, key_id: u64, team_id: u64, model: str, status: u64, usage: Option<TokenUsage>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    record_request_with_policy(dir, key_id, team_id, model, status, usage, false)
+}
+
+priv fn record_request_with_policy(dir: str, key_id: u64, team_id: u64, model: str, status: u64, usage: Option<TokenUsage>, zero_log: bool) -> bool
     needs { std.sys.Fs, std.sys.Clock } {
     let recorded = try {
     update_state(dir, { mut state =>
@@ -750,7 +774,7 @@ pub fn record_request(dir: str, key_id: u64, team_id: u64, model: str, status: u
             state.keys[key_at].total_tokens += entry_usage.total_tokens
         }
         let id = allocate_id(mut state)
-        state.request_logs.push(RequestLog {
+        let entry = zero_log_metadata_only(RequestLog {
             id: id,
             key_id: key_id,
             team_id: team_id,
@@ -760,7 +784,8 @@ pub fn record_request(dir: str, key_id: u64, team_id: u64, model: str, status: u
             completion_tokens: entry_usage.completion_tokens,
             total_tokens: entry_usage.total_tokens,
             timestamp: now_epoch_secs(),
-        })
+        }, zero_log)
+        state.request_logs.push(entry)
         if state.request_logs.len() > 500 {
             state.request_logs.drop_front(state.request_logs.len() - 500)
         }
@@ -996,4 +1021,29 @@ pub fn gateway_access_details(dir: str, header_block: str, model: str) -> (u64, 
         std.json.Bad { .. } => return (0u64, 0u64, 0u64)
     }
     access
+}
+
+test "zero-log mode persists metadata only and redacts freeform log text" {
+    assert sanitize_zero_log_text("secret-prompt", true) == "redacted"
+    assert sanitize_zero_log_text("admin", false) == "admin"
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_zero_log", { dir =>
+            let ok = record_request_with_policy(
+                dir,
+                1,
+                2,
+                "claude-sonnet-4",
+                200,
+                .Some(TokenUsage { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 }),
+                true,
+            )
+            assert ok
+            let raw = std.sys.Fs.read_text(state_file(dir))?
+            assert raw.contains("\"model\":\"claude-sonnet-4\"")
+            assert raw.contains("\"total_tokens\":20")
+            assert !raw.contains("prompt_content")
+            assert !raw.contains("authorization")
+            assert !raw.contains("x-api-key")
+        })?
+    }
 }

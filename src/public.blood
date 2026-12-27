@@ -25,3 +25,10 @@ test "embeddings routing requires an exact request line and matching alias" {
     assert accepts_path("GET /v1/embeddings HTTP/1.1", "embed-1", aliases) == .None
     assert accepts_path("POST /v1/embeddings HTTP/1.1", "other", aliases) == .None
 }
+
+test "anthropic messages routing requires exact request line and matching alias" {
+    let aliases = "claude-sonnet-4,gpt-4o"
+    assert accepts_path("POST /v1/messages HTTP/1.1", "claude-sonnet-4", aliases) == .Some("/v1/messages")
+    assert accepts_path("GET /v1/messages HTTP/1.1", "claude-sonnet-4", aliases) == .None
+    assert accepts_path("POST /v1/messages HTTP/1.1", "unknown", aliases) == .None
+}

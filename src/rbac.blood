@@ -24,6 +24,16 @@ pub fn extract_bearer(header_block: str) -> Option<str> {
     .None
 }
 
+pub fn extract_api_key_header(header_block: str) -> Option<str> {
+    for line in header_block.split("\n") {
+        let .Ok(header) = try line.split_once(":") else { continue }
+        if !std.text.eq_ignore_ascii_case(header.before.trim(), "x-api-key") { continue }
+        let value = header.after.trim()
+        if !value.is_empty() { return .Some(value) }
+    }
+    .None
+}
+
 pub fn extract_gateway_key(header_block: str) -> Option<str> {
     for line in header_block.split("\n") {
         let .Ok(header) = try line.split_once(":") else { continue }
@@ -33,7 +43,19 @@ pub fn extract_gateway_key(header_block: str) -> Option<str> {
         if parts.len() != 1 { continue }
         return .Some(parts[0].clone())
     }
-    extract_bearer(header_block)
+    if extract_bearer(header_block) is .Some(token) { return .Some(token) }
+    extract_api_key_header(header_block)
+}
+
+priv fn is_sensitive_header(name: str) -> bool {
+    let trimmed = name.trim()
+    std.text.eq_ignore_ascii_case(trimmed, "authorization")
+        || std.text.eq_ignore_ascii_case(trimmed, "x-api-key")
+        || std.text.eq_ignore_ascii_case(trimmed, "x-bf-vk")
+        || std.text.eq_ignore_ascii_case(trimmed, "api-key")
+        || std.text.eq_ignore_ascii_case(trimmed, "cookie")
+        || std.text.eq_ignore_ascii_case(trimmed, "set-cookie")
+        || std.text.eq_ignore_ascii_case(trimmed, "proxy-authorization")
 }
 
 pub fn request_method_and_path(request_line: str) -> Option<(str, str)> {
@@ -82,4 +104,16 @@ test "request parsing returns method and path only for HTTP 1.1" {
     assert request_method_and_path("GET /v1/models HTTP/1.0") == .None
     assert request_method_and_path("GET /v1/models HTTP/2") == .None
     assert request_method_and_path("GET /v1/models") == .None
+}
+
+test "gateway token extraction accepts bearer or x-api-key and detects sensitive headers" {
+    assert extract_gateway_key("x-api-key: vk_blood_123\r\nHost: local") == .Some("vk_blood_123")
+    assert extract_gateway_key("Authorization: Bearer vk_blood_abc\r\nx-api-key: other") == .Some("vk_blood_abc")
+    assert extract_gateway_key("Host: local") == .None
+    assert is_sensitive_header("Authorization")
+    assert is_sensitive_header("X-API-Key")
+    assert is_sensitive_header("x-bf-vk")
+    assert is_sensitive_header("api-key")
+    assert is_sensitive_header("Cookie")
+    assert !is_sensitive_header("Content-Type")
 }

@@ -10,6 +10,8 @@ pub fn accepts_path(request_line: str, model: str, aliases: str) -> Option<str> 
         .Some("/v1/chat/completions")
     } else if request_line == "POST /v1/embeddings HTTP/1.1" {
         .Some("/v1/embeddings")
+    } else if request_line == "POST /v1/messages HTTP/1.1" {
+        .Some("/v1/messages")
     } else {
         .None
     }

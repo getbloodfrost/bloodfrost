@@ -12,21 +12,45 @@ priv fn usage_counter(usage: std.json.DocNode, key: str) -> Option<u64> {
     node.as_u64()
 }
 
+priv fn usage_from_node(usage: std.json.DocNode) -> Option<TokenUsage> {
+    if usage.kind() != .Object { return .None }
+    if usage.get("prompt_tokens").is_some() || usage.get("completion_tokens").is_some() || usage.get("total_tokens").is_some() {
+        let .Some(prompt_tokens) = usage_counter(usage, "prompt_tokens") else { return .None }
+        let .Some(completion_tokens) = usage_counter(usage, "completion_tokens") else { return .None }
+        let .Some(raw_total) = usage_counter(usage, "total_tokens") else { return .None }
+        let total_tokens = if raw_total == 0 { prompt_tokens + completion_tokens } else { raw_total }
+        return .Some(TokenUsage {
+            prompt_tokens: prompt_tokens,
+            completion_tokens: completion_tokens,
+            total_tokens: total_tokens,
+        })
+    }
+    if usage.get("input_tokens").is_some() || usage.get("output_tokens").is_some() {
+        let .Some(input_tokens) = usage_counter(usage, "input_tokens") else { return .None }
+        let .Some(output_tokens) = usage_counter(usage, "output_tokens") else { return .None }
+        return .Some(TokenUsage {
+            prompt_tokens: input_tokens,
+            completion_tokens: output_tokens,
+            total_tokens: input_tokens + output_tokens,
+        })
+    }
+    .None
+}
+
 priv fn usage_from_json(payload: str) -> Option<TokenUsage> {
     let doc = std.json.Doc.parse(payload) catch {
         std.json.Bad { .. } => return .None
     }
     let root = doc.root()
-    let .Some(usage) = root.get("usage") else { return .None }
-    if usage.kind() != .Object { return .None }
-    let .Some(prompt_tokens) = usage_counter(usage, "prompt_tokens") else { return .None }
-    let .Some(completion_tokens) = usage_counter(usage, "completion_tokens") else { return .None }
-    let .Some(total_tokens) = usage_counter(usage, "total_tokens") else { return .None }
-    .Some(TokenUsage {
-        prompt_tokens: prompt_tokens,
-        completion_tokens: completion_tokens,
-        total_tokens: total_tokens,
-    })
+    if root.get("usage") is .Some(usage) {
+        if usage_from_node(usage) is .Some(parsed) { return .Some(parsed) }
+    }
+    if root.get("message") is .Some(msg) {
+        if msg.get("usage") is .Some(usage) {
+            if usage_from_node(usage) is .Some(parsed) { return .Some(parsed) }
+        }
+    }
+    .None
 }
 
 priv fn extract_usage(payload: str) -> Option<TokenUsage> {
@@ -85,4 +109,23 @@ test "RPM window resets after sixty seconds" {
     assert rpm_allows(2, 100, 2, 159) == (false, 100, 2)
     assert rpm_allows(2, 100, 2, 160) == (true, 160, 1)
     assert rpm_allows(2, std.u64.MAX - 30, 2, std.u64.MAX) == (false, std.u64.MAX - 30, 2)
+}
+
+test "extract usage parses Anthropic input and output tokens" {
+    let .Some(usage) = extract_usage("{\"id\":\"msg_1\",\"type\":\"message\",\"usage\":{\"input_tokens\":14,\"output_tokens\":9}}") else {
+        assert false
+        return
+    }
+    assert usage.prompt_tokens == 14
+    assert usage.completion_tokens == 9
+    assert usage.total_tokens == 23
+
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":10,\"output_tokens\":6}}\n"
+    let .Some(sse_usage) = extract_usage(sse) else {
+        assert false
+        return
+    }
+    assert sse_usage.prompt_tokens == 10
+    assert sse_usage.completion_tokens == 6
+    assert sse_usage.total_tokens == 16
 }
