@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a defect, regression, or framing/RBAC issue in Blood Gateway
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: CLI flags, curl command, or unit test showing the issue.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., Linux x86_64, Blood 0.0.25, vLLM 0.x"
+    validations:
+      required: true
