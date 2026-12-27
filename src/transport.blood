@@ -1,0 +1,470 @@
+namespace mini_proxy
+
+priv const TLS_HANDSHAKE_TIMEOUT_MS: u64 = 10000
+priv const TLS_IO_POLL_SLICE_NS: u64 = 50000000
+
+pub struct ParsedEndpoint {
+    pub tls: bool,
+    pub host: str,
+    pub port: u16,
+    pub base_path: str,
+}
+
+priv fn trim_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 { "" } else { path[0..end].clone() }
+}
+
+priv fn parse_authority(authority: str, default_port: u16, require_port: bool) -> Option<(str, u16)> {
+    if authority.is_empty() { return .None }
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? authority.len()
+        if close <= 1 || close >= authority.len() { return .None }
+        let host = authority[1..close].clone()
+        let rest = authority[close + 1..]
+        if rest.is_empty() {
+            if require_port { return .None }
+            return .Some((host, default_port))
+        }
+        if !rest.starts_with(":") { return .None }
+        let port = std.num.parse_u16(rest[1..]) ?? 0
+        if port == 0 { return .None }
+        return .Some((host, port))
+    }
+    let .Ok(parts) = try authority.rsplit_once(":") else {
+        if require_port { return .None }
+        return .Some((authority.clone(), default_port))
+    }
+    if parts.before.is_empty() || parts.before.contains(":") { return .None }
+    let port = std.num.parse_u16(parts.after) ?? 0
+    if port == 0 { return .None }
+    .Some((parts.before.clone(), port))
+}
+
+priv fn parse_endpoint(raw: str, force_tls: bool) -> Option<ParsedEndpoint> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let has_scheme = false
+    let use_tls = force_tls
+    let default_port = 80u16
+    let rest = trimmed.clone()
+    if trimmed.starts_with("https://") {
+        has_scheme = true
+        use_tls = true
+        default_port = 443u16
+        rest = trimmed[8..].clone()
+    } else if trimmed.starts_with("http://") {
+        has_scheme = true
+        use_tls = force_tls
+        default_port = if force_tls { 443u16 } else { 80u16 }
+        rest = trimmed[7..].clone()
+    } else if trimmed.contains("://") {
+        return .None
+    }
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let raw_path = if slash < rest.len() { rest[slash..].clone() } else { "" }
+    let .Some((host, port)) = parse_authority(authority, default_port, !has_scheme) else {
+        return .None
+    }
+    if host.is_empty() || host.contains("/") || host.contains(" ") || host.contains("\r") || host.contains("\n") {
+        return .None
+    }
+    .Some(ParsedEndpoint {
+        tls: use_tls,
+        host: host,
+        port: port,
+        base_path: trim_trailing_slash(raw_path),
+    })
+}
+
+priv fn endpoint_host_header(ep: ParsedEndpoint) -> str {
+    let needs_brackets = ep.host.contains(":")
+    let host_text = if needs_brackets { "[${ep.host}]" } else { ep.host.clone() }
+    let is_default = (ep.tls && ep.port == 443) || (!ep.tls && ep.port == 80)
+    if is_default {
+        host_text
+    } else {
+        "$host_text:${ep.port}"
+    }
+}
+
+priv fn resolve_socket_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Dns } {
+    let out: Vec<std.sys.SocketAddr> = []
+    let parsed = try std.sys.SocketAddr.parse_ip(host, port)
+    if parsed is .Ok(direct) {
+        out.push(direct)
+        return out
+    }
+    let ips = std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.InvalidHost { .. }
+        | std.sys.DnsError.NotFound { .. }
+        | std.sys.DnsError.TemporaryFailure { .. }
+        | std.sys.DnsError.ServerFailure { .. }
+        | std.sys.DnsError.OutOfMemory { .. }
+        | std.sys.DnsError.Platform { .. } => return out
+    }
+    std.sys.SocketAddr.from_dns(ips, port) catch {
+        std.Malformed { .. } => out
+    }
+}
+
+priv fn now_ms() -> u64
+    needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0 } else { (ns / 1000000).to_u64() }
+}
+
+priv fn random_seed_32() -> Option<[u8; 32]>
+    needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => return .None
+    }
+    if raw.len() != 32 { return .None }
+    let seed = [0u8; 32]
+    for i in 0..32 {
+        seed[i] = raw[i]
+    }
+    .Some(seed)
+}
+
+@derive(Copy)
+priv enum RecvStatus {
+    Data { count: u64 },
+    Blocked,
+    Eof,
+    Error,
+}
+
+priv enum UpstreamConn {
+    Plain { fd: std.os.Fd },
+    Tls { stream: tls.io.Stream },
+}
+
+priv fn upstream_poll_register(conn: UpstreamConn, mut poller: std.sys.Poller, token: std.sys.Token, interest: std.sys.Interest)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    match conn {
+        .Plain { fd } => std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest)?,
+        .Tls { stream } => std.sys.Poll.register_fd(mut poller, stream.borrow_fd(), token, interest)?,
+    }
+}
+
+priv fn upstream_poll_modify(conn: UpstreamConn, mut poller: std.sys.Poller, token: std.sys.Token, interest: std.sys.Interest)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    match conn {
+        .Plain { fd } => std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, interest)?,
+        .Tls { stream } => std.sys.Poll.modify_fd(mut poller, stream.borrow_fd(), token, interest)?,
+    }
+}
+
+priv fn upstream_poll_deregister(conn: UpstreamConn, mut poller: std.sys.Poller)
+    needs { std.sys.Poll } {
+    match conn {
+        .Plain { fd } => { std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? () }
+        .Tls { stream } => { std.sys.Poll.deregister_fd(mut poller, stream.borrow_fd()) ?? () }
+    }
+}
+
+priv fn upstream_wants_write(conn: UpstreamConn) -> bool {
+    match conn {
+        .Plain { .. } => false,
+        .Tls { stream } => stream.wants_write(),
+    }
+}
+
+priv fn upstream_has_buffered(conn: UpstreamConn) -> bool {
+    match conn {
+        .Plain { .. } => false,
+        .Tls { stream } => stream.buffered_read() > 0,
+    }
+}
+
+priv fn upstream_close(move conn: UpstreamConn)
+    needs { std.sys.Net } {
+    match conn {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Tls { stream } => stream.close(),
+    }
+}
+
+priv fn complete_tls_handshake(move fd: std.os.Fd, host: str, move roots: tls.TrustStore, timeout_ms: u64) -> Option<tls.io.Stream>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let sni = tls.ServerName.parse(host) catch {
+        tls.BadServerName { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    let .Some(seed) = random_seed_32() else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    let cfg = tls.ClientConfig {
+        server_name: sni,
+        roots: roots,
+        alpn: ["http/1.1"],
+    }
+    let now_ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    let start_ms = now_ms()
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, start_ms, timeout_ms)
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            hs.close()
+            return .None
+        }
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let events = Vec.new<std.sys.PollEvent>()
+    loop {
+        let drive = hs.drive(now_ms()) catch {
+            tls.io.HandshakeError.Timeout
+            | tls.io.HandshakeError.Io
+            | tls.io.HandshakeError.Protocol => return .None
+        }
+        match drive {
+            .Open { stream } => return .Some(stream),
+            .Waiting { hs: next_hs } => {
+                hs = next_hs
+                let interest = std.sys.Interest.of(.Readable)
+                if hs.wants_write() {
+                    interest = interest.with(.Writable)
+                }
+                std.sys.Poll.register_fd(mut poller, hs.borrow_fd(), std.sys.Token { raw: 1 }, interest) catch {
+                    std.sys.IoError { .. } => {
+                        hs.close()
+                        return .None
+                    }
+                }
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TLS_IO_POLL_SLICE_NS)) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Poll.deregister_fd(mut poller, hs.borrow_fd()) ?? ()
+                        hs.close()
+                        return .None
+                    }
+                }
+                std.sys.Poll.deregister_fd(mut poller, hs.borrow_fd()) ?? ()
+            }
+        }
+    }
+}
+
+priv fn connect_tcp(addrs: Vec<std.sys.SocketAddr>) -> Option<std.os.Fd>
+    needs { std.sys.Net } {
+    for i in 0..addrs.len() {
+        let fd = std.sys.Net.connect(addrs[i], .None) catch {
+            std.sys.IoError { .. } => continue
+        }
+        return .Some(fd)
+    }
+    .None
+}
+
+priv fn connect_upstream(ep: ParsedEndpoint) -> Option<UpstreamConn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let addrs = resolve_socket_addrs(ep.host, ep.port)
+    if addrs.is_empty() { return .None }
+    let .Some(fd) = connect_tcp(addrs) else { return .None }
+    if !ep.tls {
+        return .Some(.Plain { fd: fd })
+    }
+    let roots = tls.TrustStore.system() catch {
+        tls.Error.Cert { .. }
+        | tls.Error.Alert { .. }
+        | tls.Error.Protocol { .. }
+        | tls.Error.Truncated { .. }
+        | tls.Error.Io { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    let .Some(stream) = complete_tls_handshake(move fd, ep.host, move roots, TLS_HANDSHAKE_TIMEOUT_MS) else {
+        return .None
+    }
+    .Some(.Tls { stream: stream })
+}
+
+priv fn wait_tls_writable(stream: tls.io.Stream) -> bool
+    needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, stream.borrow_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TLS_IO_POLL_SLICE_NS)) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Poll.deregister_fd(mut poller, stream.borrow_fd()) ?? ()
+            return false
+        }
+    }
+    std.sys.Poll.deregister_fd(mut poller, stream.borrow_fd()) ?? ()
+    true
+}
+
+priv fn tls_write_all(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool)
+    needs { std.sys.Net, std.sys.Poll } {
+    let offset = 0u64
+    while offset < data.len() {
+        let (next_stream, flow) = stream.write(data[offset..data.len()])
+        stream = next_stream
+        match flow {
+            .Moved { n } => {
+                offset += n
+            }
+            .Blocked => {
+                if !wait_tls_writable(stream) { return (stream, false) }
+            }
+            .Ended => return (stream, false),
+            .Failed { .. } => return (stream, false),
+        }
+    }
+    loop {
+        match stream.flush() {
+            .Done => return (stream, true),
+            .Pending => {
+                if !wait_tls_writable(stream) { return (stream, false) }
+            }
+            .Failed { .. } => return (stream, false),
+        }
+    }
+}
+
+priv fn upstream_send_request(move conn: UpstreamConn, head: str, body: str) -> (UpstreamConn, bool)
+    needs { std.sys.Net, std.sys.Poll } {
+    match conn {
+        .Plain { fd } => {
+            let ok = try {
+                std.sys.Net.send(fd, head)?
+                if !body.is_empty() {
+                    std.sys.Net.send(fd, body)?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            (.Plain { fd: fd }, ok)
+        }
+        .Tls { stream } => {
+            let (s1, ok1) = tls_write_all(move stream, head)
+            if !ok1 { return (.Tls { stream: s1 }, false) }
+            if body.is_empty() { return (.Tls { stream: s1 }, true) }
+            let (s2, ok2) = tls_write_all(move s1, body)
+            (.Tls { stream: s2 }, ok2)
+        }
+    }
+}
+
+priv fn upstream_recv(move conn: UpstreamConn, mut buf: std.bytes.Bytes) -> (UpstreamConn, RecvStatus)
+    needs { std.sys.Net } {
+    match conn {
+        .Plain { fd } => {
+            let count = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {
+                std.sys.IoError { .. } => return (.Plain { fd: fd }, .Error)
+            }
+            if count == 0 {
+                (.Plain { fd: fd }, .Eof)
+            } else {
+                (.Plain { fd: fd }, .Data { count: count })
+            }
+        }
+        .Tls { stream } => {
+            let (next_stream, flow) = stream.read(mut buf)
+            let status = match flow {
+                .Moved { n } => RecvStatus.Data { count: n },
+                .Blocked => RecvStatus.Blocked,
+                .Ended => RecvStatus.Eof,
+                .Failed { .. } => RecvStatus.Error,
+            }
+            (.Tls { stream: next_stream }, status)
+        }
+    }
+}
+
+test "parse_endpoint supports legacy host:port, http, https, default ports, and base paths" {
+    let .Some(legacy) = parse_endpoint("127.0.0.1:9001", false) else {
+        assert false
+        return
+    }
+    assert !legacy.tls
+    assert legacy.host == "127.0.0.1"
+    assert legacy.port == 9001
+    assert legacy.base_path == ""
+    assert endpoint_host_header(legacy) == "127.0.0.1:9001"
+
+    let .Some(https_ep) = parse_endpoint("https://api.openai.com", false) else {
+        assert false
+        return
+    }
+    assert https_ep.tls
+    assert https_ep.host == "api.openai.com"
+    assert https_ep.port == 443
+    assert https_ep.base_path == ""
+    assert endpoint_host_header(https_ep) == "api.openai.com"
+
+    let .Some(azure_ep) = parse_endpoint("https://my-res.openai.azure.com/openai/deployments/gpt4/", false) else {
+        assert false
+        return
+    }
+    assert azure_ep.tls
+    assert azure_ep.host == "my-res.openai.azure.com"
+    assert azure_ep.port == 443
+    assert azure_ep.base_path == "/openai/deployments/gpt4"
+
+    let .Some(http_ep) = parse_endpoint("http://localhost:11434/v1/", false) else {
+        assert false
+        return
+    }
+    assert !http_ep.tls
+    assert http_ep.host == "localhost"
+    assert http_ep.port == 11434
+    assert http_ep.base_path == "/v1"
+
+    let .Some(forced) = parse_endpoint("api.anthropic.com:443", true) else {
+        assert false
+        return
+    }
+    assert forced.tls
+    assert forced.host == "api.anthropic.com"
+    assert forced.port == 443
+    assert endpoint_host_header(forced) == "api.anthropic.com"
+
+    assert parse_endpoint("", false).is_none()
+    assert parse_endpoint("ftp://example.com", false).is_none()
+    assert parse_endpoint("no-port-no-scheme", false).is_none()
+}
+
+test "resolve_socket_addrs handles literal IPs and DNS lookups" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("api.openai.test", ["127.0.0.1"])
+        let direct = resolve_socket_addrs("127.0.0.1", 8080)
+        assert direct.len() == 1
+        assert direct[0].port() == 8080
+        let resolved = resolve_socket_addrs("api.openai.test", 443)
+        assert resolved.len() == 1
+        assert resolved[0].port() == 443
+        let missing = resolve_socket_addrs("missing.test", 443)
+        assert missing.is_empty()
+    }
+}
+
+test "tls ServerName and TrustStore validate SNI hostnames" {
+    let .Ok(sni) = try tls.ServerName.parse("api.anthropic.com") else {
+        assert false
+        return
+    }
+    assert sni == tls.ServerName.Dns { name: "api.anthropic.com" }
+    let store = tls.TrustStore.new()
+    assert store.len() == 0
+}
