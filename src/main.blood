@@ -4,6 +4,17 @@ priv const MAX_HEADER_BYTES: u64 = 65536
 priv const MAX_V1_BODY_BYTES: u64 = 16777216
 priv const MAX_API_BODY_BYTES: u64 = 262144
 
+priv fn strip_query(path: str) -> str {
+    let question = path.find("?") ?? path.len()
+    if question == path.len() { path.clone() } else { path[0..question].clone() }
+}
+
+priv fn is_ui_route(method: str, path: str) -> bool {
+    if method != "GET" { return false }
+    let clean = strip_query(path)
+    clean == "/" || clean == "/admin" || clean == "/admin/" || clean.starts_with("/invite/")
+}
+
 priv fn send_payload_too_large(client: std.os.Fd)
     needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.send(client, json_error("413 Payload Too Large", "payload_too_large", "request body too large"))?
@@ -335,7 +346,11 @@ priv fn handle_client_stateful(
     defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
     let .Some((request_line, header, body)) = read_request(client)? else { return }
-    if request_line == "GET /admin HTTP/1.1" || request_line == "GET / HTTP/1.1" {
+    let .Some((method, path)) = request_method_and_path(request_line) else {
+        reply(client, "404 Not Found")?
+        return
+    }
+    if is_ui_route(method, path) {
         std.sys.Net.send(client, admin_html_response())?
         return
     }
@@ -349,10 +364,6 @@ priv fn handle_client_stateful(
     }
     if request_line == "GET /v1/models HTTP/1.1" {
         std.sys.Net.send(client, models_response(configured_model_aliases(cfg)))?
-        return
-    }
-    let .Some((method, path)) = request_method_and_path(request_line) else {
-        reply(client, "404 Not Found")?
         return
     }
     if PluginHost.is_active() && !is_reserved_oss_route(path) {
@@ -380,6 +391,9 @@ priv fn handle_client_stateful(
             request_line: request_line.clone(),
             header_block: header.clone(),
             body: body.clone(),
+            allow_signup: cfg.file_config.allow_signup,
+            default_signup_team_ids: cfg.file_config.default_signup_team_ids.clone(),
+            default_signup_team: cfg.file_config.default_signup_team.clone(),
         }) is .Some(response) {
             std.sys.Net.send(client, response)?
         } else {
@@ -456,7 +470,11 @@ priv fn handle_client(
     defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
     let .Some((request_line, header, body)) = read_request(client)? else { return }
-    if request_line == "GET /admin HTTP/1.1" || request_line == "GET / HTTP/1.1" {
+    let .Some((method, path)) = request_method_and_path(request_line) else {
+        reply(client, "404 Not Found")?
+        return
+    }
+    if is_ui_route(method, path) {
         std.sys.Net.send(client, admin_html_response())?
         return
     }

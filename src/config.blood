@@ -9,6 +9,7 @@ pub struct GatewayConfig {
     pub listen_override: bool,
     pub state_override: bool,
     pub zero_log: bool = false,
+    pub allow_signup: bool = false,
     pub file_config: FileGatewayConfig,
 }
 
@@ -38,12 +39,14 @@ Options:
   --upstream ADDR            Upstream host:port
   --models SPEC              Comma-separated aliases, e.g. public=org/model
   --state DIR                Persistent state directory
+  --allow-signup             Enable self-serve sign-up
   --config FILE              Load gateway JSON configuration
   --validate-config FILE     Validate JSON configuration without starting the server
 
 Config JSON:
   listen, state_dir, upstreams, routes, cache_max_entries,
-  cache_ttl_secs, cache_default_enabled, mcp_servers
+  cache_ttl_secs, cache_default_enabled, mcp_servers, allow_signup,
+  default_signup_team_ids, default_signup_team
 
   upstreams: [{"name":"name","addr":"host:port"}]
   routes: [{"model":"public","targets":[{"upstream":"name","model":"org/model"}]}]
@@ -65,11 +68,12 @@ pub fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
     allow_zero || port != 0
 }
 
-priv fn empty_file_config(listen: str, state_dir: str, zero_log: bool) -> FileGatewayConfig {
+priv fn empty_file_config(listen: str, state_dir: str, zero_log: bool, allow_signup: bool) -> FileGatewayConfig {
     FileGatewayConfig {
         listen: listen.clone(),
         state_dir: state_dir.clone(),
         zero_log: zero_log,
+        allow_signup: allow_signup,
         upstreams: [],
         routes: [],
     }
@@ -84,6 +88,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     let listen_override = false
     let state_override = false
     let zero_log = false
+    let allow_signup = false
     let positional_port: Option<str> = .None
     let positional_models: Option<str> = .None
     let i = 0u64
@@ -91,6 +96,8 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         let arg = args[i].clone()
         if arg == "--zero-log" {
             zero_log = true
+        } else if arg == "--allow-signup" {
+            allow_signup = true
         } else if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--state" || arg == "--config" {
             i += 1
             if i >= args.len() { return .None }
@@ -135,7 +142,8 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             listen_override: listen_override,
             state_override: state_override,
             zero_log: zero_log,
-            file_config: empty_file_config(listen, state_dir, zero_log),
+            allow_signup: allow_signup,
+            file_config: empty_file_config(listen, state_dir, zero_log, allow_signup),
         })
     }
 
@@ -168,7 +176,8 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         listen_override: listen_override,
         state_override: state_override,
         zero_log: zero_log,
-        file_config: empty_file_config(listen, state_dir, zero_log),
+        allow_signup: allow_signup,
+        file_config: empty_file_config(listen, state_dir, zero_log, allow_signup),
     })
 }
 
@@ -258,7 +267,12 @@ pub fn run_cli_action(action: CliAction) -> u8
 
 pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     needs { std.sys.Fs, std.sys.Env } {
-    if cfg.config_path.is_empty() { return .Some(cfg.clone()) }
+    if cfg.config_path.is_empty() {
+        let resolved = cfg.clone()
+        if resolved.allow_signup { resolved.file_config.allow_signup = true }
+        resolved.allow_signup = resolved.file_config.allow_signup
+        return .Some(resolved)
+    }
     let resolved = cfg.clone()
     let loaded = load_gateway_config(cfg.config_path) catch {
         std.sys.IoError { .. } => return .None,
@@ -269,6 +283,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     if resolved.listen_override { file.listen = resolved.listen.clone() }
     if resolved.state_override { file.state_dir = resolved.state_dir.clone() }
     if resolved.zero_log { file.zero_log = true }
+    if resolved.allow_signup { file.allow_signup = true }
     if !validate_file_config(file) { return .None }
     for i in 0..file.upstreams.len() {
         if file.upstreams[i].api_key.is_empty() && !file.upstreams[i].api_key_env.is_empty() {
@@ -280,6 +295,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     resolved.listen = file.listen.clone()
     resolved.state_dir = file.state_dir.clone()
     resolved.zero_log = file.zero_log
+    resolved.allow_signup = file.allow_signup
     resolved.models = config_model_list(file)
     resolved.file_config = file
     .Some(resolved)
@@ -305,6 +321,7 @@ pub fn legacy_file_config(cfg: GatewayConfig) -> FileGatewayConfig {
         listen: cfg.listen.clone(),
         state_dir: cfg.state_dir.clone(),
         zero_log: cfg.zero_log,
+        allow_signup: cfg.allow_signup,
         upstreams: upstreams,
         routes: routes,
     }
@@ -496,6 +513,29 @@ test "config validation loads JSON and rejects malformed or invalid config" {
         assert read_valid_config("/invalid-gateway.json").is_none()
         std.sys.Fs.write("/bad-gateway.json", std.bytes.of_str("{not json"))?
         assert read_valid_config("/bad-gateway.json").is_none()
+    }
+}
+
+test "signup configuration defaults loads JSON and merges CLI flag" {
+    let .Some(defaults) = parse_cli(["8000", "alpha"]) else { assert false; return }
+    assert !defaults.allow_signup
+    assert !defaults.file_config.allow_signup
+
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let text = r#"{"allow_signup":true,"default_signup_team_ids":[4,5],"default_signup_team":"friends","upstreams":[{"name":"oa","provider":"openai"}],"routes":[{"model":"gpt","targets":[{"upstream":"oa","model":"gpt-4o"}]}]}"#
+        std.sys.Fs.write("/signup.json", std.bytes.of_str(text))?
+        let .Some(parsed) = parse_cli(["--config", "/signup.json"]) else { assert false; return }
+        let .Some(resolved) = resolve_gateway_config(parsed) else { assert false; return }
+        assert resolved.allow_signup
+        assert resolved.file_config.allow_signup
+        assert resolved.file_config.default_signup_team_ids.len() == 2
+        assert resolved.file_config.default_signup_team == "friends"
+
+        std.sys.Fs.write("/signup-disabled.json", std.bytes.of_str("{}"))?
+        let .Some(disabled) = parse_cli(["--config", "/signup-disabled.json", "--allow-signup"]) else { assert false; return }
+        let .Some(enabled) = resolve_gateway_config(disabled) else { assert false; return }
+        assert enabled.allow_signup
+        assert enabled.file_config.allow_signup
     }
 }
 
