@@ -43,6 +43,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Verify web/ console typecheck, bundle, and embedded sync
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          git diff --exit-code ../src/admin_ui.blood
+
       - name: Check Python tools and scripts compile and pass tests
         run: |
           python3 -m py_compile scripts/integration_test.py tools/extract_bifrost.py tools/test_extract_bifrost.py
