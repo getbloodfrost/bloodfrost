@@ -1,10 +1,14 @@
-# Contributing to Blood Gateway
+# Contributing to Bloodfrost
 
 Contributions are welcome under the [Apache-2.0 License](LICENSE).
 
+## Licensing & Contributor Agreement
+
+Bloodfrost OSS (this repository) is licensed under **Apache-2.0**. Commercial Enterprise extensions are developed separately under an open-core model. By submitting a pull request to this repository, you certify that your contribution is original work you have the right to submit and that you grant the project maintainers a perpetual, worldwide, royalty-free, irrevocable copyright and patent license under Apache-2.0 to use, distribute, and include your contribution in both open-source and commercial distributions.
+
 ## Clean-Room Policy
 
-Blood Gateway is an independent, clean-room open-source implementation in Blood. All code, tests, fixtures, documentation, and UI assets must be original work. Do not copy implementation code from third-party gateways.
+Bloodfrost is an independent, clean-room open-source implementation in Blood. All code, tests, fixtures, documentation, and UI assets must be original work. Do not copy implementation code from third-party gateways.
 
 ## Development Workflow
 
@@ -18,7 +22,7 @@ cd src
 TERM=dumb blood check
 TERM=dumb blood --json lint
 TERM=dumb blood test
-TERM=dumb blood build --release -o /tmp/blood-gateway
+TERM=dumb blood build --release -o /tmp/bloodfrost
 ```
 
 5. Ensure `blood --json lint` reports **0 errors, 0 warnings, and 0 advice** (`"count": 0`).

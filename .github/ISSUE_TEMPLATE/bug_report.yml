@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a defect, regression, or framing/RBAC issue in Blood Gateway
+description: Report a defect, regression, or framing/RBAC issue in Bloodfrost
 labels: ["bug"]
 body:
   - type: textarea

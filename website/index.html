@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Blood Gateway — Native OpenAI-Compatible LLM Gateway</title>
-<meta name="description" content="One native Blood binary for OpenAI-compatible LLM routing, streaming SSE, Argon2id accounts, team RBAC, virtual keys, budgets, and an embedded admin console.">
+<title>Bloodfrost — Native OpenAI-Compatible LLM Gateway</title>
+<meta name="description" content="Bloodfrost: one native Blood binary for OpenAI-compatible LLM routing, streaming SSE, Argon2id accounts, team RBAC, virtual keys, budgets, and an embedded admin console.">
 <style>
   :root {
     --bg: #090b10;
@@ -300,12 +300,12 @@
   <a class="skip-link" href="#main-content">Skip to main content</a>
   <div class="wrap">
     <header>
-      <a class="brand" href="#"><span class="dot" aria-hidden="true"></span> Blood Gateway</a>
+      <a class="brand" href="#"><span class="dot" aria-hidden="true"></span> Bloodfrost</a>
       <nav aria-label="Primary navigation">
         <a href="#features">Features</a>
         <a href="#endpoints">API Endpoints</a>
         <a href="#quickstart">Quickstart</a>
-        <a href="https://github.com/rodrigoehlers/blood-gateway">GitHub</a>
+        <a href="https://github.com/rodzillr/bloodfrost">GitHub</a>
       </nav>
     </header>
 
@@ -331,14 +331,14 @@
             </div>
             <pre class="code-card"><code id="hero-code"><span class="dim"># Requires Blood 0.0.25</span>
 cd src
-blood build --release -o ../blood-gateway
+blood build --release -o ../bloodfrost
 
 cd ..
-./blood-gateway \
+./bloodfrost \
   --listen 127.0.0.1:8081 \
   --upstream 127.0.0.1:8000 \
   --models local/mistral=mistral-5-nano \
-  --state ~/.local/state/blood-gateway</code></pre>
+  --state ~/.local/state/bloodfrost</code></pre>
           </div>
         </div>
 
@@ -349,7 +349,7 @@ cd ..
           </div>
           <div class="flow-arrow" aria-hidden="true">-&gt;</div>
           <div class="flow-node center">
-            <strong>Blood Gateway (:8081)</strong>
+            <strong>Bloodfrost (:8081)</strong>
             <span>Argon2id RBAC · Budgets · Model Rewrite · SSE</span>
           </div>
           <div class="flow-arrow" aria-hidden="true">-&gt;</div>
@@ -360,7 +360,7 @@ cd ..
         </div>
 
         <div class="notice">
-          <strong>Pre-alpha notice:</strong> Blood Gateway is built on Blood 0.0.25 (pre-alpha) whose standard-library cryptography is unaudited. Terminate TLS in a hardened reverse proxy and bind management APIs to loopback or a private mesh — see <a href="https://github.com/rodrigoehlers/blood-gateway/blob/main/SECURITY.md">SECURITY.md</a>.
+          <strong>Pre-alpha notice:</strong> Bloodfrost is built on Blood 0.0.25 (pre-alpha) whose standard-library cryptography is unaudited. Terminate TLS in a hardened reverse proxy and bind management APIs to loopback or a private mesh — see <a href="https://github.com/rodzillr/bloodfrost/blob/main/SECURITY.md">SECURITY.md</a>.
         </div>
 
         <div class="stats">
@@ -453,10 +453,10 @@ cd ..
                 <span>build</span>
                 <button class="btn sm" type="button" data-copy="qs-build">Copy</button>
               </div>
-              <pre class="code-card"><code id="qs-build">git clone https://github.com/rodrigoehlers/blood-gateway.git
-cd blood-gateway/src
+              <pre class="code-card"><code id="qs-build">git clone https://github.com/rodzillr/bloodfrost.git
+cd bloodfrost/src
 blood check &amp;&amp; blood --json lint &amp;&amp; blood test
-blood build --release -o ../blood-gateway</code></pre>
+blood build --release -o ../bloodfrost</code></pre>
             </div>
           </div>
 
@@ -468,11 +468,11 @@ blood build --release -o ../blood-gateway</code></pre>
                 <button class="btn sm" type="button" data-copy="qs-run">Copy</button>
               </div>
               <pre class="code-card"><code id="qs-run">cd ..
-./blood-gateway \
+./bloodfrost \
   --listen 127.0.0.1:8081 \
   --upstream 127.0.0.1:8000 \
   --models local/mistral=mistral-5-nano \
-  --state ~/.local/state/blood-gateway</code></pre>
+  --state ~/.local/state/bloodfrost</code></pre>
             </div>
             <p class="step-note">Replace <code>127.0.0.1:8000</code> with any reachable host:port serving an OpenAI-compatible API.</p>
           </div>
@@ -498,12 +498,12 @@ blood build --release -o ../blood-gateway</code></pre>
     </main>
 
     <footer>
-      <span>Blood Gateway · Apache-2.0 License · Built natively in Blood 0.0.25</span>
+      <span>Bloodfrost · Apache-2.0 Open-Core · Built natively in Blood 0.0.25</span>
       <div class="footer-links">
-        <a href="https://github.com/rodrigoehlers/blood-gateway">Repository</a>
-        <a href="https://github.com/rodrigoehlers/blood-gateway/blob/main/LICENSE">License</a>
-        <a href="https://github.com/rodrigoehlers/blood-gateway/blob/main/CONTRIBUTING.md">Contributing</a>
-        <a href="https://github.com/rodrigoehlers/blood-gateway/blob/main/SECURITY.md">Security</a>
+        <a href="https://github.com/rodzillr/bloodfrost">Repository</a>
+        <a href="https://github.com/rodzillr/bloodfrost/blob/main/LICENSE">License</a>
+        <a href="https://github.com/rodzillr/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
+        <a href="https://github.com/rodzillr/bloodfrost/blob/main/SECURITY.md">Security</a>
       </div>
     </footer>
   </div>
