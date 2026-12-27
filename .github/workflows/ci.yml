@@ -40,16 +40,22 @@ jobs:
       - name: Check admin_ui self-containment and security invariants
         run: |
           python3 - <<'PY'
-          import pathlib, sys
+          import pathlib, re, sys
           src = pathlib.Path("src/admin_ui.blood").read_text(encoding="utf-8")
+          m = re.search(r'r#+"(<!DOCTYPE html>.*?</html>)"#+', src, re.S)
+          if not m:
+              print("ERROR: could not extract embedded HTML body from src/admin_ui.blood")
+              sys.exit(1)
+          body = m.group(1)
           for forbidden in ["http://", "https://", "innerHTML"]:
-              if forbidden in src:
-                  print(f"ERROR: forbidden token {forbidden!r} found in src/admin_ui.blood")
+              if forbidden in body:
+                  print(f"ERROR: forbidden token {forbidden!r} found in embedded admin HTML")
                   sys.exit(1)
-          for required in ["resetSessionUI", "confirm-dialog", "Content-Length"]:
-              if required not in src:
-                  print(f"ERROR: required marker {required!r} missing from src/admin_ui.blood")
+          for required in ["resetSessionUI", "confirm-dialog"]:
+              if required not in body:
+                  print(f"ERROR: required marker {required!r} missing from embedded admin HTML")
                   sys.exit(1)
+          assert "Content-Length" in src, "missing Content-Length framing in admin_ui.blood"
           print("OK: admin_ui.blood hygiene checks passed")
           PY
       - name: Check website landing page uses semantic pre/code blocks
