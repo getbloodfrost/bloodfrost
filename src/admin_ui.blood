@@ -922,8 +922,9 @@ document.querySelectorAll("[data-view]").forEach(link => link.addEventListener("
 document.querySelectorAll("[data-auth-tab]").forEach(tab => tab.addEventListener("click", () => showAuthTab(tab.getAttribute("data-auth-tab"))));
 byId("login-form").addEventListener("submit", event => {
     event.preventDefault();
+    const form = event.currentTarget;
     showAuthError("");
-    runForm(event.currentTarget, async () => {
+    runForm(form, async () => {
         try {
             const email = byId("email").value;
             const password = byId("password").value;
@@ -943,13 +944,14 @@ byId("login-form").addEventListener("submit", event => {
 });
 byId("bootstrap-form").addEventListener("submit", event => {
     event.preventDefault();
+    const form = event.currentTarget;
     showAuthError("");
-    runForm(event.currentTarget, async () => {
+    runForm(form, async () => {
         try {
             const email = byId("bootstrap-email").value;
             const password = byId("bootstrap-password").value;
             await api("/api/auth/bootstrap", {method: "POST", body: JSON.stringify({email: email, password: password})});
-            event.currentTarget.reset();
+            form.reset();
             showAuthTab("login");
             checkAuthStatus();
             return "Administrator created. Sign in to continue.";
@@ -962,20 +964,22 @@ byId("bootstrap-form").addEventListener("submit", event => {
 });
 byId("user-form").addEventListener("submit", event => {
     event.preventDefault();
-    runForm(event.currentTarget, async () => {
+    const form = event.currentTarget;
+    runForm(form, async () => {
         const data = await api("/api/users", {method: "POST", body: JSON.stringify({email: byId("user-email").value, password: byId("user-password").value, role: byId("user-role").value})});
-        event.currentTarget.reset();
+        form.reset();
         await loadUsers();
         return "User created";
     });
 });
 byId("team-form").addEventListener("submit", event => {
     event.preventDefault();
-    runForm(event.currentTarget, async () => {
+    const form = event.currentTarget;
+    runForm(form, async () => {
         const manual = (byId("team-models-manual").value || "").split(",").map(s => s.trim()).filter(Boolean);
         const combined = Array.from(new Set(Array.from(selectedModels).concat(manual)));
         const data = await api("/api/teams", {method: "POST", body: JSON.stringify({name: byId("team-name").value, allowed_models: combined})});
-        event.currentTarget.reset();
+        form.reset();
         selectedModels.clear();
         renderModelChips(availableModels);
         await loadTeams();
@@ -984,7 +988,8 @@ byId("team-form").addEventListener("submit", event => {
 });
 byId("team-edit-form").addEventListener("submit", event => {
     event.preventDefault();
-    runForm(event.currentTarget, async () => {
+    const form = event.currentTarget;
+    runForm(form, async () => {
         const teamId = byId("edit-team-id").value;
         const models = (byId("edit-team-models").value || "").split(",").map(s => s.trim()).filter(Boolean);
         await api(TEAM_PATH.replace("{id}", teamId), {method: "PUT", body: JSON.stringify({name: byId("edit-team-name").value, allowed_models: models})});
@@ -998,7 +1003,8 @@ byId("cancel-team-edit").addEventListener("click", () => {
 });
 byId("member-form").addEventListener("submit", event => {
     event.preventDefault();
-    runForm(event.currentTarget, async () => {
+    const form = event.currentTarget;
+    runForm(form, async () => {
         const teamId = byId("member-team").value;
         await api(TEAM_MEMBER_PATH.replace("{id}", teamId), {method: "POST", body: JSON.stringify({user_id: Number(byId("member-user").value), role: byId("member-role").value})});
         await loadTeams();
@@ -1007,9 +1013,10 @@ byId("member-form").addEventListener("submit", event => {
 });
 byId("key-form").addEventListener("submit", event => {
     event.preventDefault();
-    runForm(event.currentTarget, async () => {
+    const form = event.currentTarget;
+    runForm(form, async () => {
         const data = await api("/api/virtual-keys", {method: "POST", body: JSON.stringify({team_id: Number(byId("key-team").value), name: byId("key-name").value, max_requests: Number(byId("key-max-requests").value), max_tokens: Number(byId("key-max-tokens").value), rpm_limit: Number(byId("key-rpm-limit").value)})});
-        event.currentTarget.reset();
+        form.reset();
         showSecret(data);
         await loadKeys();
         return "Key created. Copy the one-time secret.";
@@ -1017,11 +1024,12 @@ byId("key-form").addEventListener("submit", event => {
 });
 byId("password-form").addEventListener("submit", event => {
     event.preventDefault();
-    runForm(event.currentTarget, async () => {
+    const form = event.currentTarget;
+    runForm(form, async () => {
         const next = byId("new-password").value;
         if (next !== byId("confirm-password").value) throw new Error("New passwords do not match");
         await api("/api/auth/change-password", {method: "POST", body: JSON.stringify({current_password: byId("current-password").value, new_password: next})});
-        event.currentTarget.reset();
+        form.reset();
         showView("overview");
         return "Password changed";
     });
@@ -1100,6 +1108,7 @@ test "admin response has exact length and self contained console markers" {
     assert body.contains("/api/governance/usage")
     assert body.contains("/api/governance/audit-logs")
     assert !body.contains("http")
+    assert !body.contains("event.currentTarget.reset()")
 }
 
 test "admin console includes hardened lifecycle and management endpoints" {
