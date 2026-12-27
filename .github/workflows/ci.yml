@@ -122,6 +122,14 @@ jobs:
         with:
           version: '0.0.25'
 
+      - name: Fetch locked Blood packages
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [[ -f package.lock ]]; then
+            env -u BLOOD_OFFLINE blood pkg fetch
+          fi
+
       - name: Typecheck, lint (0 findings), and dead-code check
         working-directory: src
         run: |
