@@ -5,14 +5,20 @@ on:
     types: [opened, edited, synchronize, reopened]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   conventional-commits:
     name: Conventional Commit Check
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
     if: github.event_name == 'pull_request'
     steps:
       - name: Validate PR title
@@ -23,8 +29,8 @@ jobs:
           import os, re, sys
           title = os.environ["PR_TITLE"].strip()
           pattern = r"^(feat|fix|docs|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: [a-z0-9].{1,70}[^.]$"
-          if not re.match(pattern, title):
-              print(f"ERROR: PR title does not follow Conventional Commits: {title!r}")
+          if len(title) > 72 or not re.match(pattern, title):
+              print(f"ERROR: PR title does not follow Conventional Commits (<=72 chars): {title!r}")
               print("Expected: <type>(<optional-scope>): <lowercase imperative summary without trailing period>")
               sys.exit(1)
           print(f"OK: {title}")
@@ -32,13 +38,16 @@ jobs:
 
   hygiene:
     name: Repo & UI Hygiene
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Check Python tools compile and pass tests
+
+      - name: Check Python tools and scripts compile and pass tests
         run: |
-          python3 -m py_compile tools/extract_bifrost.py tools/test_extract_bifrost.py
+          python3 -m py_compile scripts/integration_test.py tools/extract_bifrost.py tools/test_extract_bifrost.py
           python3 -m unittest discover -s tools -p "test_*.py" -v
+
       - name: Check admin_ui self-containment and security invariants
         run: |
           python3 - <<'PY'
@@ -58,15 +67,131 @@ jobs:
                   print(f"ERROR: required marker {required!r} missing from embedded admin HTML")
                   sys.exit(1)
           assert "Content-Length" in src, "missing Content-Length framing in admin_ui.blood"
+          assert "pub fn main" not in src, "unexpected dummy pub fn main in src/admin_ui.blood"
           print("OK: admin_ui.blood hygiene checks passed")
           PY
-      - name: Check website landing page uses semantic pre/code blocks
+
+      - name: Check transport and module architecture invariants
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          forward = pathlib.Path("src/forward.blood").read_text(encoding="utf-8")
+          rbac = pathlib.Path("src/rbac.blood").read_text(encoding="utf-8")
+          assert "std.sys.Poll.open" in forward, "src/forward.blood must use std.sys.Poll.open for idle RST cleanup"
+          assert "priv fn peer_ready" not in forward, "src/forward.blood must reuse a single std.sys.Poll per connection"
+          assert "pub fn main" not in rbac, "unexpected dummy pub fn main in src/rbac.blood"
+          print("OK: transport and module architecture invariants passed")
+          PY
+
+      - name: Check website landing page invariants
         run: |
           python3 - <<'PY'
           import pathlib, re
           html = pathlib.Path("website/index.html").read_text(encoding="utf-8")
-          assert "<pre class=\"code-card\">" in html, "missing semantic <pre class=\"code-card\">"
+          assert '<pre class="code-card">' in html, 'missing semantic <pre class="code-card">'
           assert "<main" in html, "missing <main> landmark"
           assert not re.search(r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b", html), "private CGNAT IP leaked into website/index.html"
           print("OK: website/index.html hygiene checks passed")
           PY
+
+      - name: Check canonical Apache-2.0 LICENSE text
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          text = pathlib.Path("LICENSE").read_text(encoding="utf-8")
+          assert "Version 2.0, January 2004" in text, "missing Apache 2.0 header"
+          assert "You may choose to offer," in text and "acceptance of support, warranty, indemnity" in text, "LICENSE Section 9 does not match canonical Apache-2.0 text"
+          assert "END OF TERMS AND CONDITIONS" in text, "missing Apache 2.0 end marker"
+          print("OK: LICENSE matches canonical Apache-2.0 markers")
+          PY
+
+  blood-gate:
+    name: Blood 0.0.25 Static, Sanitizers & Build
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    env:
+      TERM: dumb
+      BLOOD_OFFLINE: '1'
+      BLOOD_NO_VERDICT_CACHE: '1'
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Blood 0.0.25
+        uses: ./.github/actions/setup-blood
+        with:
+          version: '0.0.25'
+
+      - name: Typecheck, lint (0 findings), and dead-code check
+        working-directory: src
+        run: |
+          set -euo pipefail
+          blood check
+          blood --json lint > "${RUNNER_TEMP}/lint.json"
+          blood --json lint --dead > "${RUNNER_TEMP}/dead.json"
+          python3 - "${RUNNER_TEMP}/lint.json" "${RUNNER_TEMP}/dead.json" <<'PY'
+          import json, pathlib, sys
+          lint = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print("lint:", json.dumps(lint, indent=2))
+          if not (
+              lint.get("count") == 0
+              and lint.get("errors") == 0
+              and lint.get("warnings") == 0
+              and lint.get("advice") == 0
+          ):
+              sys.exit("ERROR: blood lint reported non-zero findings")
+
+          dead = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")).get("dead", {})
+          dead_count = int(dead.get("dead_count", -1))
+          print(f"dead_count={dead_count}, test_only_count={dead.get('test_only_count', 0)}")
+          if dead_count != 0:
+              print(json.dumps(dead.get("dead", []), indent=2), file=sys.stderr)
+              sys.exit(f"ERROR: blood lint --dead reported {dead_count} unreachable definitions")
+          PY
+
+      - name: Run unit tests (dev, release, ASan, TSan)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label="$1"
+            shift
+            echo "=== blood test (${label}) ==="
+            blood --json test "$@" > "${RUNNER_TEMP}/tests-${label}.json"
+            python3 - "$label" "${RUNNER_TEMP}/tests-${label}.json" <<'PY'
+          import json, pathlib, sys
+          label, path = sys.argv[1], pathlib.Path(sys.argv[2])
+          data = json.loads(path.read_text(encoding="utf-8"))
+          summary = {k: data.get(k) for k in ("ok", "executed", "skipped", "refused")}
+          print(f"{label}: {json.dumps(summary)}")
+          if not (
+              data.get("ok") is True
+              and data.get("skipped") == 0
+              and data.get("refused") == 0
+              and int(data.get("executed", 0)) >= 50
+          ):
+              for choice in data.get("choices", []):
+                  obs = choice.get("observation", {})
+                  if obs.get("stop") != "Complete":
+                      print(f"FAIL [{label}] {choice.get('name')}: {obs.get('detail')}", file=sys.stderr)
+              sys.exit(f"ERROR: blood test ({label}) failed")
+          PY
+          }
+          run_suite dev
+          run_suite release --release
+          run_suite asan --asan
+          run_suite tsan --tsan
+
+      - name: Compile release binary and run integration suite
+        run: |
+          set -euo pipefail
+          (cd src && BLOOD_CPU=generic blood build --release -o "${RUNNER_TEMP}/bloodfrost")
+          ls -lh "${RUNNER_TEMP}/bloodfrost"
+          python3 scripts/integration_test.py --binary "${RUNNER_TEMP}/bloodfrost"
+
+      - name: Compile ASan binary and run integration suite
+        run: |
+          set -euo pipefail
+          (cd src && blood build --asan -o "${RUNNER_TEMP}/bloodfrost-asan")
+          ls -lh "${RUNNER_TEMP}/bloodfrost-asan"
+          python3 scripts/integration_test.py --binary "${RUNNER_TEMP}/bloodfrost-asan"

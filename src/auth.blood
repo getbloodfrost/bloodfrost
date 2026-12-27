@@ -967,12 +967,6 @@ pub fn management_authorized(dir: str, header_block: str) -> bool
     principal(state, token) is .Some(_)
 }
 
-pub fn gateway_access(dir: str, header_block: str, model: str) -> u64
-    needs { std.sys.Fs, std.sys.Clock } {
-    let (access, _, _) = gateway_access_details(dir, header_block, model)
-    access
-}
-
 pub fn gateway_access_details(dir: str, header_block: str, model: str) -> (u64, u64, u64)
     needs { std.sys.Fs, std.sys.Clock } {
     let token = extract_gateway_key(header_block) ?? ""

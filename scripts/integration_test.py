@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Clean-room end-to-end black-box integration tests for compiled Bloodfrost binaries."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+LOCALHOST = ("127.0.0.1", 0)
+TIMEOUT = 4.0
+CHAT_LINE = b"POST /v1/chat/completions HTTP/1.1"
+EMBED_LINE = b"POST /v1/embeddings HTTP/1.1"
+SSE_HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+SSE_CHUNK_1 = b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+SSE_CHUNK_2 = b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+
+def expect(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def recv_until(sock: socket.socket, marker: bytes, max_bytes: int = 262144) -> bytes:
+    buf = b""
+    while marker not in buf:
+        chunk = sock.recv(8192)
+        expect(bool(chunk), f"premature EOF waiting for {marker!r}")
+        buf += chunk
+        expect(len(buf) <= max_bytes, "response exceeded max buffer")
+    return buf
+
+
+def recv_all(sock: socket.socket, max_bytes: int = 524288) -> bytes:
+    buf = b""
+    while True:
+        chunk = sock.recv(8192)
+        if not chunk:
+            return buf
+        buf += chunk
+        expect(len(buf) <= max_bytes, "response exceeded max buffer")
+
+
+def parse_http(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+    expect(b"\r\n\r\n" in raw, f"malformed HTTP reply: {raw[:96]!r}")
+    head, body = raw.split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    parts = lines[0].split(b" ", 2)
+    expect(len(parts) >= 2 and parts[0] == b"HTTP/1.1", f"bad status line: {lines[0]!r}")
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if b":" in line:
+            k, v = line.split(b":", 1)
+            headers[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1")
+    return int(parts[1]), headers, body
+
+
+def http_raw(
+    port: int,
+    method: str,
+    path: str,
+    body: dict | list | str | bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    payload = b""
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        elif isinstance(body, str):
+            payload = body.encode("utf-8")
+        else:
+            payload = body
+    hdrs = {"Host": f"127.0.0.1:{port}", "Connection": "close"}
+    if payload:
+        hdrs["Content-Type"] = "application/json"
+        hdrs["Content-Length"] = str(len(payload))
+    elif method in ("POST", "PUT", "PATCH"):
+        hdrs["Content-Length"] = "0"
+    if headers:
+        hdrs.update(headers)
+    wire = (
+        f"{method} {path} HTTP/1.1\r\n".encode("ascii")
+        + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()).encode("latin-1")
+        + b"\r\n"
+        + payload
+    )
+    with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as sock:
+        sock.settimeout(TIMEOUT)
+        sock.sendall(wire)
+        return parse_http(recv_all(sock))
+
+
+def http_json(
+    port: int,
+    method: str,
+    path: str,
+    body: dict | list | str | bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], object]:
+    code, hdrs, raw = http_raw(port, method, path, body=body, headers=headers)
+    if not raw.strip():
+        return code, hdrs, None
+    try:
+        return code, hdrs, json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return code, hdrs, raw.decode("utf-8", errors="replace")
+
+
+def read_upstream_request(
+    peer: socket.socket,
+    expected_line: bytes,
+    expected_host: bytes,
+    verify_sanitized: bool = True,
+) -> bytes:
+    head, payload = recv_until(peer, b"\r\n\r\n").split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    expect(lines[0] == expected_line, f"wrong upstream request line: {lines[0]!r}")
+    hdrs: dict[bytes, bytes] = {}
+    for line in lines[1:]:
+        k, v = line.split(b":", 1)
+        lk = k.strip().lower()
+        expect(lk not in hdrs, f"duplicate header {lk!r}")
+        hdrs[lk] = v.strip()
+    cl = int(hdrs[b"content-length"])
+    if verify_sanitized:
+        expected = {
+            b"host": expected_host,
+            b"content-type": b"application/json",
+            b"content-length": str(cl).encode("ascii"),
+            b"connection": b"close",
+        }
+        expect(hdrs == expected, f"upstream headers not sanitized: {hdrs!r}")
+    while len(payload) < cl:
+        more = peer.recv(16384)
+        expect(bool(more), "truncated upstream body")
+        payload += more
+    expect(len(payload) == cl, f"body length mismatch: {len(payload)} != {cl}")
+    return payload
+
+
+@contextlib.contextmanager
+def start_gateway(binary: Path, args: list[str]):
+    proc = subprocess.Popen(
+        [str(binary), *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        ready = select.select([proc.stdout], [], [], TIMEOUT)[0]
+        if not ready:
+            stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            raise AssertionError(f"gateway did not advertise listen port (stderr={stderr_out!r})")
+        port = int(proc.stdout.readline(32).strip())
+        yield port, proc
+        expect(proc.poll() is None, f"gateway exited unexpectedly with code {proc.poll()}")
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        if proc.stderr:
+            proc.stderr.close()
+
+
+def test_health_models_and_routing(binary: Path) -> None:
+    with socket.socket() as up:
+        up.bind(LOCALHOST)
+        up.listen(16)
+        up.settimeout(TIMEOUT)
+        up_port = up.getsockname()[1]
+        with start_gateway(binary, [str(up_port), "alpha/chat,embed-1"]) as (port, _):
+            code, _, health = http_json(port, "GET", "/health")
+            expect(code == 200 and health == {"status": "ok"}, f"bad /health: {code} {health!r}")
+
+            code, _, models = http_json(port, "GET", "/v1/models")
+            ids = [m["id"] for m in models.get("data", [])] if isinstance(models, dict) else []
+            expect(code == 200 and ids == ["alpha/chat", "embed-1"], f"bad /v1/models: {code} {models!r}")
+            expect(not select.select([up], [], [], 0.05)[0], "/health or /v1/models hit upstream")
+
+            # Unknown model and wrong method rejected locally with 404
+            c404, _, _ = http_json(port, "POST", "/v1/chat/completions", {"model": "unknown", "messages": []})
+            expect(c404 == 404, f"unknown model expected 404, got {c404}")
+            c_get, _, _ = http_raw(port, "GET", "/v1/chat/completions")
+            expect(c_get == 404, f"GET chat expected 404, got {c_get}")
+            expect(not select.select([up], [], [], 0.05)[0], "404 requests reached upstream")
+
+            # Header sanitization + exact UTF-8 payload passthrough + embeddings
+            for req_line, model in ((CHAT_LINE, "alpha/chat"), (EMBED_LINE, "embed-1")):
+                body = json.dumps({"model": model, "input": "λ / frost"}, ensure_ascii=False).encode("utf-8")
+                with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as client:
+                    client.settimeout(TIMEOUT)
+                    client.sendall(
+                        req_line
+                        + b"\r\nHost: client.test\r\nAuthorization: Bearer secret-strip\r\n"
+                        + b"X-Internal: private\r\nX-Custom: drop-me\r\nContent-Length: "
+                        + str(len(body)).encode("ascii")
+                        + b"\r\n\r\n"
+                        + body
+                    )
+                    expect(bool(select.select([up], [], [], TIMEOUT)[0]), "request did not reach upstream")
+                    with up.accept()[0] as peer:
+                        peer.settimeout(TIMEOUT)
+                        got_body = read_upstream_request(peer, req_line, f"127.0.0.1:{up_port}".encode())
+                        expect(got_body == body, "forwarded UTF-8 JSON bytes altered")
+                        reply = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}'
+                        peer.sendall(reply)
+                        peer.shutdown(socket.SHUT_WR)
+                        expect(recv_all(client) == reply, "response bytes altered")
+
+
+def test_streaming_framing_and_rst(binary: Path) -> None:
+    with socket.socket() as up:
+        up.bind(LOCALHOST)
+        up.listen(16)
+        up.settimeout(TIMEOUT)
+        up_port = up.getsockname()[1]
+        host = f"127.0.0.1:{up_port}".encode()
+
+        with start_gateway(binary, [str(up_port), "stream/m"]) as (port, _):
+            # 1. Incremental SSE streaming + 4 concurrent slow clients never block a 6th request
+            slow_socks: list[socket.socket] = []
+            try:
+                body = json.dumps({"model": "stream/m", "stream": True, "messages": []}).encode()
+                with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as sse_client:
+                    sse_client.settimeout(TIMEOUT)
+                    sse_client.sendall(
+                        CHAT_LINE + b"\r\nHost: local\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+                    )
+                    expect(bool(select.select([up], [], [], TIMEOUT)[0]), "SSE did not reach upstream")
+                    with up.accept()[0] as peer:
+                        peer.settimeout(TIMEOUT)
+                        read_upstream_request(peer, CHAT_LINE, host)
+                        peer.sendall(SSE_HEAD + SSE_CHUNK_1)
+                        expect(recv_until(sse_client, SSE_CHUNK_1) == SSE_HEAD + SSE_CHUNK_1, "SSE chunk 1 buffered or altered")
+
+                        for _ in range(4):
+                            s = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+                            s.sendall(CHAT_LINE + b"\r\nHost: partial-slow")
+                            slow_socks.append(s)
+
+                        # 6th request must still complete promptly
+                        b6 = json.dumps({"model": "stream/m", "messages": []}).encode()
+                        with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as fast:
+                            fast.settimeout(2.0)
+                            fast.sendall(CHAT_LINE + b"\r\nHost: local\r\nContent-Length: " + str(len(b6)).encode() + b"\r\n\r\n" + b6)
+                            expect(bool(select.select([up], [], [], 2.0)[0]), "slow clients blocked 6th request")
+                            with up.accept()[0] as p6:
+                                p6.settimeout(2.0)
+                                read_upstream_request(p6, CHAT_LINE, host)
+                                r6 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                p6.sendall(r6)
+                                p6.shutdown(socket.SHUT_WR)
+                                expect(recv_all(fast) == r6, "6th client reply mismatch")
+
+                        peer.sendall(SSE_CHUNK_2)
+                        peer.shutdown(socket.SHUT_WR)
+                        expect(recv_all(sse_client) == SSE_CHUNK_2, "SSE tail altered")
+            finally:
+                for s in slow_socks:
+                    s.close()
+
+            # 2. Exact Content-Length stops before trailing garbage bytes
+            b_exact = json.dumps({"model": "stream/m", "messages": []}).encode()
+            with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as c:
+                c.settimeout(TIMEOUT)
+                c.sendall(CHAT_LINE + b"\r\nHost: local\r\nContent-Length: " + str(len(b_exact)).encode() + b"\r\n\r\n" + b_exact)
+                with up.accept()[0] as peer:
+                    peer.settimeout(TIMEOUT)
+                    read_upstream_request(peer, CHAT_LINE, host)
+                    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n"
+                    peer.sendall(head + b"okTRAILING")
+                    expect(recv_all(c) == head + b"ok", "forwarded trailing bytes past Content-Length")
+                    expect(bool(select.select([peer], [], [], 1.5)[0]) and peer.recv(1) == b"", "upstream not closed after exact length")
+
+            # 3. Idle upstream closes promptly on downstream TCP RST
+            with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as c:
+                c.settimeout(TIMEOUT)
+                c.sendall(CHAT_LINE + b"\r\nHost: local\r\nContent-Length: " + str(len(b_exact)).encode() + b"\r\n\r\n" + b_exact)
+                with up.accept()[0] as peer:
+                    peer.settimeout(TIMEOUT)
+                    read_upstream_request(peer, CHAT_LINE, host)
+                    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n"
+                    peer.sendall(head)
+                    expect(recv_until(c, b"\r\n\r\n") == head, "headers not forwarded before RST")
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    c.close()
+                    ready = select.select([peer], [], [], 1.5)[0]
+                    expect(bool(ready) and peer.recv(1) == b"", "idle upstream was not closed within 1.5s after RST")
+
+            # 4. Chunked transfer encoding streams unbuffered and closes cleanly
+            with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as c:
+                c.settimeout(TIMEOUT)
+                c.sendall(CHAT_LINE + b"\r\nHost: local\r\nContent-Length: " + str(len(b_exact)).encode() + b"\r\n\r\n" + b_exact)
+                with up.accept()[0] as peer:
+                    peer.settimeout(TIMEOUT)
+                    read_upstream_request(peer, CHAT_LINE, host)
+                    chunked = (
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        b"5\r\nhello\r\n0\r\n\r\n"
+                    )
+                    peer.sendall(chunked[:12])
+                    expect(recv_until(c, chunked[:12]) == chunked[:12], "buffered initial chunked bytes")
+                    peer.sendall(chunked[12:])
+                    expect(recv_all(c) == chunked[12:], "chunked tail altered")
+                    expect(bool(select.select([peer], [], [], 1.5)[0]) and peer.recv(1) == b"", "chunked upstream stayed open")
+
+    # 5. Offline upstream returns 502 Bad Gateway
+    with socket.socket() as dead:
+        dead.bind(LOCALHOST)
+        dead_port = dead.getsockname()[1]
+    with start_gateway(binary, [str(dead_port), "offline/m"]) as (port, _):
+        c502, _, _ = http_json(port, "POST", "/v1/chat/completions", {"model": "offline/m", "messages": []})
+        expect(c502 == 502, f"offline upstream expected 502, got {c502}")
+
+
+def test_auth_rbac_keys_budgets_rewrite_and_admin(binary: Path) -> None:
+    with socket.socket() as up:
+        up.bind(LOCALHOST)
+        up.listen(16)
+        up.settimeout(TIMEOUT)
+        up_port = up.getsockname()[1]
+        host = f"127.0.0.1:{up_port}".encode()
+
+        with socket.socket() as probe:
+            probe.bind(LOCALHOST)
+            fixed_port = probe.getsockname()[1]
+
+        with tempfile.TemporaryDirectory(prefix="bf-state-") as state_dir:
+            args = [
+                "--listen",
+                f"127.0.0.1:{fixed_port}",
+                "--upstream",
+                f"127.0.0.1:{up_port}",
+                "--models",
+                "public/chat=upstream-chat,plain-model",
+                "--state",
+                state_dir,
+            ]
+            with start_gateway(binary, args) as (port, _):
+                expect(port == fixed_port, f"expected fixed port {fixed_port}, got {port}")
+
+                # Embedded Admin Console v2 checks
+                acode, ahdrs, abody = http_raw(port, "GET", "/admin")
+                expect(acode == 200 and "text/html" in ahdrs.get("content-type", ""), f"bad /admin: {acode}")
+                expect(int(ahdrs.get("content-length", "-1")) == len(abody), "Content-Length mismatch on /admin")
+                atext = abody.decode("utf-8")
+                expect("http://" not in atext and "https://" not in atext and "innerHTML" not in atext, "unsafe admin HTML")
+                for endpoint in ("/api/auth/login", "/api/auth/change-password", "/api/virtual-keys", "/api/providers", "/api/governance/audit-logs"):
+                    expect(endpoint in atext, f"admin console missing {endpoint}")
+
+                # Bootstrap admin + duplicate 409 + Argon2id on disk + 24h session TTL
+                cb, _, _ = http_json(port, "POST", "/api/auth/bootstrap", {"email": "admin@local", "password": "correct-horse-battery"})
+                expect(cb in (200, 201), f"bootstrap failed: {cb}")
+                cb2, _, _ = http_json(port, "POST", "/api/auth/bootstrap", {"email": "dup@local", "password": "pw"})
+                expect(cb2 == 409, f"duplicate bootstrap expected 409, got {cb2}")
+                cl, _, login = http_json(port, "POST", "/api/auth/login", {"email": "admin@local", "password": "correct-horse-battery"})
+                expect(cl == 200 and isinstance(login, dict) and login.get("token"), f"login failed: {cl}")
+                ah = {"Authorization": f"Bearer {login['token']}"}
+
+                state_raw = (Path(state_dir) / "state.json").read_text(encoding="utf-8")
+                expect("correct-horse-battery" not in state_raw, "plaintext password written to state.json")
+                state = json.loads(state_raw)
+                expect(state["users"][0]["password_hash"].startswith("argon2id$"), "missing argon2id$ prefix")
+                expect(int(state["sessions"][0]["expires_at"]) > 0, "session missing expires_at TTL")
+
+                # Users, teams, strict RBAC isolation
+                _, _, bob = http_json(port, "POST", "/api/users", {"email": "bob@local", "password": "bob-password-1", "role": "member"}, ah)
+                _, _, team_a = http_json(port, "POST", "/api/teams", {"name": "team-a", "allowed_models": ["public/chat"]}, ah)
+                _, _, team_b = http_json(port, "POST", "/api/teams", {"name": "team-b", "allowed_models": ["plain-model"]}, ah)
+                http_json(port, "POST", f"/api/teams/{team_b['id']}/members", {"user_id": bob["id"], "role": "member"}, ah)
+                _, _, lb = http_json(port, "POST", "/api/auth/login", {"email": "bob@local", "password": "bob-password-1"})
+                bob_h = {"Authorization": f"Bearer {lb['token']}"}
+
+                # Bob cannot see team-a or audit logs
+                _, _, b_teams = http_json(port, "GET", "/api/teams", headers=bob_h)
+                expect([t["id"] for t in b_teams["teams"]] == [team_b["id"]], f"team leak to Bob: {b_teams!r}")
+                ca_bob, _, _ = http_json(port, "GET", "/api/governance/audit-logs", headers=bob_h)
+                expect(ca_bob == 403, f"member audit logs expected 403, got {ca_bob}")
+
+                # Issue vk_blood_ key with max_tokens=20 and rpm_limit=5
+                ck, _, vk = http_json(
+                    port,
+                    "POST",
+                    "/api/virtual-keys",
+                    {"team_id": team_a["id"], "name": "k1", "max_tokens": 20, "rpm_limit": 5},
+                    ah,
+                )
+                expect(ck in (200, 201) and str(vk["key"]).startswith("vk_blood_"), f"bad virtual key: {ck} {vk!r}")
+
+                # Missing auth -> 401; unexposed raw upstream model -> 404/403; >16 MiB -> 413
+                expect(http_json(port, "POST", "/v1/chat/completions", {"model": "public/chat", "messages": []})[0] == 401, "missing auth expected 401")
+                expect(
+                    http_json(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {"model": "upstream-chat", "messages": []},
+                        {"Authorization": f"Bearer {vk['key']}"},
+                    )[0]
+                    in (403, 404),
+                    "raw upstream model should be denied",
+                )
+                with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as c413:
+                    c413.settimeout(TIMEOUT)
+                    c413.sendall(
+                        CHAT_LINE
+                        + b"\r\nHost: local\r\nAuthorization: Bearer "
+                        + vk["key"].encode()
+                        + b"\r\nContent-Length: 16777217\r\n\r\n"
+                    )
+                    expect(parse_http(recv_all(c413))[0] == 413, ">16 MiB body expected 413")
+
+                # Model alias rewrite (top-level only) + token accounting -> budget cap 429
+                req_body = json.dumps(
+                    {"model": "public/chat", "messages": [{"role": "user", "content": "keep public/chat verbatim"}]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as caller:
+                    caller.settimeout(TIMEOUT)
+                    caller.sendall(
+                        CHAT_LINE
+                        + b"\r\nHost: local\r\nAuthorization: Bearer "
+                        + vk["key"].encode()
+                        + b"\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(req_body)).encode()
+                        + b"\r\n\r\n"
+                        + req_body
+                    )
+                    expect(bool(select.select([up], [], [], TIMEOUT)[0]), "rewritten request missing")
+                    with up.accept()[0] as peer:
+                        peer.settimeout(TIMEOUT)
+                        got = json.loads(read_upstream_request(peer, CHAT_LINE, host).decode("utf-8"))
+                        expect(got["model"] == "upstream-chat", f"model not rewritten: {got!r}")
+                        expect(got["messages"][0]["content"] == "keep public/chat verbatim", "content mutated during rewrite")
+                        payload = b'{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}'
+                        reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload
+                        peer.sendall(reply)
+                        peer.shutdown(socket.SHUT_WR)
+                        expect(recv_all(caller) == reply, "reply altered")
+
+                # Next call hits max_tokens=20 -> 429
+                c429, _, _ = http_json(
+                    port,
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": "public/chat", "messages": []},
+                    {"Authorization": f"Bearer {vk['key']}"},
+                )
+                expect(c429 == 429, f"token budget exceeded expected 429, got {c429}")
+
+                # Key rotation invalidates old key immediately; user disable blocks session
+                old_key = vk["key"]
+                cr, _, rot = http_json(port, "POST", f"/api/virtual-keys/{vk['id']}/rotate", headers=ah)
+                expect(cr == 200 and rot["key"].startswith("vk_blood_") and rot["key"] != old_key, f"rotate failed: {cr}")
+                expect(
+                    http_json(port, "POST", "/v1/chat/completions", {"model": "public/chat", "messages": []}, {"Authorization": f"Bearer {old_key}"})[0] == 401,
+                    "old key still accepted after rotation",
+                )
+                expect(http_json(port, "PUT", f"/api/users/{bob['id']}/status", {"disabled": True}, ah)[0] == 200, "disable failed")
+                expect(http_json(port, "GET", "/api/auth/me", headers=bob_h)[0] in (401, 403), "disabled user session still valid")
+
+            # Restart with same --state dir and verify persistence
+            with start_gateway(binary, args) as (port2, _):
+                c_re, _, relogin = http_json(port2, "POST", "/api/auth/login", {"email": "admin@local", "password": "correct-horse-battery"})
+                expect(c_re == 200 and relogin.get("token"), "admin re-login after restart failed")
+                ca2, _, audit = http_json(port2, "GET", "/api/governance/audit-logs", headers={"Authorization": f"Bearer {relogin['token']}"})
+                expect(ca2 == 200 and len(audit.get("logs", [])) >= 1, "audit logs lost after restart")
+
+
+def test_multi_upstream_failover(binary: Path) -> None:
+    with socket.socket() as probe:
+        probe.bind(LOCALHOST)
+        fixed_port = probe.getsockname()[1]
+    with socket.socket() as primary, socket.socket() as backup:
+        primary.bind(LOCALHOST)
+        primary.listen(8)
+        primary.settimeout(TIMEOUT)
+        backup.bind(LOCALHOST)
+        backup.listen(8)
+        backup.settimeout(TIMEOUT)
+        p1, p2 = primary.getsockname()[1], backup.getsockname()[1]
+
+        with tempfile.TemporaryDirectory(prefix="bf-fo-") as td:
+            cfg = Path(td) / "gateway.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "listen": f"127.0.0.1:{fixed_port}",
+                        "upstreams": [
+                            {"name": "primary", "addr": f"127.0.0.1:{p1}"},
+                            {"name": "backup", "addr": f"127.0.0.1:{p2}"},
+                        ],
+                        "routes": [
+                            {
+                                "model": "chat/ha",
+                                "targets": [
+                                    {"upstream": "primary", "model": "prim-m"},
+                                    {"upstream": "backup", "model": "back-m"},
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with start_gateway(binary, ["--config", str(cfg)]) as (port, _):
+                expect(port == fixed_port, "wrong port for --config")
+                body = json.dumps({"model": "chat/ha", "stream": True, "messages": []}).encode()
+                with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as caller:
+                    caller.settimeout(TIMEOUT)
+                    caller.sendall(CHAT_LINE + b"\r\nHost: local\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+                    expect(bool(select.select([primary], [], [], TIMEOUT)[0]), "primary never tried")
+                    with primary.accept()[0] as peer1:
+                        peer1.settimeout(TIMEOUT)
+                        read_upstream_request(peer1, CHAT_LINE, f"127.0.0.1:{p1}".encode())
+                        peer1.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                        peer1.shutdown(socket.SHUT_WR)
+
+                    expect(bool(select.select([backup], [], [], TIMEOUT)[0]), "503 failover never reached backup")
+                    with backup.accept()[0] as peer2:
+                        peer2.settimeout(TIMEOUT)
+                        got = json.loads(read_upstream_request(peer2, CHAT_LINE, f"127.0.0.1:{p2}".encode()).decode("utf-8"))
+                        expect(got["model"] == "back-m", f"backup received wrong model: {got!r}")
+                        peer2.sendall(SSE_HEAD + SSE_CHUNK_1 + SSE_CHUNK_2)
+                        peer2.shutdown(socket.SHUT_WR)
+                        expect(recv_all(caller) == SSE_HEAD + SSE_CHUNK_1 + SSE_CHUNK_2, "failover SSE reply altered")
+
+
+TESTS = (
+    ("health_models_and_routing", test_health_models_and_routing),
+    ("streaming_framing_and_rst", test_streaming_framing_and_rst),
+    ("auth_rbac_keys_budgets_rewrite_and_admin", test_auth_rbac_keys_budgets_rewrite_and_admin),
+    ("multi_upstream_failover", test_multi_upstream_failover),
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, help="Path to compiled bloodfrost executable")
+    args = parser.parse_args()
+
+    binary = Path(args.binary).expanduser().resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        print(f"ERROR: binary not found or not executable: {binary}", file=sys.stderr)
+        return 2
+
+    start_all = time.monotonic()
+    failed: list[str] = []
+    for name, fn in TESTS:
+        t0 = time.monotonic()
+        try:
+            fn(binary)
+            print(f"[PASS] {name} ({time.monotonic() - t0:.2f}s)", flush=True)
+        except Exception as exc:
+            failed.append(name)
+            print(f"[FAIL] {name} ({time.monotonic() - t0:.2f}s): {exc}", file=sys.stderr, flush=True)
+
+    elapsed = time.monotonic() - start_all
+    print(f"Integration summary: {len(TESTS) - len(failed)}/{len(TESTS)} passed in {elapsed:.2f}s", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
