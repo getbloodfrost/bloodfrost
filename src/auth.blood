@@ -7,10 +7,21 @@ pub struct CredentialsRequest {
 }
 
 @derive(std.Json)
+pub struct PasswordRequest {
+    pub current_password: str,
+    pub new_password: str,
+}
+
+@derive(std.Json)
 pub struct UserRequest {
     pub email: str,
     pub password: str,
     pub role: str,
+}
+
+@derive(std.Json, Copy)
+pub struct UserStatusRequest {
+    pub disabled: bool,
 }
 
 @derive(std.Json)
@@ -30,6 +41,8 @@ pub struct VirtualKeyRequest {
     pub team_id: u64,
     pub name: str,
     pub max_requests: u64 = 0,
+    pub max_tokens: u64 = 0,
+    pub rpm_limit: u64 = 0,
 }
 
 priv fn allocate_id(mut state: GatewayState) -> u64 {
@@ -64,6 +77,8 @@ priv fn user_json(user: User) -> str {
     body.push(std.json.encode(user.email.clone()))
     body.push(",\"role\":")
     body.push(std.json.encode(user.role.clone()))
+    body.push(",\"disabled\":")
+    body.push(if user.disabled { "true" } else { "false" })
     body.push("}")
     body
 }
@@ -137,6 +152,7 @@ priv fn principal(state: GatewayState, token: str) -> Option<User>
         if state.sessions[i].token == token && session_active(state.sessions[i], now_secs) {
             for j in 0..state.users.len() {
                 if state.users[j].id == state.sessions[i].user_id {
+                    if state.users[j].disabled { return .None }
                     return .Some(state.users[j].clone())
                 }
             }
@@ -208,9 +224,14 @@ priv fn login(dir: str, body: str) -> str
     let expires_at = now_epoch_secs() + 86400u64
     transact(dir, { mut state =>
         let found: Option<u64> = .None
+        let disabled_user = false
         for i in 0..state.users.len() {
             if state.users[i].email == request.email && verify_password(state.users[i], request.password) {
-                found = .Some(state.users[i].id)
+                if state.users[i].disabled {
+                    disabled_user = true
+                } else {
+                    found = .Some(state.users[i].id)
+                }
             }
         }
         if found is .Some(user_id) {
@@ -219,6 +240,43 @@ priv fn login(dir: str, body: str) -> str
             response.push(std.json.encode(token.clone()))
             response.push("}")
             json_response("200 OK", response)
+        } else if disabled_user {
+            json_error("403 Forbidden", "forbidden", "user is disabled")
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn change_password(dir: str, header_block: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let request: PasswordRequest = std.json.decode(body)?
+    let token = extract_bearer(header_block) ?? ""
+    let salt = random_hex(16)?
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            let user_at: Option<u64> = .None
+            for i in 0..state.users.len() {
+                if state.users[i].id == actor.id { user_at = .Some(i) }
+            }
+            if user_at is .Some(at) {
+                if verify_password(state.users[at], request.current_password) {
+                    let password_hash = hash_password(request.new_password.clone(), salt.clone())
+                    state.users[at].password_salt = salt.clone()
+                    state.users[at].password_hash = password_hash
+                    add_audit(mut state, AuditDetails {
+                        actor: actor.email.clone(),
+                        action: "user.password_change",
+                        target: actor.email.clone(),
+                        detail: "password",
+                    })
+                    json_response("200 OK", "{\"ok\":true}")
+                } else {
+                    unauthorized()
+                }
+            } else {
+                unauthorized()
+            }
         } else {
             unauthorized()
         }
@@ -313,6 +371,38 @@ priv fn list_users(dir: str, header_block: str) -> str
     } else {
         unauthorized()
     }
+}
+
+priv fn set_user_status(dir: str, header_block: str, body: str, user_id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let request: UserStatusRequest = std.json.decode(body)?
+    let token = extract_bearer(header_block) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if !is_admin(actor.role) {
+                forbidden()
+            } else {
+                let user_at: Option<u64> = .None
+                for i in 0..state.users.len() {
+                    if state.users[i].id == user_id { user_at = .Some(i) }
+                }
+                if user_at is .Some(at) {
+                    state.users[at].disabled = request.disabled
+                    add_audit(mut state, AuditDetails {
+                        actor: actor.email.clone(),
+                        action: "user.status",
+                        target: decimal(user_id),
+                        detail: if request.disabled { "disabled" } else { "enabled" },
+                    })
+                    json_response("200 OK", user_json(state.users[at]))
+                } else {
+                    json_error("404 Not Found", "not_found", "user not found")
+                }
+            }
+        } else {
+            unauthorized()
+        }
+    })?
 }
 
 priv fn create_team(dir: str, header_block: str, body: str) -> str
@@ -443,6 +533,8 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                     let id = allocate_id(mut state)
                     let key = make_virtual_key(id, request.team_id, request.name, secret)
                     key.max_requests = request.max_requests
+                    key.max_tokens = request.max_tokens
+                    key.rpm_limit = request.rpm_limit
                     let response = "{\"id\":"
                     response.push_u64(id)
                     response.push(",\"team_id\":")
@@ -465,6 +557,50 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                 }
             } else {
                 json_error("404 Not Found", "not_found", "team not found")
+            }
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
+priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let token = extract_bearer(header_block) ?? ""
+    let secret = "vk_blood_"
+    secret.push(random_hex(24)?)
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            if key_index(state, key_id) is .Some(key_at) {
+                let allowed = is_admin(actor.role)
+                if !allowed {
+                    if team_index(state, state.keys[key_at].team_id) is .Some(team_at) {
+                        allowed = team_has_member(state.teams[team_at], actor.id)
+                    }
+                }
+                if !allowed {
+                    forbidden()
+                } else {
+                    state.keys[key_at].secret_hash = hash_secret(secret.clone(), decimal(key_id))
+                    let response = "{\"id\":"
+                    response.push_u64(state.keys[key_at].id)
+                    response.push(",\"team_id\":")
+                    response.push_u64(state.keys[key_at].team_id)
+                    response.push(",\"name\":")
+                    response.push(std.json.encode(state.keys[key_at].name.clone()))
+                    response.push(",\"key\":")
+                    response.push(std.json.encode(secret.clone()))
+                    response.push("}")
+                    add_audit(mut state, AuditDetails {
+                        actor: actor.email.clone(),
+                        action: "key.rotate",
+                        target: decimal(key_id),
+                        detail: state.keys[key_at].name.clone(),
+                    })
+                    json_response("200 OK", response)
+                }
+            } else {
+                json_error("404 Not Found", "not_found", "key not found")
             }
         } else {
             unauthorized()
@@ -508,6 +644,16 @@ priv fn usage_json(key: VirtualKey) -> str {
     body.push_u64(key.requests)
     body.push(",\"max_requests\":")
     body.push_u64(key.max_requests)
+    body.push(",\"prompt_tokens\":")
+    body.push_u64(key.prompt_tokens)
+    body.push(",\"completion_tokens\":")
+    body.push_u64(key.completion_tokens)
+    body.push(",\"total_tokens\":")
+    body.push_u64(key.total_tokens)
+    body.push(",\"max_tokens\":")
+    body.push_u64(key.max_tokens)
+    body.push(",\"rpm_limit\":")
+    body.push_u64(key.rpm_limit)
     body.push("}")
     body
 }
@@ -537,6 +683,95 @@ priv fn list_usage(dir: str, header_block: str) -> str
     } else {
         unauthorized()
     }
+}
+
+priv fn request_log_json(entry: RequestLog) -> str {
+    let body = "{\"id\":"
+    body.push_u64(entry.id)
+    body.push(",\"key_id\":")
+    body.push_u64(entry.key_id)
+    body.push(",\"team_id\":")
+    body.push_u64(entry.team_id)
+    body.push(",\"model\":")
+    body.push(std.json.encode(entry.model.clone()))
+    body.push(",\"status\":")
+    body.push_u64(entry.status)
+    body.push(",\"prompt_tokens\":")
+    body.push_u64(entry.prompt_tokens)
+    body.push(",\"completion_tokens\":")
+    body.push_u64(entry.completion_tokens)
+    body.push(",\"total_tokens\":")
+    body.push_u64(entry.total_tokens)
+    body.push(",\"timestamp\":")
+    body.push_u64(entry.timestamp)
+    body.push("}")
+    body
+}
+
+priv fn list_request_logs(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = extract_bearer(header_block) ?? ""
+    if principal(state, token) is .Some(actor) {
+        let body = "{\"logs\":["
+        let first = true
+        for i in 0..state.request_logs.len() {
+            let include = is_admin(actor.role)
+            if !include {
+                if team_index(state, state.request_logs[i].team_id) is .Some(team_at) {
+                    include = team_has_member(state.teams[team_at], actor.id)
+                }
+            }
+            if include {
+                if !first { body.push(",") }
+                body.push(request_log_json(state.request_logs[i]))
+                first = false
+            }
+        }
+        body.push("]}")
+        json_response("200 OK", body)
+    } else {
+        unauthorized()
+    }
+}
+
+pub fn record_request(dir: str, key_id: u64, team_id: u64, model: str, status: u64, usage: Option<TokenUsage>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let recorded = try {
+    update_state(dir, { mut state =>
+        let entry_usage = usage ?? TokenUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+        }
+        if key_index(state, key_id) is .Some(key_at) {
+            state.keys[key_at].prompt_tokens += entry_usage.prompt_tokens
+            state.keys[key_at].completion_tokens += entry_usage.completion_tokens
+            state.keys[key_at].total_tokens += entry_usage.total_tokens
+        }
+        let id = allocate_id(mut state)
+        state.request_logs.push(RequestLog {
+            id: id,
+            key_id: key_id,
+            team_id: team_id,
+            model: model.clone(),
+            status: status,
+            prompt_tokens: entry_usage.prompt_tokens,
+            completion_tokens: entry_usage.completion_tokens,
+            total_tokens: entry_usage.total_tokens,
+            timestamp: now_epoch_secs(),
+        })
+        if state.request_logs.len() > 500 {
+            state.request_logs.drop_front(state.request_logs.len() - 500)
+        }
+    })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    recorded
 }
 
 priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
@@ -599,6 +834,16 @@ priv fn id_after(path: str, prefix: str) -> Option<u64> {
     if id == 0 { .None } else { .Some(id) }
 }
 
+priv fn id_with_suffix(path: str, prefix: str, suffix: str) -> Option<u64> {
+    if !path.starts_with(prefix) || !path.ends_with(suffix) { return .None }
+    let end = path.len() - suffix.len()
+    if end <= prefix.len() { return .None }
+    let tail = path[prefix.len()..end]
+    if tail.contains("/") { return .None }
+    let id = std.num.parse_u64(tail) ?? 0
+    if id == 0 { .None } else { .Some(id) }
+}
+
 priv fn member_team_id(path: str) -> Option<u64> {
     let prefix = "/api/teams/"
     let suffix = "/members"
@@ -630,10 +875,18 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             .Some(logout(dir, header_block)?)
         } else if method == "GET" && path == "/api/auth/me" {
             .Some(me(dir, header_block)?)
+        } else if method == "POST" && path == "/api/auth/change-password" {
+            .Some(change_password(dir, header_block, body)?)
         } else if method == "POST" && path == "/api/users" {
             .Some(create_user(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/users" {
             .Some(list_users(dir, header_block)?)
+        } else if method == "PUT" && path.starts_with("/api/users/") && path.ends_with("/status") {
+            if id_with_suffix(path, "/api/users/", "/status") is .Some(user_id) {
+                .Some(set_user_status(dir, header_block, body, user_id)?)
+            } else {
+                .Some(json_error("404 Not Found", "not_found", "user not found"))
+            }
         } else if method == "POST" && path == "/api/teams" {
             .Some(create_team(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/teams" {
@@ -648,6 +901,12 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             .Some(create_key(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/virtual-keys" {
             .Some(list_keys(dir, header_block)?)
+        } else if method == "POST" && path.starts_with("/api/virtual-keys/") && path.ends_with("/rotate") {
+            if id_with_suffix(path, "/api/virtual-keys/", "/rotate") is .Some(key_id) {
+                .Some(rotate_key(dir, header_block, key_id)?)
+            } else {
+                .Some(json_error("404 Not Found", "not_found", "key not found"))
+            }
         } else if method == "DELETE" && path.starts_with("/api/virtual-keys/") {
             if id_after(path, "/api/virtual-keys/") is .Some(key_id) {
                 .Some(revoke_key(dir, header_block, key_id)?)
@@ -656,6 +915,8 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             }
         } else if method == "GET" && path == "/api/governance/usage" {
             .Some(list_usage(dir, header_block)?)
+        } else if method == "GET" && path == "/api/governance/logs" {
+            .Some(list_request_logs(dir, header_block)?)
         } else if method == "GET" && path == "/api/governance/audit-logs" {
             .Some(list_audit(dir, header_block)?)
         } else {
@@ -670,39 +931,69 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
     response
 }
 
-pub fn gateway_access(dir: str, header_block: str, model: str) -> u64
-    needs { std.sys.Fs } {
+pub fn management_authorized(dir: str, header_block: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let state = load_state(dir) catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+        std.json.Bad { .. } => return false,
+    }
     let token = extract_bearer(header_block) ?? ""
+    principal(state, token) is .Some(_)
+}
+
+pub fn gateway_access(dir: str, header_block: str, model: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock } {
+    let (access, _, _) = gateway_access_details(dir, header_block, model)
+    access
+}
+
+pub fn gateway_access_details(dir: str, header_block: str, model: str) -> (u64, u64, u64)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let token = extract_bearer(header_block) ?? ""
+    let now_secs = now_epoch_secs()
     let access = try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
             let state = read_state_file(dir)?
-            let result = 0u64
+            let result = (0u64, 0u64, 0u64)
             for i in 0..state.keys.len() {
-                if result == 0 && verify_secret(state.keys[i], token) {
+                if result.0 == 0 && verify_secret(state.keys[i], token) {
                     if team_index(state, state.keys[i].team_id) is .Some(team_at) {
                         if team_allows_model(state.teams[team_at].allowed_models, model) {
-                            if state.keys[i].max_requests > 0 && state.keys[i].requests >= state.keys[i].max_requests {
-                                result = 3
+                            let (rpm_ok, window_start, window_count) = rpm_allows(
+                                state.keys[i].rpm_limit,
+                                state.keys[i].window_start,
+                                state.keys[i].window_count,
+                                now_secs,
+                            )
+                            if (state.keys[i].max_requests > 0 && state.keys[i].requests >= state.keys[i].max_requests) ||
+                                (state.keys[i].max_tokens > 0 && state.keys[i].total_tokens >= state.keys[i].max_tokens) ||
+                                !rpm_ok {
+                                result = (3u64, 0u64, 0u64)
                             } else {
                                 state.keys[i].requests += 1
+                                state.keys[i].window_start = window_start
+                                state.keys[i].window_count = window_count
+                                let key_id = state.keys[i].id
+                                let team_id = state.keys[i].team_id
                                 write_state_file(dir, state)?
-                                result = 1
+                                result = (1u64, key_id, team_id)
                             }
                         } else {
-                            result = 2
+                            result = (2u64, 0u64, 0u64)
                         }
                     } else {
-                        result = 2
+                        result = (2u64, 0u64, 0u64)
                     }
                 }
             }
             result
         })?
     } catch {
-        std.sys.IoError { .. } => return 0,
-        std.Malformed { .. } => return 0,
-        std.json.Bad { .. } => return 0
+        std.sys.IoError { .. } => return (0u64, 0u64, 0u64),
+        std.Malformed { .. } => return (0u64, 0u64, 0u64),
+        std.json.Bad { .. } => return (0u64, 0u64, 0u64)
     }
     access
 }

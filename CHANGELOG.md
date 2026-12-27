@@ -5,7 +5,8 @@ All notable changes to Bloodfrost follow [Conventional Commits](https://www.conv
 ## Unreleased
 
 ### Added
-- Clean-room Blood 0.0.25 single-binary OpenAI-compatible gateway (M1b–M7 verified): streaming SSE, exact HTTP/1.1 framing, 16 MiB request body limit, single-poller disconnect cleanup, and top-level JSON model alias rewriting.
-- Persistent Argon2id accounts, 24h sessions, teams, strict RBAC, `vk_blood_` virtual keys, request budgets (`429`), and durable audit logs.
-- Embedded zero-CDN dark-mode admin console (`GET /admin`) hardened for session isolation, structured `401` handling, plain-HTTP clipboard fallback, native `<dialog>` confirmations, WCAG AA contrast, and mobile ergonomics.
-- Static landing page (`website/index.html`), repository engineering guidelines (`AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`), and Conventional Commits CI workflow.
+- **M10 (Lifecycle & Console v2):** Self-service `POST /api/auth/change-password`, admin `PUT /api/users/{id}/status` (disabled login & session rejection), `POST /api/virtual-keys/{id}/rotate` (immediate old-key invalidation), and full multi-section `/admin` console with Providers, Request Logs, and Account password management.
+- **M9 (Tokens, RPM & Request Logs):** Incremental JSON + SSE token accounting (`prompt_tokens`, `completion_tokens`, `total_tokens`), `max_tokens` and `rpm_limit` `429` enforcement, and team-scoped `GET /api/governance/logs` (capped at last 500 entries).
+- **M8 (Multi-Upstream & Failover):** JSON `--config FILE` multi-upstream definitions, ordered transparent failover on connect failure / `502`/`503`/`504`, and `GET /api/providers`.
+- **M1b–M7 (Core & Security):** Clean-room Blood 0.0.25 single-binary OpenAI-compatible gateway (`41/41` black-box checks, `35/35` unit tests, `0` lint findings): streaming SSE, exact HTTP/1.1 framing, 16 MiB request body limit, single-poller disconnect cleanup, Argon2id accounts, 24h sessions, teams, strict RBAC, `vk_blood_` virtual keys, and durable audit logs.
+- Brand identity (`Bloodfrost` SVG logo suite), static landing page (`website/index.html`), repository engineering guidelines (`AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `t3.json`), and Conventional Commits CI workflow.

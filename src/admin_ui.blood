@@ -6,1707 +6,912 @@ pub fn admin_html_response() -> str {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>Bloodfrost · Admin Console</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgdmlld0JveD0iMCAwIDY0IDY0IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IkJsb29kZnJvc3QiPgogIDxwYXRoIGZpbGw9IiNlZjQ0NDQiIGQ9Ik0zMiAxIDQ4IDIwSDI2TDM5IDM2IDIwIDU5QzEyLjUgNTUgOCA0Ny41IDggMzkgOCAzMyAxMCAyOCAxNCAyM1oiLz4KICA8cGF0aCBmaWxsPSIjOTNjNWZkIiBkPSJNMzkgMjZINTJDNTUgMzAgNTYgMzQgNTYgMzkgNTYgNTIuMjUgNDUuMjUgNjMgMzIgNjNMMjYgNjIgNDcgMzZaIi8+Cjwvc3ZnPgo=">
 <style>
 :root {
-  --bg: #090b10;
-  --panel: #10141e;
-  --panel-2: #151b28;
-  --border: #222b3e;
-  --control-border: #62728e;
-  --text: #eef2f8;
-  --muted: #8b98b2;
-  --accent: #ef4444;
-  --primary: #cf3036;
-  --primary-hover: #b91c1c;
-  --frost: #93c5fd;
-  --frost-bg: rgba(147,197,253,.12);
-  --frost-border: rgba(147,197,253,.34);
-  --focus: #93c5fd;
-  --accent-bg: rgba(239,68,68,.13);
-  --green: #22c55e;
-  --green-bg: rgba(34,197,94,.13);
-  --amber: #f59e0b;
-  --amber-bg: rgba(245,158,11,.13);
-  --blue: #3b82f6;
-  --blue-bg: rgba(59,130,246,.14);
-  --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --bg: #090b10;
+    --panel: #10141e;
+    --primary: #cf3036;
+    --frost: #93c5fd;
+    --control-border: #62728e;
+    --focus: #93c5fd;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --text: #f3f6fb;
+    --muted: #b6c2d4;
+    --danger: #ffb4b4;
+    --success: #a7f3d0;
 }
 * { box-sizing: border-box; }
-body {
-  margin: 0;
-  font-family: var(--sans);
-  line-height: 1.5;
-  background: radial-gradient(circle at 86% -10%, rgba(147,197,253,.08), transparent 40%), radial-gradient(circle at 12% 0%, rgba(239,68,68,.09), transparent 38%), var(--bg);
-  color: var(--text);
-  min-height: 100vh;
-}
-button, input, select, textarea { font-family: inherit; }
-:where(a, button, input, select, textarea, [tabindex]):focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 3px;
-}
-.hidden { display: none !important; }
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-.skip-link {
-  position: absolute;
-  left: -9999px;
-  top: 8px;
-  background: var(--primary);
-  color: #fff;
-  padding: 8px 14px;
-  border-radius: 8px;
-  font-weight: 600;
-  text-decoration: none;
-  z-index: 100;
-}
-.skip-link:focus { left: 12px; }
-.auth-wrap {
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  background: radial-gradient(circle at 22% 10%, rgba(239,68,68,.14), transparent 44%), radial-gradient(circle at 80% 88%, rgba(147,197,253,.11), transparent 42%), var(--bg);
-}
-.auth-card {
-  width: 100%;
-  max-width: 432px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 28px;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-weight: 700;
-  font-size: 1rem;
-  letter-spacing: -0.02em;
-}
-.brand-lockup { display: block; height: 28px; width: auto; }
-.brand-lockup.lg { height: 34px; }
-.auth-sub { color: var(--muted); font-size: .9rem; margin: 8px 0 20px; }
-.tabs-inline {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  background: var(--bg);
-  padding: 4px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  margin-bottom: 18px;
-}
-.tabs-inline button {
-  background: transparent;
-  color: var(--muted);
-  border: 1px solid transparent;
-  padding: 8px 10px;
-  border-radius: 6px;
-  font-weight: 600;
-  font-size: .88rem;
-  cursor: pointer;
-}
-.tabs-inline button.active {
-  background: var(--panel-2);
-  border-color: var(--control-border);
-  color: var(--text);
-}
-.field { margin-bottom: 14px; }
-.field label {
-  display: block;
-  font-size: .82rem;
-  font-weight: 600;
-  color: var(--muted);
-  margin-bottom: 6px;
-}
-.field-hint {
-  margin-top: 6px;
-  font-size: .8rem;
-  color: var(--muted);
-}
-.field-warn {
-  margin-top: 6px;
-  font-size: .82rem;
-  color: #fcd34d;
-}
-input, select, textarea {
-  width: 100%;
-  min-height: 38px;
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid var(--control-border);
-  border-radius: 8px;
-  padding: 8px 12px;
-  font-size: .9rem;
-}
-input:disabled, select:disabled, textarea:disabled {
-  opacity: .55;
-  cursor: not-allowed;
-}
-.check-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 6px;
-  font-size: .82rem;
-  color: var(--muted);
-}
-.check-row input[type="checkbox"] {
-  width: 16px;
-  height: 16px;
-  min-height: 16px;
-  margin: 0;
-  accent-color: var(--primary);
-}
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 38px;
-  border-radius: 8px;
-  border: 1px solid var(--control-border);
-  background: var(--panel-2);
-  color: var(--text);
-  padding: 8px 14px;
-  font-size: .88rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background .12s ease, border-color .12s ease;
-}
-.btn:hover:not(:disabled) { border-color: #8b98b2; background: #1a2233; }
-.btn:disabled { opacity: .52; cursor: not-allowed; }
-.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
-.btn.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
-.btn.danger { background: var(--accent-bg); border-color: rgba(239,68,68,.55); color: #fecaca; }
-.btn.danger:hover:not(:disabled) { background: rgba(239,68,68,.22); border-color: #ef4444; }
-.btn.sm { min-height: 32px; padding: 5px 10px; font-size: .8rem; }
-.btn.full { width: 100%; }
-
-.shell {
-  display: grid;
-  grid-template-columns: 232px minmax(0, 1fr);
-  min-height: 100vh;
-}
-.sidebar {
-  position: sticky;
-  top: 0;
-  height: 100vh;
-  overflow-y: auto;
-  background: var(--panel);
-  border-right: 1px solid var(--border);
-  padding: 20px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.nav { display: flex; flex-direction: column; gap: 4px; }
-.nav-group {
-  font-size: .72rem;
-  font-weight: 700;
-  letter-spacing: .08em;
-  text-transform: uppercase;
-  color: var(--muted);
-  padding: 12px 10px 4px;
-}
-.nav button {
-  text-align: left;
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--muted);
-  padding: 9px 10px;
-  border-radius: 8px;
-  font-size: .88rem;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.nav button:hover { background: rgba(255,255,255,.04); color: var(--text); }
-.nav button.active {
-  background: linear-gradient(90deg, rgba(239,68,68,.14), rgba(147,197,253,.08));
-  border-color: var(--frost-border);
-  color: var(--text);
-  font-weight: 600;
-}
-.sidebar-foot {
-  margin-top: auto;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-  font-size: .82rem;
-  color: var(--muted);
-}
-.user-pill {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  margin-bottom: 10px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.user-avatar {
-  width: 30px;
-  height: 30px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  display: grid;
-  place-items: center;
-  font-size: .76rem;
-  font-weight: 700;
-  color: #eef2f8;
-  background: linear-gradient(135deg, rgba(239,68,68,.36), rgba(147,197,253,.28));
-  border: 1px solid var(--frost-border);
-}
-.user-meta { min-width: 0; }
-.user-pill strong {
-  display: block;
-  color: var(--text);
-  font-size: .85rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.main {
-  min-width: 0;
-  padding: 24px 32px;
-}
-.main-inner {
-  max-width: 1220px;
-  margin: 0 auto;
-}
-.topbar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  margin-bottom: 20px;
-}
-.topbar h1 {
-  margin: 0;
-  font-size: 1.5rem;
-  font-weight: 600;
-  letter-spacing: -0.025em;
-}
-.page-desc {
-  margin: 4px 0 0;
-  font-size: .88rem;
-  color: var(--muted);
-}
-.status-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.sync-time {
-  font-size: .78rem;
-  color: var(--muted);
-}
-.badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: .76rem;
-  font-weight: 600;
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--muted);
-}
-.badge.green { background: var(--green-bg); border-color: rgba(34,197,94,.32); color: #86efac; }
-.badge.red { background: var(--accent-bg); border-color: rgba(239,68,68,.35); color: #fca5a5; }
-.badge.blue { background: var(--blue-bg); border-color: rgba(59,130,246,.32); color: #93c5fd; }
-.badge.amber { background: var(--amber-bg); border-color: rgba(245,158,11,.35); color: #fcd34d; }
-.badge.mono { overflow-wrap: anywhere; }
-
-.alert {
-  border-radius: 10px;
-  padding: 12px 14px;
-  margin-bottom: 16px;
-  font-size: .88rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  border: 1px solid rgba(239,68,68,.45);
-  background: var(--accent-bg);
-  color: #fecaca;
-}
-.alert.info {
-  border-color: rgba(59,130,246,.42);
-  background: var(--blue-bg);
-  color: #dbeafe;
-}
-
-.kpis {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
-  gap: 12px;
-  margin-bottom: 20px;
-}
-.kpi {
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 16px 18px;
-}
-.kpi span { display: block; font-size: .81rem; color: var(--muted); margin-bottom: 6px; }
-.kpi strong {
-  display: block;
-  font-size: 1.75rem;
-  line-height: 1.15;
-  letter-spacing: -0.03em;
-  font-variant-numeric: tabular-nums lining-nums;
-}
-.card {
-  min-width: 0;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 18px 20px;
-  margin-bottom: 16px;
-}
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 14px;
-}
-.card h2 { margin: 0; font-size: .98rem; font-weight: 600; }
-.form-row {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
-  align-items: start;
-}
-.form-action { align-self: end; }
-.table-wrap { max-width: 100%; overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; font-size: .86rem; }
-th, td {
-  text-align: left;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  vertical-align: middle;
-}
-th {
-  color: var(--muted);
-  font-size: .74rem;
-  text-transform: uppercase;
-  letter-spacing: .05em;
-  font-weight: 600;
-}
-tbody tr:hover { background: rgba(255,255,255,.02); }
-tr:last-child td { border-bottom: 0; }
-.numeric { font-variant-numeric: tabular-nums lining-nums; }
-th.numeric, td.numeric { text-align: right; white-space: nowrap; }
-.mono, code, pre { font-family: var(--mono); font-size: .82rem; }
-.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.chip-btn {
-  min-height: 32px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--control-border);
-  background: var(--bg);
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: .78rem;
-  cursor: pointer;
-}
-.chip-btn.selected {
-  background: var(--blue-bg);
-  border-color: #60a5fa;
-  color: #dbeafe;
-}
-.secret-banner {
-  background: rgba(34,197,94,.09);
-  border: 1px solid rgba(34,197,94,.38);
-  border-radius: 12px;
-  padding: 14px 16px;
-  margin-bottom: 16px;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-.secret-banner > div { min-width: 0; flex: 1 1 280px; }
-#new-key-value {
-  margin-top: 6px;
-  padding: 8px 10px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow-wrap: anywhere;
-  color: #dcfce7;
-}
-.copy-fallback {
-  margin-top: 10px;
-  padding: 10px 12px;
-  background: var(--bg);
-  border: 1px solid var(--control-border);
-  border-radius: 8px;
-}
-.copy-fallback p { margin: 0 0 8px; font-size: .82rem; color: #fcd34d; }
-.copy-fallback textarea {
-  min-height: 54px;
-  font-family: var(--mono);
-  font-size: .8rem;
-  resize: vertical;
-}
-.code-box {
-  margin: 0;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 14px;
-  font-family: var(--mono);
-  font-size: .82rem;
-  line-height: 1.6;
-  white-space: pre;
-  overflow-x: auto;
-  color: #dbe5f5;
-}
-.meter {
-  width: 92px;
-  height: 6px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  overflow: hidden;
-  margin-top: 4px;
-  margin-left: auto;
-}
-.meter-fill { height: 100%; background: var(--green); }
-.meter-fill.amber { background: var(--amber); }
-.meter-fill.red { background: var(--accent); }
-.empty-box {
-  padding: 18px 8px;
-  color: var(--muted);
-  font-size: .88rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.empty { color: var(--muted); font-size: .86rem; }
-
-dialog {
-  background: var(--panel);
-  color: var(--text);
-  border: 1px solid var(--control-border);
-  border-radius: 12px;
-  padding: 22px;
-  width: min(460px, calc(100vw - 32px));
-  box-shadow: 0 18px 44px rgba(0,0,0,.6);
-}
-dialog::backdrop { background: rgba(4,6,10,.72); }
-dialog h2 { margin: 0 0 8px; font-size: 1.08rem; }
-dialog p { margin: 0 0 14px; color: var(--muted); font-size: .9rem; }
-.dialog-meta {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  margin-bottom: 16px;
-  font-size: .84rem;
-}
-.dialog-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
-#toast {
-  position: fixed;
-  right: 20px;
-  bottom: 20px;
-  background: var(--panel-2);
-  border: 1px solid var(--control-border);
-  color: var(--text);
-  padding: 11px 16px;
-  border-radius: 8px;
-  font-size: .86rem;
-  box-shadow: 0 12px 30px rgba(0,0,0,.5);
-  z-index: 60;
-}
-#toast.error { border-color: rgba(239,68,68,.65); color: #fecaca; }
-
-@media (max-width: 820px) {
-  .shell { grid-template-columns: 1fr; }
-  .sidebar {
-    position: static;
-    height: auto;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-    padding: 12px 14px;
-    gap: 10px;
-  }
-  .nav {
-    flex-direction: row;
-    overflow-x: auto;
-    gap: 6px;
-    padding-bottom: 2px;
-  }
-  .nav-group { display: none; }
-  .sidebar-foot {
-    margin-top: 0;
-    padding-top: 10px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-  .user-pill { margin-bottom: 0; flex: 1 1 auto; min-width: 0; }
-  .sidebar-foot .btn.full { width: auto; flex-shrink: 0; }
-  .main { padding: 16px; }
-  input, select, textarea { font-size: 16px; min-height: 44px; }
-  .btn { min-height: 44px; }
-  .btn.sm { min-height: 38px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  * { transition: none !important; scroll-behavior: auto !important; }
+html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); }
+body { font-family: var(--sans); line-height: 1.5; }
+button, input, select { font: inherit; }
+button { border: 1px solid var(--control-border); border-radius: .45rem; padding: .55rem .8rem; color: var(--text); background: #182131; cursor: pointer; }
+button:hover { border-color: var(--frost); }
+button.primary { border-color: var(--primary); background: var(--primary); color: #fff; font-weight: 700; }
+button:disabled { cursor: not-allowed; opacity: .55; }
+a { color: var(--frost); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+[hidden] { display: none !important; }
+.skip-link { position: absolute; left: 1rem; top: -5rem; z-index: 10; padding: .6rem; background: var(--panel); }
+.skip-link:focus { top: 1rem; }
+.shell { grid-template-columns: 232px minmax(0, 1fr); }
+.shell { display: grid; min-height: 100vh; }
+.sidebar { display: flex; flex-direction: column; gap: 1.25rem; padding: 1.25rem 1rem; background: var(--panel); border-right: 1px solid #263248; }
+.brand { display: flex; align-items: center; gap: .65rem; min-width: 0; }
+.brand svg { width: 172px; height: 40px; flex: 0 0 auto; }
+.brand small { display: block; color: var(--muted); font-size: .75rem; letter-spacing: .08em; text-transform: uppercase; }
+nav { display: grid; gap: 1rem; }
+.nav-group h2 { margin: 0 .5rem .35rem; color: var(--muted); font-size: .72rem; letter-spacing: .12em; text-transform: uppercase; }
+.nav-link { display: block; padding: .5rem .65rem; border-radius: .4rem; color: var(--text); text-decoration: none; }
+.nav-link:hover { background: #182131; }
+.nav-link[aria-current="page"] { color: #fff; background: #3a1d28; box-shadow: inset 3px 0 var(--primary); }
+.account-footer { margin-top: auto; padding-top: 1rem; border-top: 1px solid #263248; display: grid; gap: .5rem; }
+.account-footer h2 { margin: 0; color: var(--muted); font-size: .72rem; letter-spacing: .12em; text-transform: uppercase; }
+.account-footer p { margin: 0; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+main { min-width: 0; padding: 1.5rem; }
+.topbar { display: flex; align-items: start; justify-content: space-between; gap: 1rem; margin-bottom: 1.25rem; }
+.topbar h1 { margin: 0; font-size: 1.65rem; }
+.eyebrow { margin: 0; color: var(--frost); font-size: .75rem; letter-spacing: .12em; text-transform: uppercase; }
+#status { max-width: 36rem; margin: 0; color: var(--muted); text-align: right; }
+#status.error { color: var(--danger); }
+.panel, .card { background: var(--panel); border: 1px solid #263248; border-radius: .65rem; padding: 1rem; }
+.panel { margin-bottom: 1rem; }
+.panel h2, .panel h3 { margin-top: 0; }
+.auth-panel { max-width: 34rem; margin: 2rem auto; }
+.tabs { display: flex; gap: .5rem; margin-bottom: 1rem; }
+.tabs [aria-selected="true"] { border-color: var(--frost); color: var(--frost); }
+label { display: grid; gap: .3rem; margin: .65rem 0; color: var(--muted); font-size: .9rem; }
+input, select { width: 100%; min-width: 0; padding: .55rem .65rem; border: 1px solid var(--control-border); border-radius: .4rem; color: var(--text); background: #0c111b; }
+input::placeholder { color: var(--muted); }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0 .8rem; }
+.form-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .8rem; }
+.muted { color: var(--muted); }
+.error-text { color: var(--danger); }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .8rem; margin-bottom: 1rem; }
+.kpi { margin: 0; }
+.kpi span { display: block; color: var(--muted); font-size: .82rem; }
+.kpi strong { display: block; margin-top: .25rem; font-size: 1.65rem; font-variant-numeric: tabular-nums; }
+.section-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.section-heading h2 { margin: 0 0 1rem; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; min-width: 36rem; }
+caption { margin-bottom: .65rem; color: var(--muted); text-align: left; }
+th, td { padding: .65rem .55rem; border-bottom: 1px solid #263248; text-align: left; vertical-align: top; }
+th { color: var(--frost); font-size: .8rem; letter-spacing: .04em; }
+.numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+.actions button { padding: .35rem .5rem; font-size: .82rem; }
+.chips { display: flex; flex-wrap: wrap; gap: .4rem; margin: .5rem 0; }
+.chip { display: inline-block; border: 1px solid var(--control-border); border-radius: 999px; padding: .25rem .55rem; color: var(--text); background: #0c111b; font-size: .8rem; }
+.chip[aria-pressed="true"] { border-color: var(--frost); color: var(--frost); background: #172a42; }
+.chip.static { cursor: default; }
+.secret-banner { border-color: var(--frost); background: #14243a; }
+.secret-banner code { display: block; margin: .65rem 0; padding: .65rem; color: var(--frost); background: var(--bg); overflow-wrap: anywhere; user-select: all; }
+dialog { max-width: 32rem; width: calc(100% - 2rem); border: 1px solid var(--control-border); border-radius: .65rem; padding: 1.25rem; color: var(--text); background: var(--panel); }
+dialog::backdrop { background: #020408cc; }
+dialog h2 { margin-top: 0; }
+dialog .form-actions { justify-content: flex-end; }
+pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; color: var(--muted); background: var(--bg); border-radius: .4rem; }
+@media (max-width: 760px) {
+    .shell { grid-template-columns: 1fr; }
+    .sidebar { border-right: 0; border-bottom: 1px solid #263248; }
+    nav { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+    .account-footer { margin-top: 0; }
+    main { padding: 1rem; }
+    .topbar { display: block; }
+    #status { margin-top: .65rem; text-align: left; }
 }
 </style>
 </head>
 <body>
-<a class="skip-link" href="#main-content">Skip to main content</a>
-
-<div id="auth-view" class="auth-wrap">
-  <div class="auth-card">
-    <div class="brand"><svg class="brand-lockup lg" viewBox="0 0 330 64" role="img" aria-label="Bloodfrost"><path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/><path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/><path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/><path fill="#eef2f8" fill-opacity=".6" d="M39 26H51.2L47 36Z"/><g fill="#eef2f8" fill-rule="evenodd"><path d="M70 16H85.5C93 16 97 19.6 97 25.3 97 29.2 94.8 31.9 91.6 33.1 96 34.2 98.5 37.3 98.5 41.8 98.5 48.2 93.7 52 86.3 52H70ZM76.8 21.7V31H85C88.4 31 90.1 29.3 90.1 26.3S88.3 21.7 84.8 21.7ZM76.8 36.4V46.3H85.8C89.5 46.3 91.5 44.5 91.5 41.4S89.4 36.4 85.7 36.4Z"/><path d="M103 14H109.5V52H103Z"/><path transform="translate(114 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path transform="translate(145.5 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path d="M199 14H205.5V52H199.2V48.3C197.2 51 194.1 52.5 190 52.5 182.5 52.5 177 46.6 177 38.5S182.5 24.5 190 24.5C194 24.5 197 26 199 28.5ZM191.3 30.3C186.8 30.3 183.6 33.6 183.6 38.5S186.8 46.7 191.3 46.7 199.1 43.4 199.1 38.5 195.8 30.3 191.3 30.3Z"/><path d="M213.5 52V30.5H209V25H213.5V23.4C213.5 17.2 217 14 223.2 14H227.5V19.6H224.1C221.3 19.6 220 20.9 220 23.5V25H227V30.5H220V52Z"/><path d="M231 25H237.3V29.9C238.9 26.5 241.9 24.7 245.6 24.7H247V31.3H245C240.2 31.3 237.5 34 237.5 39.2V52H231Z"/><path transform="translate(248 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path d="M279 44H285.4C285.9 46.3 288 47.5 291.2 47.5 293.9 47.5 295.7 46.5 295.7 44.6 295.7 39.3 279.8 43.6 279.8 32.9 279.8 27.9 284.1 24.5 290.6 24.5 297 24.5 301.3 27.8 301.8 33H295.5C295.1 30.8 293.3 29.5 290.5 29.5 287.8 29.5 286.2 30.6 286.2 32.4 286.2 37.5 302.2 33.4 302.2 44 302.2 49.3 297.6 52.5 291 52.5 284.2 52.5 279.6 49.3 279 44Z"/><path d="M308.5 18H315V25H322V30.5H315V42.7C315 45.4 316.1 46.4 318.9 46.4H322V52H317.5C311.5 52 308.5 49.2 308.5 43.4V30.5H304V25H308.5Z"/></g></svg></div>
-    <p class="auth-sub">Sign in to manage models, teams, virtual keys, budgets, and audit logs.</p>
-    <div class="tabs-inline" role="group" aria-label="Authentication mode">
-      <button id="mode-login" class="active" type="button" aria-pressed="true">Sign in</button>
-      <button id="mode-boot" type="button" aria-pressed="false">First-run setup</button>
-    </div>
-    <div id="auth-alert" class="alert hidden" role="alert"></div>
-    <form id="login-form">
-      <div class="field">
-        <label for="email">Email</label>
-        <input id="email" type="email" autocomplete="username" placeholder="admin@local" required>
-      </div>
-      <div class="field">
-        <label for="password">Password</label>
-        <input id="password" type="password" autocomplete="current-password" required>
-      </div>
-      <button id="auth-submit" class="btn primary full" type="submit">Sign in</button>
-    </form>
-  </div>
+<a class="skip-link" href='#main-content'>Skip to content</a>
+<div class="shell">
+<aside class="sidebar" aria-label="Bloodfrost administration">
+<div class="brand">
+<svg viewBox="0 0 330 64" role="img" aria-labelledby="logo-title">
+<title id="logo-title">Bloodfrost</title>
+<path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/>
+<path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/>
+<path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/>
+<path fill="#eef2f8" fill-opacity=".6" d="M39 26H51.2L47 36Z"/>
+<g fill="#eef2f8" fill-rule="evenodd">
+<path d="M70 16H85.5C93 16 97 19.6 97 25.3 97 29.2 94.8 31.9 91.6 33.1 96 34.2 98.5 37.3 98.5 41.8 98.5 48.2 93.7 52 86.3 52H70ZM76.8 21.7V31H85C88.4 31 90.1 29.3 90.1 26.3S88.3 21.7 84.8 21.7ZM76.8 36.4V46.3H85.8C89.5 46.3 91.5 44.5 91.5 41.4S89.4 36.4 85.7 36.4Z"/>
+<path d="M103 14H109.5V52H103Z"/>
+<path transform="translate(114 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/>
+<path transform="translate(145.5 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/>
+<path d="M199 14H205.5V52H199.2V48.3C197.2 51 194.1 52.5 190 52.5 182.5 52.5 177 46.6 177 38.5S182.5 24.5 190 24.5C194 24.5 197 26 199 28.5ZM191.3 30.3C186.8 30.3 183.6 33.6 183.6 38.5S186.8 46.7 191.3 46.7 199.1 43.4 199.1 38.5 195.8 30.3 191.3 30.3Z"/>
+<path d="M213.5 52V30.5H209V25H213.5V23.4C213.5 17.2 217 14 223.2 14H227.5V19.6H224.1C221.3 19.6 220 20.9 220 23.5V25H227V30.5H220V52Z"/>
+<path d="M231 25H237.3V29.9C238.9 26.5 241.9 24.7 245.6 24.7H247V31.3H245C240.2 31.3 237.5 34 237.5 39.2V52H231Z"/>
+<path transform="translate(248 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/>
+<path d="M279 44H285.4C285.9 46.3 288 47.5 291.2 47.5 293.9 47.5 295.7 46.5 295.7 44.6 295.7 39.3 279.8 43.6 279.8 32.9 279.8 27.9 284.1 24.5 290.6 24.5 297 24.5 301.3 27.8 301.8 33H295.5C295.1 30.8 293.3 29.5 290.5 29.5 287.8 29.5 286.2 30.6 286.2 32.4 286.2 37.5 302.2 33.4 302.2 44 302.2 49.3 297.6 52.5 291 52.5 284.2 52.5 279.6 49.3 279 44Z"/>
+<path d="M308.5 18H315V25H322V30.5H315V42.7C315 45.4 316.1 46.4 318.9 46.4H322V52H317.5C311.5 52 308.5 49.2 308.5 43.4V30.5H304V25H308.5Z"/>
+</g>
+</svg>
 </div>
-
-<div id="app-view" class="shell hidden">
-  <aside class="sidebar">
-    <div class="brand"><svg class="brand-lockup" viewBox="0 0 330 64" role="img" aria-label="Bloodfrost"><path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/><path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/><path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/><path fill="#eef2f8" fill-opacity=".6" d="M39 26H51.2L47 36Z"/><g fill="#eef2f8" fill-rule="evenodd"><path d="M70 16H85.5C93 16 97 19.6 97 25.3 97 29.2 94.8 31.9 91.6 33.1 96 34.2 98.5 37.3 98.5 41.8 98.5 48.2 93.7 52 86.3 52H70ZM76.8 21.7V31H85C88.4 31 90.1 29.3 90.1 26.3S88.3 21.7 84.8 21.7ZM76.8 36.4V46.3H85.8C89.5 46.3 91.5 44.5 91.5 41.4S89.4 36.4 85.7 36.4Z"/><path d="M103 14H109.5V52H103Z"/><path transform="translate(114 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path transform="translate(145.5 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path d="M199 14H205.5V52H199.2V48.3C197.2 51 194.1 52.5 190 52.5 182.5 52.5 177 46.6 177 38.5S182.5 24.5 190 24.5C194 24.5 197 26 199 28.5ZM191.3 30.3C186.8 30.3 183.6 33.6 183.6 38.5S186.8 46.7 191.3 46.7 199.1 43.4 199.1 38.5 195.8 30.3 191.3 30.3Z"/><path d="M213.5 52V30.5H209V25H213.5V23.4C213.5 17.2 217 14 223.2 14H227.5V19.6H224.1C221.3 19.6 220 20.9 220 23.5V25H227V30.5H220V52Z"/><path d="M231 25H237.3V29.9C238.9 26.5 241.9 24.7 245.6 24.7H247V31.3H245C240.2 31.3 237.5 34 237.5 39.2V52H231Z"/><path transform="translate(248 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path d="M279 44H285.4C285.9 46.3 288 47.5 291.2 47.5 293.9 47.5 295.7 46.5 295.7 44.6 295.7 39.3 279.8 43.6 279.8 32.9 279.8 27.9 284.1 24.5 290.6 24.5 297 24.5 301.3 27.8 301.8 33H295.5C295.1 30.8 293.3 29.5 290.5 29.5 287.8 29.5 286.2 30.6 286.2 32.4 286.2 37.5 302.2 33.4 302.2 44 302.2 49.3 297.6 52.5 291 52.5 284.2 52.5 279.6 49.3 279 44Z"/><path d="M308.5 18H315V25H322V30.5H315V42.7C315 45.4 316.1 46.4 318.9 46.4H322V52H317.5C311.5 52 308.5 49.2 308.5 43.4V30.5H304V25H308.5Z"/></g></svg></div>
-    <nav class="nav" aria-label="Primary navigation">
-      <button data-tab="overview" class="active" type="button" aria-current="page">Overview</button>
-      <div class="nav-group">Gateway</div>
-      <button data-tab="keys" type="button">Virtual Keys</button>
-      <div class="nav-group">Access</div>
-      <button data-tab="teams" type="button">Teams &amp; Models</button>
-      <button data-tab="users" id="nav-users" type="button">Users</button>
-      <div class="nav-group">Observability</div>
-      <button data-tab="usage" type="button">Usage &amp; Budgets</button>
-      <button data-tab="audit" id="nav-audit" type="button">Audit Logs</button>
-    </nav>
-    <div class="sidebar-foot">
-      <div class="user-pill">
-        <div id="me-avatar" class="user-avatar" aria-hidden="true">-</div>
-        <div class="user-meta">
-          <strong id="me-email">-</strong>
-          <span id="me-role">-</span>
-        </div>
-      </div>
-      <button id="logout-btn" class="btn full sm" type="button">Sign out</button>
-    </div>
-  </aside>
-
-  <main id="main-content" class="main">
-    <div class="main-inner">
-      <div class="topbar">
-        <div>
-          <h1 id="page-title" tabindex="-1">Overview</h1>
-          <p id="page-desc" class="page-desc">Gateway health, advertised models, and quick verification.</p>
-        </div>
-        <div class="status-group">
-          <span id="sync-time" class="sync-time"></span>
-          <span id="health-badge" class="badge">Checking...</span>
-          <button id="refresh-btn" class="btn sm" type="button">Refresh</button>
-        </div>
-      </div>
-
-      <div id="inline-alert" class="alert hidden" role="alert"></div>
-
-      <div id="new-key-banner" class="secret-banner hidden" role="region" aria-label="Created virtual key">
-        <div>
-          <strong>New virtual key created — copy now, shown once:</strong>
-          <div id="new-key-value" class="mono"></div>
-          <div id="copy-fallback" class="copy-fallback hidden">
-            <p id="copy-fallback-msg">Text selected. Press &#8984;C or Ctrl+C, or use your device's Copy action.</p>
-            <textarea id="copy-fallback-input" readonly aria-label="Copyable text"></textarea>
-          </div>
-        </div>
-        <div class="chips">
-          <button id="copy-key-btn" class="btn primary sm" type="button">Copy key</button>
-          <button id="dismiss-key-btn" class="btn sm" type="button">Dismiss</button>
-        </div>
-      </div>
-
-      <section id="tab-overview" aria-labelledby="page-title">
-        <div class="kpis">
-          <div class="kpi"><span>Configured Models</span><strong id="kpi-models">0</strong></div>
-          <div class="kpi"><span>Active Virtual Keys</span><strong id="kpi-keys">0</strong></div>
-          <div class="kpi"><span>Teams</span><strong id="kpi-teams">0</strong></div>
-          <div class="kpi"><span id="kpi-reqs-label">Total Requests</span><strong id="kpi-reqs">0</strong></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Exposed Models</h2><span class="badge blue mono">GET /v1/models</span></div>
-          <div id="overview-models" class="chips"></div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h2>Quick Test Snippet</h2>
-            <div class="chips">
-              <label for="snippet-team" class="sr-only">Team for test snippet</label>
-              <select id="snippet-team" class="hidden" style="width:auto;min-height:32px;padding:4px 10px;font-size:.8rem;"></select>
-              <button id="copy-curl-btn" class="btn sm" type="button">Copy curl</button>
-            </div>
-          </div>
-          <pre id="curl-snippet" class="code-box"></pre>
-          <div id="curl-fallback" class="copy-fallback hidden">
-            <p>Text selected. Press &#8984;C or Ctrl+C, or use your device's Copy action.</p>
-            <textarea id="curl-fallback-input" readonly aria-label="Copyable curl command"></textarea>
-          </div>
-        </div>
-      </section>
-
-      <section id="tab-keys" class="hidden" aria-labelledby="page-title">
-        <div class="card">
-          <div class="card-head"><h2>Virtual Keys</h2></div>
-          <div class="table-wrap">
-            <table aria-label="Virtual keys">
-              <thead>
-                <tr>
-                  <th scope="col">ID</th>
-                  <th scope="col">Name</th>
-                  <th scope="col">Team</th>
-                  <th scope="col" class="numeric">Requests</th>
-                  <th scope="col">Budget</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Action</th>
-                </tr>
-              </thead>
-              <tbody id="keys-body"></tbody>
-            </table>
-          </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Issue Virtual Key</h2></div>
-          <div id="key-prereq" class="empty-box hidden"></div>
-          <form id="key-form" class="form-row">
-            <div class="field"><label for="key-team">Team</label><select id="key-team" required></select></div>
-            <div class="field"><label for="key-name">Key Name</label><input id="key-name" placeholder="fx-macbook" required></div>
-            <div class="field">
-              <label for="key-max-req">Request Limit</label>
-              <input id="key-max-req" type="number" min="1" step="1" placeholder="1000" disabled>
-              <label class="check-row"><input id="key-unlimited" type="checkbox" checked> Unlimited requests</label>
-            </div>
-            <div class="field form-action"><button id="key-submit" class="btn primary full" type="submit">Create Key</button></div>
-          </form>
-        </div>
-      </section>
-
-      <section id="tab-teams" class="hidden" aria-labelledby="page-title">
-        <div class="card">
-          <div class="card-head"><h2>Teams</h2></div>
-          <div class="table-wrap">
-            <table aria-label="Teams">
-              <thead>
-                <tr>
-                  <th scope="col">ID</th>
-                  <th scope="col">Name</th>
-                  <th scope="col">Allowed Models</th>
-                </tr>
-              </thead>
-              <tbody id="teams-body"></tbody>
-            </table>
-          </div>
-        </div>
-        <div class="card" id="create-team-card">
-          <div class="card-head"><h2>Create Team</h2></div>
-          <form id="team-form">
-            <div class="form-row">
-              <div class="field"><label for="team-name">Team Name</label><input id="team-name" placeholder="engineering" required></div>
-              <div class="field">
-                <label for="team-models">Allowed Models (comma separated)</label>
-                <input id="team-models" placeholder="Select models below or type aliases">
-                <div id="team-models-warn" class="field-warn hidden"></div>
-              </div>
-              <div class="field form-action"><button id="team-submit" class="btn primary full" type="submit">Create Team</button></div>
-            </div>
-            <div id="model-picker" class="chips" role="group" aria-label="Configured models"></div>
-          </form>
-        </div>
-        <div class="card" id="add-member-card">
-          <div class="card-head"><h2>Add or Update Team Member</h2></div>
-          <div id="member-prereq" class="empty-box hidden"></div>
-          <form id="member-form" class="form-row">
-            <div class="field"><label for="member-team">Team</label><select id="member-team" required></select></div>
-            <div class="field"><label for="member-user">User</label><select id="member-user" required></select></div>
-            <div class="field"><label for="member-role">Role</label><select id="member-role"><option value="member">member</option><option value="admin">admin</option></select></div>
-            <div class="field form-action"><button id="member-submit" class="btn primary full" type="submit">Save Membership</button></div>
-          </form>
-        </div>
-      </section>
-
-      <section id="tab-users" class="hidden" aria-labelledby="page-title">
-        <div class="card">
-          <div class="card-head"><h2>Users</h2></div>
-          <div class="table-wrap">
-            <table aria-label="Users">
-              <thead>
-                <tr>
-                  <th scope="col">ID</th>
-                  <th scope="col">Email</th>
-                  <th scope="col">Role</th>
-                </tr>
-              </thead>
-              <tbody id="users-body"></tbody>
-            </table>
-          </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Create User</h2></div>
-          <form id="user-form" class="form-row">
-            <div class="field"><label for="new-user-email">Email</label><input id="new-user-email" type="email" autocomplete="off" placeholder="alice@local" required></div>
-            <div class="field"><label for="new-user-pass">Password</label><input id="new-user-pass" type="password" autocomplete="new-password" required></div>
-            <div class="field"><label for="new-user-role">Role</label><select id="new-user-role"><option value="member">member</option><option value="admin">admin</option></select></div>
-            <div class="field form-action"><button id="user-submit" class="btn primary full" type="submit">Create User</button></div>
-          </form>
-        </div>
-      </section>
-
-      <section id="tab-usage" class="hidden" aria-labelledby="page-title">
-        <div class="card">
-          <div class="card-head"><h2>Key Usage &amp; Request Budgets</h2></div>
-          <div class="table-wrap">
-            <table aria-label="Key usage and request budgets">
-              <thead>
-                <tr>
-                  <th scope="col">Key</th>
-                  <th scope="col">Team</th>
-                  <th scope="col" class="numeric">Requests</th>
-                  <th scope="col" class="numeric">Limit</th>
-                  <th scope="col">Budget Status</th>
-                  <th scope="col" class="numeric">Utilization</th>
-                </tr>
-              </thead>
-              <tbody id="usage-body"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <section id="tab-audit" class="hidden" aria-labelledby="page-title">
-        <div class="card">
-          <div class="card-head"><h2>Audit History</h2></div>
-          <div class="table-wrap">
-            <table aria-label="Audit history">
-              <thead>
-                <tr>
-                  <th scope="col">Actor</th>
-                  <th scope="col">Action</th>
-                  <th scope="col">Target</th>
-                  <th scope="col">Detail</th>
-                </tr>
-              </thead>
-              <tbody id="audit-body"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-    </div>
-  </main>
+<nav aria-label="Console sections">
+<div class="nav-group"><h2>Overview</h2><a class="nav-link" href='#overview' data-view="overview" aria-current="page">Overview</a></div>
+<div class="nav-group"><h2>Gateway</h2><a class="nav-link" href='#providers' data-view="providers">Providers & Routing</a><a class="nav-link" href='#keys' data-view="keys">Virtual Keys</a></div>
+<div class="nav-group"><h2>Access</h2><a class="nav-link" href='#teams' data-view="teams">Teams & Models</a><a class="nav-link" href='#users' data-view="users">Users</a></div>
+<div class="nav-group"><h2>Observability</h2><a class="nav-link" href='#usage' data-view="usage">Usage & Budgets</a><a class="nav-link" href='#logs' data-view="logs">Request Logs</a><a class="nav-link" href='#audit' data-view="audit">Audit Logs</a></div>
+</nav>
+<div class="account-footer">
+<h2>Account</h2>
+<p id="account-email">Not signed in</p>
+<button id="change-password-button" type="button">Change Password</button>
+<button id="sign-out-button" type="button">Sign Out</button>
 </div>
-
-<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
-  <h2 id="confirm-title">Confirm action</h2>
-  <p id="confirm-message"></p>
-  <div id="confirm-meta" class="dialog-meta hidden"></div>
-  <div class="dialog-actions">
-    <button id="confirm-cancel" class="btn" type="button">Cancel</button>
-    <button id="confirm-ok" class="btn danger" type="button">Confirm</button>
-  </div>
+</aside>
+<main id="main-content" tabindex="-1">
+<header class="topbar">
+<div><p class="eyebrow">Bloodfrost</p><h1 id="page-title">Overview</h1></div>
+<p id="status" role="status" aria-live="polite">Sign in to manage the gateway.</p>
+</header>
+<section id="auth-view" class="panel auth-panel" aria-labelledby="auth-title">
+<h2 id="auth-title">Sign In</h2>
+<div class="tabs" role="tablist" aria-label="Authentication options">
+<button id="login-tab" type="button" role="tab" aria-selected="true" aria-controls="login-panel" data-auth-tab="login">Sign In</button>
+<button id="bootstrap-tab" type="button" role="tab" aria-selected="false" aria-controls="bootstrap-panel" data-auth-tab="bootstrap">First-run setup</button>
+</div>
+<div id="login-panel" role="tabpanel" aria-labelledby="login-tab">
+<form id="login-form">
+<label for="email">Email <input id="email" name="email" type="email" autocomplete="username" required></label>
+<label for="password">Password <input id="password" name="password" type="password" autocomplete="current-password" required></label>
+<div class="form-actions"><button class="primary" type="submit">Log in</button></div>
+</form>
+</div>
+<div id="bootstrap-panel" role="tabpanel" aria-labelledby="bootstrap-tab" hidden>
+<p class="muted">Create the first administrator account. This is available only before setup is complete.</p>
+<form id="bootstrap-form">
+<label for="bootstrap-email">Email <input id="bootstrap-email" type="email" autocomplete="username" required></label>
+<label for="bootstrap-password">Password <input id="bootstrap-password" type="password" autocomplete="new-password" minlength="12" required></label>
+<div class="form-actions"><button class="primary" type="submit">Create administrator</button></div>
+</form>
+</div>
+</section>
+<div id="app-view" hidden>
+<section id="secret-banner" class="panel secret-banner" role="status" aria-live="polite" hidden>
+<strong>One-time secret</strong>
+<p>Copy this key now. It will not be shown again.</p>
+<code id="secret-text"></code>
+<div class="form-actions"><button id="copy-secret" type="button">Copy secret</button><button id="dismiss-secret" type="button">Dismiss</button></div>
+</section>
+<section id="view-overview" class="view" aria-labelledby="overview-heading">
+<div class="section-heading"><h2 id="overview-heading">Overview</h2><button id="refresh-overview" type="button">Refresh overview</button></div>
+<div class="kpis">
+<div class="card kpi"><span>Users</span><strong id="kpi-users">—</strong></div>
+<div class="card kpi"><span>Teams</span><strong id="kpi-teams">—</strong></div>
+<div class="card kpi"><span>Virtual keys</span><strong id="kpi-keys">—</strong></div>
+<div class="card kpi"><span>Requests</span><strong id="kpi-requests">—</strong></div>
+</div>
+<div class="panel"><h3>Gateway health</h3><p id="overview-summary" class="muted">Load the overview to inspect access and budget usage.</p></div>
+<details class="panel"><summary>Response inspector</summary><pre id="output">No response yet.</pre></details>
+</section>
+<section id="view-providers" class="view panel" aria-labelledby="providers-heading" hidden>
+<div class="section-heading"><h2 id="providers-heading">Providers & Routing</h2><button id="load-providers" type="button">Refresh</button></div>
+<div class="table-wrap"><table><caption>Upstream providers</caption><thead><tr><th scope="col">Provider</th><th scope="col">Upstream</th></tr></thead><tbody id="providers-body"></tbody></table></div>
+<div class="table-wrap"><table><caption>Model routes and failover targets</caption><thead><tr><th scope="col">Public model</th><th scope="col">Upstream failover</th><th scope="col">Upstream model</th><th scope="col">Routing</th></tr></thead><tbody id="routes-body"></tbody></table></div>
+</section>
+<section id="view-keys" class="view" aria-labelledby="keys-heading" hidden>
+<div class="section-heading"><h2 id="keys-heading">Virtual Keys</h2><button id="load-keys" type="button">Refresh keys</button></div>
+<div class="panel"><h3>Create virtual key</h3><form id="key-form">
+<div class="form-grid">
+<label for="key-team">Team ID <input id="key-team" type="number" min="1" step="1" required></label>
+<label for="key-name">Name <input id="key-name" required></label>
+<label for="key-max-requests">Max requests <input id="key-max-requests" type="number" min="0" step="1" value="0" required></label>
+<label for="key-max-tokens">Max tokens <input id="key-max-tokens" type="number" min="0" step="1" value="0" required></label>
+<label for="key-rpm-limit">RPM limit <input id="key-rpm-limit" type="number" min="0" step="1" value="0" required></label>
+</div><div class="form-actions"><button class="primary" type="submit">Create key</button></div>
+</form></div>
+<div class="panel"><div class="table-wrap"><table><caption>Virtual key budgets and actions</caption><thead><tr><th scope="col">ID</th><th scope="col">Team</th><th scope="col">Name</th><th scope="col" class="numeric">Requests</th><th scope="col" class="numeric">Tokens</th><th scope="col" class="numeric">RPM</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead><tbody id="keys-body"></tbody></table></div></div>
+</section>
+<section id="view-teams" class="view" aria-labelledby="teams-heading" hidden>
+<div class="section-heading"><h2 id="teams-heading">Teams & Models</h2><button id="load-teams" type="button">Refresh teams</button></div>
+<div class="panel"><h3>Create team</h3><form id="team-form">
+<label for="team-name">Name <input id="team-name" required></label>
+<span id="model-help" class="muted">Toggle models from /v1/models</span>
+<div id="model-chips" class="chips" aria-label="Allowed models" aria-describedby="model-help"></div>
+<div class="form-actions"><button class="primary" type="submit">Create team</button></div>
+</form></div>
+<div class="panel"><h3>Add member</h3><form id="member-form"><div class="form-grid">
+<label for="member-team">Team <select id="member-team" required></select></label>
+<label for="member-user">User <select id="member-user" required></select></label>
+<label for="member-role">Role <select id="member-role"><option value="member">member</option><option value="admin">admin</option></select></label>
+</div><div class="form-actions"><button class="primary" type="submit">Add member</button></div></form></div>
+<div class="panel"><div class="table-wrap"><table><caption>Teams and allowed models</caption><thead><tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">Allowed models</th><th scope="col" class="numeric">Members</th></tr></thead><tbody id="teams-body"></tbody></table></div></div>
+</section>
+<section id="view-users" class="view" aria-labelledby="users-heading" hidden>
+<div class="section-heading"><h2 id="users-heading">Users</h2><button id="load-users" type="button">Refresh users</button></div>
+<div class="panel"><h3>Create user</h3><form id="user-form"><div class="form-grid">
+<label for="user-email">Email <input id="user-email" type="email" required></label>
+<label for="user-password">Password <input id="user-password" type="password" autocomplete="new-password" minlength="12" required></label>
+<label for="user-role">Role <select id="user-role"><option value="member">member</option><option value="admin">admin</option></select></label>
+</div><div class="form-actions"><button class="primary" type="submit">Create user</button></div></form></div>
+<div class="panel"><div class="table-wrap"><table><caption>Users and access status</caption><thead><tr><th scope="col">ID</th><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead><tbody id="users-body"></tbody></table></div></div>
+</section>
+<section id="view-usage" class="view" aria-labelledby="usage-heading" hidden>
+<div class="section-heading"><h2 id="usage-heading">Usage & Budgets</h2><button id="load-usage" type="button">Refresh usage</button></div>
+<div class="kpis"><div class="card kpi"><span>Requests</span><strong id="usage-requests">—</strong></div><div class="card kpi"><span>Total tokens</span><strong id="usage-tokens">—</strong></div><div class="card kpi"><span>Active budgets</span><strong id="usage-budgets">—</strong></div></div>
+<div class="panel"><div class="table-wrap"><table><caption>Key usage and budget limits</caption><thead><tr><th scope="col">Key</th><th scope="col">Team</th><th scope="col" class="numeric">Requests</th><th scope="col" class="numeric">Max requests</th><th scope="col" class="numeric">Tokens</th><th scope="col" class="numeric">Max tokens</th><th scope="col" class="numeric">RPM limit</th></tr></thead><tbody id="usage-body"></tbody></table></div></div>
+</section>
+<section id="view-logs" class="view panel" aria-labelledby="logs-heading" hidden>
+<div class="section-heading"><h2 id="logs-heading">Request Logs</h2><button id="load-logs" type="button">Refresh logs</button></div>
+<div class="table-wrap"><table><caption>Recent gateway requests</caption><thead><tr><th scope="col">ID</th><th scope="col">Key</th><th scope="col">Team</th><th scope="col">Model</th><th scope="col" class="numeric">Status</th><th scope="col" class="numeric">Prompt</th><th scope="col" class="numeric">Completion</th><th scope="col" class="numeric">Total</th><th scope="col" class="numeric">Timestamp</th></tr></thead><tbody id="logs-body"></tbody></table></div>
+</section>
+<section id="view-audit" class="view panel" aria-labelledby="audit-heading" hidden>
+<div class="section-heading"><h2 id="audit-heading">Audit Logs</h2><button id="load-audit" type="button">Refresh audit</button></div>
+<div class="table-wrap"><table><caption>Administrative actions</caption><thead><tr><th scope="col">ID</th><th scope="col">Actor</th><th scope="col">Action</th><th scope="col">Target</th><th scope="col">Detail</th></tr></thead><tbody id="audit-body"></tbody></table></div>
+</section>
+<section id="view-password" class="view panel" aria-labelledby="password-heading" hidden>
+<h2 id="password-heading">Change Password</h2>
+<form id="password-form">
+<label for="current-password">Current password <input id="current-password" type="password" autocomplete="current-password" required></label>
+<label for="new-password">New password <input id="new-password" type="password" autocomplete="new-password" minlength="12" required></label>
+<label for="confirm-password">Confirm new password <input id="confirm-password" type="password" autocomplete="new-password" minlength="12" required></label>
+<div class="form-actions"><button class="primary" type="submit">Change Password</button></div>
+</form>
+</section>
+</div>
+</main>
+</div>
+<dialog id="confirm-dialog">
+<form id="confirm-form">
+<h2 id="confirm-title">Confirm action</h2>
+<p id="confirm-message"></p>
+<div class="form-actions"><button id="confirm-cancel" type="button">Cancel</button><button id="confirm-accept" class="primary" type="submit">Confirm</button></div>
+</form>
 </dialog>
-
-<div id="toast" class="hidden" role="status" aria-live="polite"></div>
-
 <script>
-const $ = id => document.getElementById(id);
-const numFmt = new Intl.NumberFormat();
-let token = sessionStorage.getItem("blood_gw_token") || "";
-let authMode = "login";
-let activeTab = "overview";
-let sessionGen = 0;
-let lastSyncAt = null;
-let toastTimer = null;
-let confirmOp = null;
-let lastTrigger = null;
-
-function freshState() {
-  return { me: null, models: [], teams: [], users: [], keys: [], usage: [], audit: [] };
-}
-let state = freshState();
-
-const TABS = {
-  overview: { title: "Overview", desc: "Gateway health, advertised models, and quick verification." },
-  keys: { title: "Virtual Keys", desc: "Issue, monitor, and revoke team-scoped vk_blood_ keys." },
-  teams: { title: "Teams & Models", desc: "Control team memberships and per-team model allowlists." },
-  users: { title: "Users", desc: "Create and review administrator and member accounts." },
-  usage: { title: "Usage & Budgets", desc: "Track request volume and budget headroom per key." },
-  audit: { title: "Audit Logs", desc: "Durable history of administrative changes." }
+const TOKEN_KEY = "bloodfrost_admin_token";
+const byId = id => document.getElementById(id);
+const make = (tag, value, className) => {
+    const node = document.createElement(tag);
+    if (value !== undefined && value !== null) node.textContent = String(value);
+    if (className) node.className = className;
+    return node;
 };
+const clear = node => { while (node.firstChild) node.removeChild(node.firstChild); };
+const text = value => value === undefined || value === null ? "" : String(value);
+const rowsOf = (data, key) => Array.isArray(data) ? data : data && Array.isArray(data[key]) ? data[key] : data && Array.isArray(data.data) ? data.data : [];
+let token = sessionStorage.getItem(TOKEN_KEY) || "";
+let currentUser = null;
+let sessionGeneration = 0;
+let availableModels = [];
+let selectedModels = new Set();
+const inFlight = new Set();
+let confirmationResolve = null;
+byId("confirm-dialog").setAttribute("aria-labelledby", "confirm-title");
+byId("confirm-dialog").setAttribute("aria-describedby", "confirm-message");
+// ID routes: PUT /api/users/{id}/status, POST /api/virtual-keys/{id}/rotate, DELETE /api/virtual-keys/{id}.
+const USER_STATUS_PATH = "/api/users/{id}/status";
+const TEAM_MEMBER_PATH = "/api/teams/{id}/members";
+const KEY_ROTATE_PATH = "/api/virtual-keys/{id}/rotate";
+const KEY_PATH = "/api/virtual-keys/{id}";
 
-function el(tag, cls, text) {
-  const node = document.createElement(tag);
-  if (cls) node.className = cls;
-  if (text !== undefined) node.textContent = String(text);
-  return node;
+function show(value) {
+    byId("output").textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
-function toast(msg, isErr) {
-  const node = $("toast");
-  node.textContent = msg;
-  node.className = isErr ? "error" : "";
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => node.classList.add("hidden"), 3500);
+function note(message, isError) {
+    byId("status").textContent = message;
+    byId("status").className = isError ? "error" : "";
 }
 
-function showInlineAlert(msg, isInfo) {
-  const box = $("inline-alert");
-  box.textContent = "";
-  if (!msg) {
-    box.classList.add("hidden");
-    return;
-  }
-  box.className = isInfo ? "alert info" : "alert";
-  box.appendChild(el("span", "", msg));
-  const closeBtn = el("button", "btn sm", "Dismiss");
-  closeBtn.type = "button";
-  closeBtn.onclick = () => box.classList.add("hidden");
-  box.appendChild(closeBtn);
+function errorMessage(error) {
+    if (error && error.data && error.data.error && error.data.error.message) return error.data.error.message;
+    return error && error.message ? error.message : String(error);
 }
 
-function showAuthAlert(msg, offerLogin) {
-  const box = $("auth-alert");
-  box.textContent = "";
-  if (!msg) {
-    box.classList.add("hidden");
-    return;
-  }
-  box.className = "alert";
-  box.appendChild(el("span", "", msg));
-  if (offerLogin) {
-    const b = el("button", "btn sm", "Switch to Sign in");
-    b.type = "button";
-    b.onclick = () => { setAuthMode("login"); showAuthAlert(""); };
-    box.appendChild(b);
-  }
+function showAuthTab(name) {
+    const login = name !== "bootstrap";
+    byId("login-panel").hidden = !login;
+    byId("bootstrap-panel").hidden = login;
+    byId("login-tab").setAttribute("aria-selected", login ? "true" : "false");
+    byId("bootstrap-tab").setAttribute("aria-selected", login ? "false" : "true");
 }
 
-async function api(path, opts) {
-  const cfg = Object.assign({ method: "GET" }, opts || {});
-  cfg.headers = Object.assign({}, cfg.headers || {});
-  if (token) cfg.headers.Authorization = "Bearer " + token;
-  if (cfg.body !== undefined) {
-    cfg.headers["Content-Type"] = "application/json";
-    cfg.body = JSON.stringify(cfg.body);
-  }
-  let res;
-  try {
-    res = await fetch(path, cfg);
-  } catch (_) {
-    throw Object.assign(new Error("Could not reach the gateway."), { status: 0, type: "network_error" });
-  }
-  const raw = await res.text();
-  let data = null;
-  try { data = JSON.parse(raw); } catch (_) { data = raw; }
-  if (!res.ok) {
-    const msg = data && data.error && data.error.message ? data.error.message : ("HTTP " + res.status);
-    throw Object.assign(new Error(msg), {
-      status: res.status,
-      type: data && data.error ? data.error.type : undefined
+function resetSessionUI() {
+    sessionGeneration += 1;
+    inFlight.forEach(controller => controller.abort());
+    inFlight.clear();
+    token = "";
+    currentUser = null;
+    availableModels = [];
+    selectedModels.clear();
+    sessionStorage.removeItem(TOKEN_KEY);
+    ["login-form", "bootstrap-form", "user-form", "team-form", "member-form", "key-form", "password-form"].forEach(id => {
+        const form = byId(id);
+        if (form) form.reset();
     });
-  }
-  return data;
+    document.querySelectorAll('input[type="password"]').forEach(input => { input.value = ""; });
+    document.querySelectorAll("tbody").forEach(clear);
+    byId("secret-text").textContent = "";
+    byId("secret-banner").hidden = true;
+    byId("output").textContent = "No response yet.";
+    byId("account-email").textContent = "Not signed in";
+    byId("app-view").hidden = true;
+    byId("auth-view").hidden = false;
+    showAuthTab("login");
+    note("Signed out. Sign in to continue.", false);
 }
 
-async function withPending(btn, pendingText, fn) {
-  if (!btn || btn.disabled) return;
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.setAttribute("aria-busy", "true");
-  if (pendingText) btn.textContent = pendingText;
-  try {
-    return await fn();
-  } finally {
-    btn.disabled = false;
-    btn.removeAttribute("aria-busy");
-    btn.textContent = orig;
-  }
-}
-
-async function copyText(text, btn, fallbackBox, fallbackInput, okLabel) {
-  if (!text) return;
-  fallbackBox.classList.add("hidden");
-  const markCopied = () => {
-    toast(okLabel || "Copied");
-    if (btn) {
-      const prev = btn.textContent;
-      btn.textContent = "Copied";
-      setTimeout(() => { if (btn.textContent === "Copied") btn.textContent = prev; }, 1800);
-    }
-  };
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+async function api(path, options) {
+    const opts = Object.assign({}, options || {});
+    const controller = new AbortController();
+    const generation = sessionGeneration;
+    opts.signal = controller.signal;
+    opts.headers = Object.assign({}, opts.headers || {});
+    if (token && path !== "/api/auth/login" && path !== "/api/auth/bootstrap") opts.headers.Authorization = "Bearer " + token;
+    if (opts.body) opts.headers["Content-Type"] = "application/json";
+    inFlight.add(controller);
     try {
-      await navigator.clipboard.writeText(text);
-      markCopied();
-      return;
-    } catch (_) {}
-  }
-  fallbackInput.value = text;
-  fallbackBox.classList.remove("hidden");
-  fallbackInput.focus();
-  fallbackInput.select();
-  let legacyOk = false;
-  try { legacyOk = document.execCommand && document.execCommand("copy"); } catch (_) {}
-  if (legacyOk) {
-    fallbackBox.classList.add("hidden");
-    markCopied();
-  }
-}
-
-function clearSecretBanner() {
-  $("new-key-value").textContent = "";
-  $("copy-fallback-input").value = "";
-  $("copy-fallback").classList.add("hidden");
-  $("new-key-banner").classList.add("hidden");
-}
-
-function selectTab(tab, moveFocus) {
-  const isAdmin = state.me && state.me.role === "admin";
-  if (!TABS[tab] || (!isAdmin && (tab === "users" || tab === "audit"))) tab = "overview";
-  activeTab = tab;
-  document.querySelectorAll(".nav button").forEach(b => {
-    const active = b.dataset.tab === tab;
-    b.classList.toggle("active", active);
-    if (active) b.setAttribute("aria-current", "page");
-    else b.removeAttribute("aria-current");
-  });
-  Object.keys(TABS).forEach(k => $("tab-" + k).classList.toggle("hidden", k !== tab));
-  $("page-title").textContent = TABS[tab].title;
-  $("page-desc").textContent = TABS[tab].desc;
-  document.title = TABS[tab].title + " · Bloodfrost";
-  if (window.location.hash !== "#" + tab) {
-    try { history.replaceState(null, "", "#" + tab); } catch (_) {}
-  }
-  if (moveFocus) $("page-title").focus();
-}
-
-function setAuthMode(mode) {
-  authMode = mode;
-  $("mode-login").classList.toggle("active", mode === "login");
-  $("mode-login").setAttribute("aria-pressed", mode === "login" ? "true" : "false");
-  $("mode-boot").classList.toggle("active", mode === "boot");
-  $("mode-boot").setAttribute("aria-pressed", mode === "boot" ? "true" : "false");
-  $("password").setAttribute("autocomplete", mode === "boot" ? "new-password" : "current-password");
-  $("auth-submit").textContent = mode === "login" ? "Sign in" : "Bootstrap first admin";
-}
-
-function resetSessionUI(keepAuthError) {
-  sessionGen += 1;
-  token = "";
-  sessionStorage.removeItem("blood_gw_token");
-  state = freshState();
-  lastSyncAt = null;
-  clearSecretBanner();
-  showInlineAlert("");
-  if (!keepAuthError) showAuthAlert("");
-  ["login-form", "key-form", "team-form", "member-form", "user-form"].forEach(id => {
-    const f = $(id);
-    if (f) f.reset();
-  });
-  $("key-unlimited").checked = true;
-  $("key-max-req").disabled = true;
-  $("curl-fallback").classList.add("hidden");
-  $("curl-fallback-input").value = "";
-  ["keys-body", "teams-body", "users-body", "usage-body", "audit-body", "overview-models", "model-picker"].forEach(id => {
-    const n = $(id);
-    if (n) n.textContent = "";
-  });
-  $("curl-snippet").textContent = "";
-  $("sync-time").textContent = "";
-  $("health-badge").textContent = "Checking...";
-  $("health-badge").className = "badge";
-  const dlg = $("confirm-dialog");
-  if (dlg.open) dlg.close();
-  confirmOp = null;
-  setAuthMode("login");
-  selectTab("overview", false);
-  $("app-view").classList.add("hidden");
-  $("auth-view").classList.remove("hidden");
-}
-
-function openConfirm(opts) {
-  lastTrigger = document.activeElement;
-  confirmOp = opts.onConfirm;
-  $("confirm-title").textContent = opts.title;
-  $("confirm-message").textContent = opts.message;
-  const meta = $("confirm-meta");
-  if (opts.meta) {
-    meta.textContent = opts.meta;
-    meta.classList.remove("hidden");
-  } else {
-    meta.textContent = "";
-    meta.classList.add("hidden");
-  }
-  const okBtn = $("confirm-ok");
-  okBtn.textContent = opts.confirmLabel || "Confirm";
-  okBtn.dataset.pendingLabel = opts.pendingLabel || "Working...";
-  const dlg = $("confirm-dialog");
-  dlg.showModal();
-  $("confirm-cancel").focus();
-}
-
-$("confirm-cancel").onclick = () => $("confirm-dialog").close();
-$("confirm-dialog").addEventListener("close", () => {
-  confirmOp = null;
-  if (lastTrigger && typeof lastTrigger.focus === "function" && document.contains(lastTrigger)) {
-    lastTrigger.focus();
-  }
-});
-$("confirm-ok").onclick = async () => {
-  if (!confirmOp) return;
-  const fn = confirmOp;
-  const cancelBtn = $("confirm-cancel");
-  cancelBtn.disabled = true;
-  try {
-    await withPending($("confirm-ok"), $("confirm-ok").dataset.pendingLabel, async () => {
-      await fn();
-      $("confirm-dialog").close();
-    });
-  } finally {
-    cancelBtn.disabled = false;
-  }
-};
-
-function teamName(id) {
-  const t = state.teams.find(x => x.id === id);
-  return t ? t.name : ("#" + id);
-}
-
-function keyName(id) {
-  const k = state.keys.find(x => x.id === id);
-  return k ? (k.name + " (#" + id + ")") : ("#" + id);
-}
-
-function budgetInfo(u) {
-  if (!u) return { label: "Unknown", tone: "", pct: null };
-  const reqs = u.requests || 0;
-  const max = u.max_requests || 0;
-  if (max <= 0) return { label: "Unlimited", tone: "blue", pct: null };
-  const pct = Math.round((reqs / max) * 100);
-  if (reqs >= max) return { label: "Exhausted", tone: "red", pct };
-  if (pct >= 80) return { label: "Near limit", tone: "amber", pct };
-  return { label: "Available", tone: "green", pct };
-}
-
-function parseTeamModelsInput() {
-  return $("team-models").value.split(",").map(s => s.trim()).filter(Boolean);
-}
-
-function syncModelPickerUI() {
-  const selected = parseTeamModelsInput();
-  const known = new Set(state.models);
-  document.querySelectorAll("#model-picker .chip-btn").forEach(btn => {
-    const isSel = selected.includes(btn.dataset.model);
-    btn.classList.toggle("selected", isSel);
-    btn.setAttribute("aria-pressed", isSel ? "true" : "false");
-    btn.textContent = (isSel ? "✓ " : "+ ") + btn.dataset.model;
-  });
-  const warn = $("team-models-warn");
-  const unknown = selected.filter(m => !known.has(m));
-  if (selected.length === 0) {
-    warn.textContent = "No models selected. Keys for this team cannot make requests.";
-    warn.classList.remove("hidden");
-  } else if (unknown.length > 0 && state.models.length > 0) {
-    warn.textContent = "Not currently advertised by /v1/models: " + unknown.join(", ");
-    warn.classList.remove("hidden");
-  } else {
-    warn.textContent = "";
-    warn.classList.add("hidden");
-  }
-}
-
-function renderCurlSnippet() {
-  const sel = $("snippet-team");
-  const prev = sel.value;
-  sel.textContent = "";
-  state.teams.forEach(t => {
-    const o = el("option", "", "Team: " + t.name);
-    o.value = String(t.id);
-    sel.appendChild(o);
-  });
-  if (prev && state.teams.some(t => String(t.id) === prev)) sel.value = prev;
-  sel.classList.toggle("hidden", state.teams.length <= 1);
-  const chosenTeam = state.teams.find(t => String(t.id) === sel.value) || state.teams[0] || null;
-  const teamModels = chosenTeam && Array.isArray(chosenTeam.allowed_models) ? chosenTeam.allowed_models : [];
-  const model = teamModels[0] || state.models[0] || "";
-  const base = window.location.origin;
-  if (!model) {
-    $("curl-snippet").textContent = "# Configure --models on the gateway and allow a model on your team to generate a test curl command.";
-    $("copy-curl-btn").disabled = true;
-    return;
-  }
-  $("copy-curl-btn").disabled = false;
-  $("curl-snippet").textContent =
-    "curl -sS " + base + "/v1/chat/completions \\\n" +
-    "  -H 'Authorization: Bearer vk_blood_YOUR_KEY' \\\n" +
-    "  -H 'Content-Type: application/json' \\\n" +
-    "  -d '{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'";
-}
-
-function renderAll() {
-  const isAdmin = state.me && state.me.role === "admin";
-  const meEmail = state.me ? state.me.email : "-";
-  $("me-email").textContent = meEmail;
-  $("me-role").textContent = isAdmin ? "Administrator" : "Member";
-  $("me-avatar").textContent = state.me && state.me.email ? state.me.email.slice(0, 2).toUpperCase() : "-";
-  $("nav-users").classList.toggle("hidden", !isAdmin);
-  $("nav-audit").classList.toggle("hidden", !isAdmin);
-  $("create-team-card").classList.toggle("hidden", !isAdmin);
-  $("add-member-card").classList.toggle("hidden", !isAdmin);
-  $("kpi-reqs-label").textContent = isAdmin ? "Total Requests" : "Team Requests";
-
-  if (!isAdmin && (activeTab === "users" || activeTab === "audit")) {
-    selectTab("overview", false);
-  }
-
-  const activeKeys = state.keys.filter(k => !k.revoked).length;
-  const totalReqs = state.usage.reduce((s, u) => s + (u.requests || 0), 0);
-  $("kpi-models").textContent = numFmt.format(state.models.length);
-  $("kpi-keys").textContent = numFmt.format(activeKeys);
-  $("kpi-teams").textContent = numFmt.format(state.teams.length);
-  $("kpi-reqs").textContent = numFmt.format(totalReqs);
-
-  const om = $("overview-models");
-  om.textContent = "";
-  if (!state.models.length) {
-    om.appendChild(el("span", "empty", "No models configured. Check the gateway's --models setting."));
-  } else {
-    state.models.forEach(m => om.appendChild(el("span", "badge mono", m)));
-  }
-
-  renderCurlSnippet();
-
-  const mp = $("model-picker");
-  mp.textContent = "";
-  state.models.forEach(m => {
-    const b = el("button", "chip-btn", "+ " + m);
-    b.type = "button";
-    b.dataset.model = m;
-    b.setAttribute("aria-pressed", "false");
-    b.onclick = () => {
-      const cur = parseTeamModelsInput();
-      const idx = cur.indexOf(m);
-      if (idx >= 0) cur.splice(idx, 1);
-      else cur.push(m);
-      $("team-models").value = cur.join(", ");
-      syncModelPickerUI();
-    };
-    mp.appendChild(b);
-  });
-  syncModelPickerUI();
-
-  ["key-team", "member-team"].forEach(id => {
-    const sel = $(id);
-    const prev = sel.value;
-    sel.textContent = "";
-    state.teams.forEach(t => {
-      const o = el("option", "", t.name + " (#" + t.id + ")");
-      o.value = String(t.id);
-      sel.appendChild(o);
-    });
-    if (prev && state.teams.some(t => String(t.id) === prev)) sel.value = prev;
-  });
-
-  const mu = $("member-user");
-  const prevUser = mu.value;
-  mu.textContent = "";
-  state.users.forEach(u => {
-    const o = el("option", "", u.email + " (" + u.role + ")");
-    o.value = String(u.id);
-    mu.appendChild(o);
-  });
-  if (prevUser && state.users.some(u => String(u.id) === prevUser)) mu.value = prevUser;
-
-  const keyPrereq = $("key-prereq");
-  keyPrereq.textContent = "";
-  const noTeams = state.teams.length === 0;
-  $("key-form").classList.toggle("hidden", noTeams);
-  keyPrereq.classList.toggle("hidden", !noTeams);
-  if (noTeams) {
-    if (isAdmin) {
-      keyPrereq.appendChild(el("span", "", "Create a team to issue your first virtual key."));
-      const goBtn = el("button", "btn primary sm", "Create team");
-      goBtn.type = "button";
-      goBtn.onclick = () => selectTab("teams", true);
-      keyPrereq.appendChild(goBtn);
-    } else {
-      keyPrereq.appendChild(el("span", "", "Ask an administrator to add you to a team before issuing keys."));
+        const response = await fetch(path, opts);
+        const responseText = await response.text();
+        let data = responseText;
+        try { data = JSON.parse(responseText); } catch (_) {}
+        if (!response.ok) {
+            const message = data && data.error && data.error.message ? data.error.message : "Request failed (" + response.status + ")";
+            const error = new Error(message);
+            error.status = response.status;
+            error.path = path;
+            error.data = data;
+            if (response.status === 401 && path !== "/api/auth/change-password" && generation === sessionGeneration && path !== "/api/auth/login" && path !== "/api/auth/bootstrap") resetSessionUI();
+            throw error;
+        }
+        return data;
+    } catch (error) {
+        if (error && error.status) throw error;
+        const failure = new Error(error && error.message ? error.message : "Network request failed");
+        failure.status = 0;
+        failure.path = path;
+        failure.cancelled = generation !== sessionGeneration;
+        throw failure;
+    } finally {
+        inFlight.delete(controller);
     }
-  }
+}
 
-  const memPrereq = $("member-prereq");
-  memPrereq.textContent = "";
-  const memDisabled = state.teams.length === 0 || state.users.length === 0;
-  $("member-form").classList.toggle("hidden", memDisabled);
-  memPrereq.classList.toggle("hidden", !memDisabled);
-  if (memDisabled) {
-    memPrereq.appendChild(el("span", "", state.teams.length === 0 ? "Create a team first to assign members." : "Create a user first to assign team membership."));
-  }
+function setFormPending(form, pending) {
+    form.dataset.pending = pending ? "true" : "false";
+    form.querySelectorAll('button[type="submit"], input[type="submit"]').forEach(button => {
+        button.disabled = pending;
+        if (pending) button.setAttribute("aria-busy", "true");
+        else button.removeAttribute("aria-busy");
+    });
+}
 
-  const kb = $("keys-body");
-  kb.textContent = "";
-  const usageByKey = new Map(state.usage.map(u => [u.key_id, u]));
-  if (!state.keys.length) {
-    const tr = el("tr");
-    const td = el("td", "empty", "Issue a key to authenticate your first request.");
-    td.colSpan = 7;
-    tr.appendChild(td);
-    kb.appendChild(tr);
-  }
-  state.keys.forEach(k => {
-    const u = usageByKey.get(k.id) || null;
-    const bi = budgetInfo(u);
-    const tr = el("tr");
-    tr.appendChild(el("td", "mono", "#" + k.id));
-    tr.appendChild(el("td", "", k.name));
-    tr.appendChild(el("td", "", teamName(k.team_id)));
-    tr.appendChild(el("td", "numeric", u ? numFmt.format(u.requests || 0) : "—"));
-
-    const bud = el("td");
-    const budWrap = el("div", "chips");
-    if (u && u.max_requests > 0) {
-      budWrap.appendChild(el("span", "numeric", numFmt.format(u.requests || 0) + " / " + numFmt.format(u.max_requests)));
+async function runForm(form, work) {
+    if (form.dataset.pending === "true") return;
+    setFormPending(form, true);
+    note("Working...", false);
+    try {
+        const message = await work();
+        note(message || "Done", false);
+    } catch (error) {
+        if (!error.cancelled) note(errorMessage(error), true);
+    } finally {
+        setFormPending(form, false);
     }
-    budWrap.appendChild(el("span", "badge " + bi.tone, bi.label));
-    bud.appendChild(budWrap);
-    tr.appendChild(bud);
+}
 
-    const st = el("td");
-    st.appendChild(el("span", "badge " + (k.revoked ? "red" : "green"), k.revoked ? "Revoked" : "Active"));
-    tr.appendChild(st);
+async function runButton(button, work) {
+    if (button.disabled) return;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    note("Working...", false);
+    try {
+        const message = await work();
+        note(message || "Done", false);
+    } catch (error) {
+        if (!error.cancelled) note(errorMessage(error), true);
+    } finally {
+        button.disabled = false;
+        button.removeAttribute("aria-busy");
+    }
+}
 
-    const act = el("td");
-    if (!k.revoked) {
-      const rb = el("button", "btn danger sm", "Revoke");
-      rb.type = "button";
-      rb.setAttribute("aria-label", "Revoke " + k.name);
-      rb.onclick = () => {
-        openConfirm({
-          title: "Revoke " + k.name + "?",
-          message: "Applications using this key will immediately lose access. This action cannot be undone.",
-          meta: "Key #" + k.id + " · Team: " + teamName(k.team_id),
-          confirmLabel: "Revoke key",
-          pendingLabel: "Revoking...",
-          onConfirm: async () => {
-            try {
-              await api("/api/virtual-keys/" + k.id, { method: "DELETE" });
-            } catch (err) {
-              showInlineAlert("Failed to revoke key " + k.name + ": " + err.message);
-              throw err;
-            }
-            toast("Revoked key " + k.name);
-            const ok = await refresh();
-            if (!ok) showInlineAlert("Key " + k.name + " was revoked, but refreshing the table failed.");
-          }
+async function copyText(value) {
+    const valueText = text(value);
+    if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+            await navigator.clipboard.writeText(valueText);
+            note("Copied to clipboard", false);
+            return;
+        } catch (_) {}
+    }
+    const fallback = document.createElement("textarea");
+    fallback.value = valueText;
+    fallback.readOnly = true;
+    fallback.setAttribute("aria-label", "Copy secret");
+    fallback.style.position = "fixed";
+    fallback.style.opacity = "0";
+    document.body.appendChild(fallback);
+    fallback.focus();
+    fallback.select();
+    let copied = false;
+    try { copied = document.execCommand && document.execCommand("copy"); } catch (_) {}
+    fallback.remove();
+    note(copied ? "Copied to clipboard" : "Copy unavailable; select the secret manually", !copied);
+}
+
+function secretFrom(data) {
+    if (!data || typeof data !== "object") return "";
+    const candidates = [data.key, data.token, data.secret, data.virtual_key, data.value];
+    for (const candidate of candidates) if (typeof candidate === "string" && candidate.length > 0) return candidate;
+    return data.data ? secretFrom(data.data) : "";
+}
+
+function showSecret(data) {
+    const secret = secretFrom(data);
+    if (!secret) {
+        note("Key saved, but no one-time secret was returned", true);
+        return;
+    }
+    byId("secret-text").textContent = secret;
+    byId("secret-banner").hidden = false;
+    note("Copy the one-time secret now", false);
+}
+
+function cell(row, value, numeric) {
+    const td = make("td", text(value), numeric ? "numeric" : "");
+    row.appendChild(td);
+    return td;
+}
+
+function actionButton(label, handler) {
+    const button = make("button", label);
+    button.type = "button";
+    button.addEventListener("click", () => handler(button));
+    return button;
+}
+
+function userDisabled(user) {
+    return user.disabled === true || user.status === "disabled" || user.active === false;
+}
+
+function renderMemberOptions(users) {
+    const select = byId("member-user");
+    clear(select);
+    users.forEach(user => {
+        const option = make("option", user.email);
+        option.value = String(user.id);
+        select.appendChild(option);
+    });
+}
+
+function renderUsers(users) {
+    const body = byId("users-body");
+    clear(body);
+    users.forEach(user => {
+        const row = document.createElement("tr");
+        cell(row, user.id, true);
+        cell(row, user.email);
+        cell(row, user.role);
+        const disabled = userDisabled(user);
+        cell(row, disabled ? "Disabled" : "Enabled");
+        const actions = cell(row, "");
+        actions.className = "actions";
+        actions.appendChild(actionButton(disabled ? "Enable User" : "Disable User", button => toggleUser(user, button)));
+        body.appendChild(row);
+    });
+    byId("kpi-users").textContent = String(users.length);
+    renderMemberOptions(users);
+}
+
+function renderTeams(teams) {
+    const body = byId("teams-body");
+    clear(body);
+    const teamSelect = byId("member-team");
+    clear(teamSelect);
+    teams.forEach(team => {
+        const row = document.createElement("tr");
+        cell(row, team.id, true);
+        cell(row, team.name);
+        const models = cell(row, "");
+        const chips = make("div", "", "chips");
+        (team.allowed_models || []).forEach(model => chips.appendChild(make("span", model, "chip static")));
+        models.appendChild(chips);
+        cell(row, (team.members || []).length, true);
+        body.appendChild(row);
+        const option = make("option", team.name);
+        option.value = String(team.id);
+        teamSelect.appendChild(option);
+    });
+    byId("kpi-teams").textContent = String(teams.length);
+}
+
+function renderModelChips(models) {
+    availableModels = models;
+    const wrap = byId("model-chips");
+    clear(wrap);
+    models.forEach(model => {
+        const chip = make("button", model, "chip");
+        chip.type = "button";
+        chip.setAttribute("aria-pressed", selectedModels.has(model) ? "true" : "false");
+        chip.addEventListener("click", () => {
+            if (selectedModels.has(model)) selectedModels.delete(model);
+            else selectedModels.add(model);
+            chip.setAttribute("aria-pressed", selectedModels.has(model) ? "true" : "false");
         });
-      };
-      act.appendChild(rb);
-    } else {
-      act.appendChild(el("span", "empty", "—"));
-    }
-    tr.appendChild(act);
-    kb.appendChild(tr);
-  });
-
-  const tb = $("teams-body");
-  tb.textContent = "";
-  if (!state.teams.length) {
-    const tr = el("tr");
-    const td = el("td", "empty", isAdmin ? "No teams yet. Create one below to scope models and keys." : "You are not assigned to any team yet.");
-    td.colSpan = 3;
-    tr.appendChild(td);
-    tb.appendChild(tr);
-  }
-  state.teams.forEach(t => {
-    const tr = el("tr");
-    tr.appendChild(el("td", "mono", "#" + t.id));
-    tr.appendChild(el("td", "", t.name));
-    const mc = el("td");
-    const box = el("div", "chips");
-    const allowed = Array.isArray(t.allowed_models) ? t.allowed_models : [];
-    if (!allowed.length) {
-      box.appendChild(el("span", "badge amber", "No models allowed"));
-    } else {
-      allowed.forEach(m => box.appendChild(el("span", "badge mono", m)));
-    }
-    mc.appendChild(box);
-    tr.appendChild(mc);
-    tb.appendChild(tr);
-  });
-
-  const ub = $("users-body");
-  ub.textContent = "";
-  if (!state.users.length) {
-    const tr = el("tr");
-    const td = el("td", "empty", "No users found.");
-    td.colSpan = 3;
-    tr.appendChild(td);
-    ub.appendChild(tr);
-  }
-  state.users.forEach(u => {
-    const tr = el("tr");
-    tr.appendChild(el("td", "mono", "#" + u.id));
-    tr.appendChild(el("td", "", u.email));
-    const rc = el("td");
-    rc.appendChild(el("span", "badge " + (u.role === "admin" ? "amber" : "blue"), u.role));
-    tr.appendChild(rc);
-    ub.appendChild(tr);
-  });
-
-  const usg = $("usage-body");
-  usg.textContent = "";
-  if (!state.usage.length) {
-    const tr = el("tr");
-    const td = el("td", "empty", "Usage appears after the first authorized request.");
-    td.colSpan = 6;
-    tr.appendChild(td);
-    usg.appendChild(tr);
-  }
-  state.usage.forEach(u => {
-    const bi = budgetInfo(u);
-    const tr = el("tr");
-    tr.appendChild(el("td", "", keyName(u.key_id)));
-    tr.appendChild(el("td", "", teamName(u.team_id)));
-    tr.appendChild(el("td", "numeric", numFmt.format(u.requests || 0)));
-    tr.appendChild(el("td", "numeric", u.max_requests > 0 ? numFmt.format(u.max_requests) : "Unlimited"));
-    const st = el("td");
-    st.appendChild(el("span", "badge " + bi.tone, bi.label));
-    tr.appendChild(st);
-    const util = el("td", "numeric");
-    if (bi.pct === null) {
-      util.textContent = "—";
-    } else {
-      util.appendChild(el("span", "numeric", bi.pct + "%"));
-      const meter = el("div", "meter");
-      const fill = el("div", "meter-fill " + (bi.tone === "red" ? "red" : (bi.tone === "amber" ? "amber" : "")));
-      fill.style.width = Math.min(100, bi.pct) + "%";
-      meter.appendChild(fill);
-      util.appendChild(meter);
-    }
-    tr.appendChild(util);
-    usg.appendChild(tr);
-  });
-
-  const ab = $("audit-body");
-  ab.textContent = "";
-  const logs = state.audit.slice().reverse();
-  if (!logs.length) {
-    const tr = el("tr");
-    const td = el("td", "empty", "No audit events recorded yet.");
-    td.colSpan = 4;
-    tr.appendChild(td);
-    ab.appendChild(tr);
-  }
-  logs.forEach(a => {
-    const tr = el("tr");
-    tr.appendChild(el("td", "", a.actor));
-    const ac = el("td");
-    ac.appendChild(el("span", "badge mono", a.action));
-    tr.appendChild(ac);
-    tr.appendChild(el("td", "mono", a.target));
-    tr.appendChild(el("td", "", a.detail));
-    ab.appendChild(tr);
-  });
+        wrap.appendChild(chip);
+    });
+    if (models.length === 0) wrap.appendChild(make("span", "No models available.", "muted"));
 }
 
-async function refresh() {
-  const gen = sessionGen;
-  try {
-    const me = await api("/api/auth/me");
-    if (gen !== sessionGen) return false;
-    const [models, teams, keys, usage] = await Promise.all([
-      api("/v1/models"),
-      api("/api/teams"),
-      api("/api/virtual-keys"),
-      api("/api/governance/usage")
-    ]);
-    if (gen !== sessionGen) return false;
-    let users = [];
-    let audit = [];
-    if (me.role === "admin") {
-      const [uRes, aRes] = await Promise.all([
-        api("/api/users"),
-        api("/api/governance/audit-logs")
-      ]);
-      if (gen !== sessionGen) return false;
-      users = uRes.users || [];
-      audit = aRes.logs || [];
-    }
-    state.me = me;
-    state.models = (models.data || []).map(x => x.id);
-    state.teams = teams.teams || [];
-    state.keys = keys.keys || [];
-    state.usage = usage.usage || [];
-    state.users = users;
-    state.audit = audit;
-    lastSyncAt = new Date();
-    $("sync-time").textContent = "Synced " + lastSyncAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    $("health-badge").textContent = "Online";
-    $("health-badge").className = "badge green";
-    showInlineAlert("");
-    renderAll();
-    return true;
-  } catch (err) {
-    if (gen !== sessionGen) return false;
-    if (err && err.status === 401) {
-      resetSessionUI(true);
-      showAuthAlert("Your session expired. Sign in again to continue.");
-      return false;
-    }
-    if (lastSyncAt) {
-      $("health-badge").textContent = "Data stale";
-      $("health-badge").className = "badge amber";
-    } else {
-      $("health-badge").textContent = "Connection lost";
-      $("health-badge").className = "badge red";
-    }
-    showInlineAlert("Could not refresh gateway data: " + (err ? err.message : "Unknown error"));
-    return false;
-  }
+function renderKeys(keys) {
+    const body = byId("keys-body");
+    clear(body);
+    keys.forEach(key => {
+        const row = document.createElement("tr");
+        cell(row, key.id, true);
+        cell(row, key.team_id, true);
+        cell(row, key.name);
+        cell(row, key.requests || 0, true);
+        cell(row, key.total_tokens || 0, true);
+        cell(row, key.rpm_limit || 0, true);
+        cell(row, key.revoked ? "Revoked" : "Active");
+        const actions = cell(row, "");
+        actions.className = "actions";
+        if (!key.revoked) {
+            actions.appendChild(actionButton("Rotate Key", button => rotateKey(key, button)));
+            actions.appendChild(actionButton("Revoke Key", button => revokeKey(key, button)));
+        }
+        body.appendChild(row);
+    });
+    byId("kpi-keys").textContent = String(keys.length);
 }
 
-async function bootApp() {
-  const ok = await refresh();
-  if (!ok) return false;
-  $("auth-view").classList.add("hidden");
-  $("app-view").classList.remove("hidden");
-  const initialHash = (window.location.hash || "").replace(/^#/, "");
-  selectTab(TABS[initialHash] ? initialHash : "overview", false);
-  return true;
+function renderProviders(data) {
+    const upstreams = data && Array.isArray(data.upstreams) ? data.upstreams : [];
+    const routes = data && Array.isArray(data.routes) ? data.routes : [];
+    const providerBody = byId("providers-body");
+    const routeBody = byId("routes-body");
+    clear(providerBody);
+    clear(routeBody);
+    upstreams.forEach(provider => {
+        const row = document.createElement("tr");
+        cell(row, provider.name);
+        cell(row, provider.addr || provider.upstream);
+        providerBody.appendChild(row);
+    });
+    routes.forEach(route => {
+        const targets = route.targets || [];
+        const row = document.createElement("tr");
+        cell(row, route.model);
+        cell(row, targets.map(target => target.upstream).join(" → "));
+        cell(row, targets.map(target => target.model).join(", "));
+        cell(row, targets.length > 1 ? "Failover" : "Primary");
+        routeBody.appendChild(row);
+    });
+    show(data);
 }
 
-$("mode-login").onclick = () => { setAuthMode("login"); showAuthAlert(""); };
-$("mode-boot").onclick = () => { setAuthMode("boot"); showAuthAlert(""); };
+function renderUsage(data) {
+    const usage = rowsOf(data, "usage");
+    const body = byId("usage-body");
+    clear(body);
+    let requests = 0;
+    let tokens = 0;
+    let budgets = 0;
+    usage.forEach(item => {
+        requests += Number(item.requests) || 0;
+        tokens += Number(item.total_tokens) || 0;
+        if (Number(item.max_requests) > 0 || Number(item.max_tokens) > 0 || Number(item.rpm_limit) > 0) budgets += 1;
+        const row = document.createElement("tr");
+        cell(row, item.key_id, true);
+        cell(row, item.team_id, true);
+        cell(row, item.requests || 0, true);
+        cell(row, item.max_requests || 0, true);
+        cell(row, item.total_tokens || 0, true);
+        cell(row, item.max_tokens || 0, true);
+        cell(row, item.rpm_limit || 0, true);
+        body.appendChild(row);
+    });
+    byId("usage-requests").textContent = String(requests);
+    byId("usage-tokens").textContent = String(tokens);
+    byId("usage-budgets").textContent = String(budgets);
+    byId("kpi-requests").textContent = String(requests);
+    byId("overview-summary").textContent = requests + " requests and " + tokens + " tokens recorded across " + usage.length + " keys.";
+    show(data);
+}
 
-$("login-form").onsubmit = async e => {
-  e.preventDefault();
-  showAuthAlert("");
-  const email = $("email").value.trim();
-  const password = $("password").value;
-  if (!email) { showAuthAlert("Enter a valid email address."); return; }
-  const label = authMode === "boot" ? "Bootstrapping..." : "Signing in...";
-  await withPending($("auth-submit"), label, async () => {
+function renderLogs(data) {
+    const logs = rowsOf(data, "logs");
+    const body = byId("logs-body");
+    clear(body);
+    logs.forEach(entry => {
+        const row = document.createElement("tr");
+        cell(row, entry.id, true);
+        cell(row, entry.key_id, true);
+        cell(row, entry.team_id, true);
+        cell(row, entry.model);
+        cell(row, entry.status, true);
+        cell(row, entry.prompt_tokens || 0, true);
+        cell(row, entry.completion_tokens || 0, true);
+        cell(row, entry.total_tokens || 0, true);
+        cell(row, entry.timestamp || 0, true);
+        body.appendChild(row);
+    });
+    show(data);
+}
+
+function renderAudit(data) {
+    const logs = rowsOf(data, "logs");
+    const body = byId("audit-body");
+    clear(body);
+    logs.forEach(entry => {
+        const row = document.createElement("tr");
+        cell(row, entry.id, true);
+        cell(row, entry.actor);
+        cell(row, entry.action);
+        cell(row, entry.target);
+        cell(row, entry.detail);
+        body.appendChild(row);
+    });
+    show(data);
+}
+
+async function loadUsers() {
+    const data = await api("/api/users");
+    renderUsers(rowsOf(data, "users"));
+    return data;
+}
+
+async function loadTeams() {
+    const data = await api("/api/teams");
+    renderTeams(rowsOf(data, "teams"));
+    return data;
+}
+
+async function loadModels() {
+    const data = await api("/v1/models");
+    const models = rowsOf(data, "data").map(item => typeof item === "string" ? item : item.id).filter(Boolean);
+    renderModelChips(models);
+    return data;
+}
+
+async function loadKeys() {
+    const data = await api("/api/virtual-keys");
+    renderKeys(rowsOf(data, "keys"));
+    return data;
+}
+
+async function loadProviders() {
+    return api("/api/providers").then(renderProviders);
+}
+
+async function loadUsage() {
+    return api("/api/governance/usage").then(renderUsage);
+}
+
+async function loadLogs() {
+    return api("/api/governance/logs").then(renderLogs);
+}
+
+async function loadAudit() {
+    return api("/api/governance/audit-logs").then(renderAudit);
+}
+
+async function loadOverview() {
+    const data = await Promise.all([api("/api/users"), api("/api/teams"), api("/api/virtual-keys"), api("/api/governance/usage")]);
+    renderUsers(rowsOf(data[0], "users"));
+    renderTeams(rowsOf(data[1], "teams"));
+    renderKeys(rowsOf(data[2], "keys"));
+    renderUsage(data[3]);
+    return data;
+}
+
+function finishConfirmation(value) {
+    const dialog = byId("confirm-dialog");
+    if (dialog.open) dialog.close();
+    const resolve = confirmationResolve;
+    confirmationResolve = null;
+    if (resolve) resolve(value);
+}
+
+function askConfirmation(title, message) {
+    if (confirmationResolve) finishConfirmation(false);
+    byId("confirm-title").textContent = title;
+    byId("confirm-message").textContent = message;
+    byId("confirm-accept").disabled = false;
+    return new Promise(resolve => {
+        confirmationResolve = resolve;
+        byId("confirm-dialog").showModal();
+    });
+}
+
+async function confirmAction(title, message, work, button) {
+    const accepted = await askConfirmation(title, message);
+    if (!accepted) return;
+    if (button) button.disabled = true;
+    byId("confirm-accept").disabled = true;
+    byId("confirm-accept").setAttribute("aria-busy", "true");
     try {
-      if (authMode === "boot") {
-        await api("/api/auth/bootstrap", { method: "POST", body: { email, password } });
-      }
-      const res = await api("/api/auth/login", { method: "POST", body: { email, password } });
-      token = res.token || "";
-      sessionStorage.setItem("blood_gw_token", token);
-      $("password").value = "";
-      const ok = await bootApp();
-      if (ok) toast(authMode === "boot" ? "Admin bootstrapped and signed in" : "Signed in");
-    } catch (err) {
-      if (authMode === "boot" && err && (err.status === 409 || String(err.message).toLowerCase().includes("already"))) {
-        showAuthAlert("An administrator account already exists. Sign in with your existing credentials.", true);
-      } else {
-        showAuthAlert(err ? err.message : "Authentication failed.");
-      }
+        await work();
+        note("Done", false);
+    } catch (error) {
+        if (!error.cancelled) note(errorMessage(error), true);
+    } finally {
+        if (button) button.disabled = false;
+        byId("confirm-accept").disabled = false;
+        byId("confirm-accept").removeAttribute("aria-busy");
     }
-  });
-};
+}
 
-$("logout-btn").onclick = async () => {
-  await withPending($("logout-btn"), "Signing out...", async () => {
-    try { await api("/api/auth/logout", { method: "POST" }); } catch (_) {}
-    resetSessionUI(false);
-    toast("Signed out");
-  });
-};
+function rotateKey(key, button) {
+    confirmAction("Rotate Key", "Rotate virtual key " + key.name + "? The old secret will stop working.", async () => {
+        const data = await api(KEY_ROTATE_PATH.replace("{id}", key.id), {method: "POST"});
+        showSecret(data);
+        await loadKeys();
+    }, button);
+}
 
-document.querySelectorAll(".nav button").forEach(btn => {
-  btn.onclick = () => selectTab(btn.dataset.tab, true);
+function revokeKey(key, button) {
+    confirmAction("Revoke Key", "Revoke virtual key " + key.name + "? This cannot be undone.", async () => {
+        await api(KEY_PATH.replace("{id}", key.id), {method: "DELETE"});
+        await loadKeys();
+    }, button);
+}
+
+function toggleUser(user, button) {
+    const disable = !userDisabled(user);
+    const title = disable ? "Disable User" : "Enable User";
+    confirmAction(title, title + " " + user.email + "?", async () => {
+        await api(USER_STATUS_PATH.replace("{id}", user.id), {method: "PUT", body: JSON.stringify({disabled: disable})});
+        await loadUsers();
+    }, button);
+}
+
+const titles = {overview: "Overview", providers: "Providers & Routing", keys: "Virtual Keys", teams: "Teams & Models", users: "Users", usage: "Usage & Budgets", logs: "Request Logs", audit: "Audit Logs", password: "Change Password"};
+function showView(name) {
+    document.querySelectorAll("[data-view]").forEach(link => {
+        if (link.getAttribute("data-view") === name) link.setAttribute("aria-current", "page");
+        else link.removeAttribute("aria-current");
+    });
+    document.querySelectorAll(".view").forEach(view => { view.hidden = view.id !== "view-" + name; });
+    byId("page-title").textContent = titles[name] || "Admin Console";
+}
+
+function enterApp(user) {
+    currentUser = user || currentUser || {email: "Signed in"};
+    byId("account-email").textContent = currentUser.email || "Signed in";
+    byId("auth-view").hidden = true;
+    byId("app-view").hidden = false;
+    showView("overview");
+    runButton(byId("refresh-overview"), loadOverview);
+    runButton(byId("load-teams"), async () => { await loadTeams(); await loadModels(); });
+}
+
+document.querySelectorAll("[data-view]").forEach(link => link.addEventListener("click", event => {
+    event.preventDefault();
+    const name = link.getAttribute("data-view");
+    showView(name);
+    if (name === "providers") runButton(byId("load-providers"), loadProviders);
+    if (name === "keys") runButton(byId("load-keys"), loadKeys);
+    if (name === "teams") runButton(byId("load-teams"), async () => { await loadTeams(); await loadModels(); });
+    if (name === "users") runButton(byId("load-users"), loadUsers);
+    if (name === "usage") runButton(byId("load-usage"), loadUsage);
+    if (name === "logs") runButton(byId("load-logs"), loadLogs);
+    if (name === "audit") runButton(byId("load-audit"), loadAudit);
+}));
+
+document.querySelectorAll("[data-auth-tab]").forEach(tab => tab.addEventListener("click", () => showAuthTab(tab.getAttribute("data-auth-tab"))));
+byId("login-form").addEventListener("submit", event => {
+    event.preventDefault();
+    runForm(event.currentTarget, async () => {
+        const email = byId("email").value;
+        const password = byId("password").value;
+        const data = await api("/api/auth/login", {method: "POST", body: JSON.stringify({email: email, password: password})});
+        token = data.token || "";
+        if (!token) throw new Error("Login response did not include a token");
+        sessionStorage.setItem(TOKEN_KEY, token);
+        byId("password").value = "";
+        enterApp(data.user || {email: email});
+        return "Logged in";
+    });
 });
-window.addEventListener("hashchange", () => {
-  if (!$("app-view").classList.contains("hidden")) {
-    const h = (window.location.hash || "").replace(/^#/, "");
-    if (TABS[h] && h !== activeTab) selectTab(h, false);
-  }
+byId("bootstrap-form").addEventListener("submit", event => {
+    event.preventDefault();
+    runForm(event.currentTarget, async () => {
+        const email = byId("bootstrap-email").value;
+        const password = byId("bootstrap-password").value;
+        await api("/api/auth/bootstrap", {method: "POST", body: JSON.stringify({email: email, password: password})});
+        event.currentTarget.reset();
+        showAuthTab("login");
+        return "Administrator created. Sign in to continue.";
+    });
 });
-
-$("refresh-btn").onclick = () => withPending($("refresh-btn"), "Refreshing...", async () => {
-  const ok = await refresh();
-  if (ok) toast("Refreshed");
+byId("user-form").addEventListener("submit", event => {
+    event.preventDefault();
+    runForm(event.currentTarget, async () => {
+        const data = await api("/api/users", {method: "POST", body: JSON.stringify({email: byId("user-email").value, password: byId("user-password").value, role: byId("user-role").value})});
+        event.currentTarget.reset();
+        await loadUsers();
+        return "User created";
+    });
 });
+byId("team-form").addEventListener("submit", event => {
+    event.preventDefault();
+    runForm(event.currentTarget, async () => {
+        const data = await api("/api/teams", {method: "POST", body: JSON.stringify({name: byId("team-name").value, allowed_models: Array.from(selectedModels)})});
+        event.currentTarget.reset();
+        selectedModels.clear();
+        renderModelChips(availableModels);
+        await loadTeams();
+        return "Team created";
+    });
+});
+byId("member-form").addEventListener("submit", event => {
+    event.preventDefault();
+    runForm(event.currentTarget, async () => {
+        const teamId = byId("member-team").value;
+        await api(TEAM_MEMBER_PATH.replace("{id}", teamId), {method: "POST", body: JSON.stringify({user_id: Number(byId("member-user").value), role: byId("member-role").value})});
+        await loadTeams();
+        return "Member added";
+    });
+});
+byId("key-form").addEventListener("submit", event => {
+    event.preventDefault();
+    runForm(event.currentTarget, async () => {
+        const data = await api("/api/virtual-keys", {method: "POST", body: JSON.stringify({team_id: Number(byId("key-team").value), name: byId("key-name").value, max_requests: Number(byId("key-max-requests").value), max_tokens: Number(byId("key-max-tokens").value), rpm_limit: Number(byId("key-rpm-limit").value)})});
+        event.currentTarget.reset();
+        showSecret(data);
+        await loadKeys();
+        return "Key created. Copy the one-time secret.";
+    });
+});
+byId("password-form").addEventListener("submit", event => {
+    event.preventDefault();
+    runForm(event.currentTarget, async () => {
+        const next = byId("new-password").value;
+        if (next !== byId("confirm-password").value) throw new Error("New passwords do not match");
+        await api("/api/auth/change-password", {method: "POST", body: JSON.stringify({current_password: byId("current-password").value, new_password: next})});
+        event.currentTarget.reset();
+        showView("overview");
+        return "Password changed";
+    });
+});
+byId("change-password-button").addEventListener("click", () => {
+    if (byId("app-view").hidden) return;
+    showView("password");
+    byId("current-password").focus();
+});
+byId("sign-out-button").addEventListener("click", event => {
+    runButton(event.currentTarget, async () => {
+        try { await api("/api/auth/logout", {method: "POST"}); }
+        finally { resetSessionUI(); }
+        return "Signed out";
+    });
+});
+byId("copy-secret").addEventListener("click", () => copyText(byId("secret-text").textContent));
+byId("dismiss-secret").addEventListener("click", () => {
+    byId("secret-text").textContent = "";
+    byId("secret-banner").hidden = true;
+});
+byId("confirm-cancel").addEventListener("click", () => finishConfirmation(false));
+byId("confirm-form").addEventListener("submit", event => {
+    event.preventDefault();
+    finishConfirmation(true);
+});
+byId("confirm-dialog").addEventListener("cancel", event => {
+    event.preventDefault();
+    finishConfirmation(false);
+});
+byId("refresh-overview").addEventListener("click", event => runButton(event.currentTarget, loadOverview));
+byId("load-providers").addEventListener("click", event => runButton(event.currentTarget, loadProviders));
+byId("load-keys").addEventListener("click", event => runButton(event.currentTarget, loadKeys));
+byId("load-teams").addEventListener("click", event => runButton(event.currentTarget, async () => { await loadTeams(); await loadModels(); }));
+byId("load-users").addEventListener("click", event => runButton(event.currentTarget, loadUsers));
+byId("load-usage").addEventListener("click", event => runButton(event.currentTarget, loadUsage));
+byId("load-logs").addEventListener("click", event => runButton(event.currentTarget, loadLogs));
+byId("load-audit").addEventListener("click", event => runButton(event.currentTarget, loadAudit));
 
-$("snippet-team").onchange = () => renderCurlSnippet();
-$("team-models").addEventListener("input", () => syncModelPickerUI());
-
-$("key-unlimited").onchange = () => {
-  const unlim = $("key-unlimited").checked;
-  $("key-max-req").disabled = unlim;
-  if (unlim) $("key-max-req").value = "";
-  else $("key-max-req").focus();
-};
-
-$("copy-curl-btn").onclick = () => copyText(
-  $("curl-snippet").textContent,
-  $("copy-curl-btn"),
-  $("curl-fallback"),
-  $("curl-fallback-input"),
-  "Copied curl command"
-);
-$("copy-key-btn").onclick = () => copyText(
-  $("new-key-value").textContent,
-  $("copy-key-btn"),
-  $("copy-fallback"),
-  $("copy-fallback-input"),
-  "Copied virtual key"
-);
-$("dismiss-key-btn").onclick = () => clearSecretBanner();
-
-$("team-form").onsubmit = async e => {
-  e.preventDefault();
-  const name = $("team-name").value.trim();
-  if (!name) { showInlineAlert("Team name cannot be blank."); return; }
-  const allowed_models = parseTeamModelsInput();
-  await withPending($("team-submit"), "Creating...", async () => {
-    try {
-      await api("/api/teams", { method: "POST", body: { name, allowed_models } });
-    } catch (err) {
-      showInlineAlert("Failed to create team: " + err.message);
-      return;
-    }
-    $("team-name").value = "";
-    $("team-models").value = "";
-    syncModelPickerUI();
-    toast("Created team " + name);
-    const ok = await refresh();
-    if (!ok) showInlineAlert("Team " + name + " was created, but refreshing the list failed.");
-  });
-};
-
-$("member-form").onsubmit = async e => {
-  e.preventDefault();
-  const teamId = Number($("member-team").value);
-  const user_id = Number($("member-user").value);
-  const role = $("member-role").value;
-  if (!Number.isSafeInteger(teamId) || !Number.isSafeInteger(user_id)) {
-    showInlineAlert("Select both a team and a user.");
-    return;
-  }
-  await withPending($("member-submit"), "Saving...", async () => {
-    try {
-      await api("/api/teams/" + teamId + "/members", { method: "POST", body: { user_id, role } });
-    } catch (err) {
-      showInlineAlert("Failed to update team membership: " + err.message);
-      return;
-    }
-    toast("Saved team membership");
-    const ok = await refresh();
-    if (!ok) showInlineAlert("Membership was saved, but refreshing the view failed.");
-  });
-};
-
-$("user-form").onsubmit = async e => {
-  e.preventDefault();
-  const email = $("new-user-email").value.trim();
-  const password = $("new-user-pass").value;
-  const role = $("new-user-role").value;
-  if (!email) { showInlineAlert("Enter a valid user email."); return; }
-  await withPending($("user-submit"), "Creating...", async () => {
-    try {
-      await api("/api/users", { method: "POST", body: { email, password, role } });
-    } catch (err) {
-      showInlineAlert("Failed to create user: " + err.message);
-      return;
-    }
-    $("new-user-email").value = "";
-    $("new-user-pass").value = "";
-    toast("Created user " + email);
-    const ok = await refresh();
-    if (!ok) showInlineAlert("User " + email + " was created, but refreshing the table failed.");
-  });
-};
-
-$("key-form").onsubmit = async e => {
-  e.preventDefault();
-  const team_id = Number($("key-team").value);
-  const name = $("key-name").value.trim();
-  if (!name) { showInlineAlert("Key name cannot be blank."); return; }
-  let max_requests = 0;
-  if (!$("key-unlimited").checked) {
-    const raw = $("key-max-req").value.trim();
-    const parsed = Number(raw);
-    if (!raw || !Number.isSafeInteger(parsed) || parsed < 1) {
-      showInlineAlert("Request limit must be a positive whole number, or select Unlimited.");
-      return;
-    }
-    max_requests = parsed;
-  }
-  await withPending($("key-submit"), "Creating...", async () => {
-    let created;
-    try {
-      created = await api("/api/virtual-keys", { method: "POST", body: { team_id, name, max_requests } });
-    } catch (err) {
-      showInlineAlert("Failed to create virtual key: " + err.message);
-      return;
-    }
-    $("key-name").value = "";
-    $("key-unlimited").checked = true;
-    $("key-max-req").value = "";
-    $("key-max-req").disabled = true;
-    $("copy-fallback").classList.add("hidden");
-    $("new-key-value").textContent = created.key || "";
-    $("new-key-banner").classList.remove("hidden");
-    toast("Virtual key created");
-    const ok = await refresh();
-    if (!ok) showInlineAlert("Virtual key was created above, but refreshing the keys table failed.");
-  });
-};
-
-if (token) { bootApp(); }
+if (token) {
+    api("/api/auth/me").then(enterApp).catch(error => { if (!error.cancelled) note(errorMessage(error), true); });
+} else {
+    resetSessionUI();
+}
 </script>
 </body>
 </html>"##
@@ -1740,8 +945,33 @@ test "admin response has exact length and self contained console markers" {
     assert body.contains("/api/virtual-keys")
     assert body.contains("/api/governance/usage")
     assert body.contains("/api/governance/audit-logs")
-    assert body.contains("resetSessionUI")
-    assert body.contains("confirm-dialog")
-    assert !body.contains("http://")
-    assert !body.contains("https://")
+    assert !body.contains("http")
+}
+
+test "admin console includes hardened lifecycle and management endpoints" {
+    let body = admin_html_response().split("\r\n\r\n")[1].clone()
+    for marker in [
+        "Bloodfrost · Admin Console",
+        "First-run setup",
+        "resetSessionUI",
+        "copyText",
+        "confirm-dialog",
+        "/api/auth/bootstrap",
+        "/api/auth/logout",
+        "/api/auth/change-password",
+        "/api/users",
+        "/v1/models",
+        "/api/providers",
+        "/api/governance/logs",
+        "max_requests",
+        "max_tokens",
+        "rpm_limit",
+        "/rotate",
+        "method: \"PUT\"",
+        "method: \"DELETE\"",
+        "aria-current=\"page\"",
+        "tabular-nums",
+    ] {
+        assert body.contains(marker)
+    }
 }

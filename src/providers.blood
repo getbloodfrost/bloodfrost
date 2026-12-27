@@ -1,0 +1,117 @@
+namespace mini_proxy
+
+@derive(std.Json)
+pub struct UpstreamDef {
+    pub name: str,
+    pub addr: str,
+}
+
+@derive(std.Json)
+pub struct RouteTarget {
+    pub upstream: str,
+    pub model: str,
+}
+
+@derive(std.Json)
+pub struct ModelRoute {
+    pub model: str,
+    pub targets: Vec<RouteTarget>,
+}
+
+@derive(std.Json)
+pub struct FileGatewayConfig {
+    pub listen: str = "127.0.0.1:0",
+    pub state_dir: str = "",
+    pub upstreams: Vec<UpstreamDef>,
+    pub routes: Vec<ModelRoute>,
+}
+
+pub fn load_gateway_config(path: str) -> FileGatewayConfig
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode(text)?
+}
+
+pub fn resolve_route_targets(cfg: FileGatewayConfig, public_model: str) -> Vec<(str, str)> {
+    let resolved: Vec<(str, str)> = []
+    for route_index in 0..cfg.routes.len() {
+        if cfg.routes[route_index].model != public_model { continue }
+        let route = cfg.routes[route_index].clone()
+        for target_index in 0..route.targets.len() {
+            let target = route.targets[target_index].clone()
+            for upstream_index in 0..cfg.upstreams.len() {
+                if cfg.upstreams[upstream_index].name == target.upstream {
+                    resolved.push((cfg.upstreams[upstream_index].addr.clone(), target.model.clone()))
+                    break
+                }
+            }
+        }
+    }
+    resolved
+}
+
+pub fn config_model_list(cfg: FileGatewayConfig) -> str {
+    let models = ""
+    for route in cfg.routes {
+        if !models.is_empty() { models.push(",") }
+        models.push(route.model)
+    }
+    models
+}
+
+priv fn providers_json(cfg: FileGatewayConfig) -> str {
+    std.json.encode(cfg.upstreams.clone())
+}
+
+pub fn providers_document_json(cfg: FileGatewayConfig) -> str {
+    let body = ""
+    body.push("{\"upstreams\":")
+    body.push(std.json.encode(cfg.upstreams.clone()))
+    body.push(",\"routes\":")
+    body.push(std.json.encode(cfg.routes.clone()))
+    body.push("}")
+    body
+}
+
+test "gateway config loads JSON defaults and providers encode in order" {
+    provide { std.sys.MemFs } {
+        let text = r#"{"upstreams":[{"name":"one","addr":"127.0.0.1:9001"},{"name":"two","addr":"127.0.0.1:9002"}],"routes":[{"model":"public","targets":[{"upstream":"one","model":"org/one"}]}]}"#
+        std.sys.Fs.write("/gateway.json", std.bytes.of_str(text))?
+        let cfg = load_gateway_config("/gateway.json")?
+        assert cfg.listen == "127.0.0.1:0"
+        assert cfg.state_dir == ""
+        assert cfg.upstreams.len() == 2
+        assert cfg.routes[0].model == "public"
+        assert providers_json(cfg) == "[{\"name\":\"one\",\"addr\":\"127.0.0.1:9001\"},{\"name\":\"two\",\"addr\":\"127.0.0.1:9002\"}]"
+    }
+}
+
+test "route targets and model list preserve configuration order" {
+    let cfg = FileGatewayConfig {
+        listen: "127.0.0.1:0",
+        state_dir: "",
+        upstreams: [
+            UpstreamDef { name: "one", addr: "127.0.0.1:9001" },
+            UpstreamDef { name: "two", addr: "127.0.0.1:9002" },
+        ],
+        routes: [
+            ModelRoute {
+                model: "public",
+                targets: [
+                    RouteTarget { upstream: "two", model: "org/two" },
+                    RouteTarget { upstream: "one", model: "org/one" },
+                    RouteTarget { upstream: "missing", model: "ignored" },
+                ],
+            },
+            ModelRoute { model: "other", targets: [] },
+        ],
+    }
+    let resolved = resolve_route_targets(cfg, "public")
+    assert resolved.len() == 2
+    assert resolved[0].0 == "127.0.0.1:9002"
+    assert resolved[0].1 == "org/two"
+    assert resolved[1].0 == "127.0.0.1:9001"
+    assert resolved[1].1 == "org/one"
+    assert resolve_route_targets(cfg, "missing").is_empty()
+    assert config_model_list(cfg) == "public,other"
+}
