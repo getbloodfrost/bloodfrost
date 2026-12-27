@@ -1,0 +1,452 @@
+name: Release (Alpha / Beta / Stable)
+run-name: Release Bloodfrost (${{ inputs.channel || github.ref_name }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel (alpha = early internal, beta = external testers, stable = GA)
+        type: choice
+        default: alpha
+        options:
+          - alpha
+          - beta
+          - stable
+      commit:
+        description: Full 40-char commit SHA on origin/main (leave empty to use origin/main HEAD)
+        type: string
+        required: false
+        default: ''
+      version:
+        description: Base semver X.Y.Z (leave empty to read from src/package.blood)
+        type: string
+        required: false
+        default: ''
+      force:
+        description: Overwrite and republish if a GitHub Release already exists for this tag
+        type: boolean
+        default: false
+      skip_promote:
+        description: Rebuild fresh from commit instead of promoting verified alpha/beta artifacts
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.channel || github.ref_name }}-${{ inputs.commit || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Verify main commit & plan release
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      short_sha: ${{ steps.plan.outputs.short_sha }}
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      title: ${{ steps.plan.outputs.title }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      mode: ${{ steps.plan.outputs.mode }}
+      promote_from_tag: ${{ steps.plan.outputs.promote_from_tag }}
+      force: ${{ steps.plan.outputs.force }}
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate commit and compute release plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ inputs.channel || 'alpha' }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_SKIP_PROMOTE: ${{ inputs.skip_promote }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          event = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          force = os.environ["INPUT_FORCE"].strip().lower() == "true"
+          skip_promote = os.environ["INPUT_SKIP_PROMOTE"].strip().lower() == "true"
+
+          def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+              return subprocess.run(["git", *args], check=check, capture_output=True, text=True)
+
+          def gh_json(endpoint: str):
+              proc = subprocess.run(["gh", "api", endpoint], check=False, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  return None
+              try:
+                  return json.loads(proc.stdout)
+              except json.JSONDecodeError:
+                  return None
+
+          def base_version_from_package(commit_sha: str) -> str:
+              pkg = git("show", f"{commit_sha}:src/package.blood").stdout
+              m = re.search(r'version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"', pkg)
+              if not m:
+                  sys.exit("ERROR: could not parse X.Y.Z version from src/package.blood")
+              return m.group(1)
+
+          if event == "push":
+              m = re.fullmatch(
+                  r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-([0-9A-Za-z.-]+))?",
+                  ref_name,
+              )
+              if not m:
+                  sys.exit(f"ERROR: tag {ref_name!r} is not valid semver")
+              commit = git("rev-parse", f"{ref_name}^{{commit}}").stdout.strip().lower()
+              base_ver = m.group(1)
+              suffix = m.group(2) or ""
+              if suffix.startswith("alpha"):
+                  channel = "alpha"
+              elif suffix.startswith("beta"):
+                  channel = "beta"
+              elif suffix:
+                  channel = "prerelease"
+              else:
+                  channel = "stable"
+              tag = ref_name
+              version = ref_name.removeprefix("v")
+              prerelease = bool(suffix)
+          else:
+              channel = os.environ["INPUT_CHANNEL"].strip().lower()
+              if channel not in {"alpha", "beta", "stable"}:
+                  sys.exit(f"ERROR: unsupported channel {channel!r}")
+              raw_commit = os.environ["INPUT_COMMIT"].strip().lower()
+              if raw_commit:
+                  if not re.fullmatch(r"[0-9a-f]{40}", raw_commit):
+                      sys.exit(f"ERROR: commit must be a full 40-char SHA, got {raw_commit!r}")
+                  commit = raw_commit
+              else:
+                  commit = git("rev-parse", "origin/main^{commit}").stdout.strip().lower()
+
+              # Verify commit is on origin/main (same safeguard as Taube)
+              anc = git("merge-base", "--is-ancestor", commit, "origin/main", check=False)
+              if anc.returncode != 0:
+                  sys.exit(f"ERROR: commit {commit} is not an ancestor of origin/main")
+
+              base_ver = os.environ["INPUT_VERSION"].strip() or base_version_from_package(commit)
+              if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", base_ver):
+                  sys.exit(f"ERROR: version must be X.Y.Z, got {base_ver!r}")
+
+              commit_count = git("rev-list", "--count", commit).stdout.strip()
+              if channel == "alpha":
+                  version = f"{base_ver}-alpha.{commit_count}"
+                  tag = f"v{version}"
+                  prerelease = True
+              elif channel == "beta":
+                  version = f"{base_ver}-beta.{commit_count}"
+                  tag = f"v{version}"
+                  prerelease = True
+              else:
+                  version = base_ver
+                  tag = f"v{version}"
+                  prerelease = False
+
+          existing = gh_json(f"repos/{repo}/releases/tags/{tag}")
+          if existing and not force:
+              sys.exit(
+                  f"ERROR: GitHub Release for {tag} already exists ({existing.get('html_url')}). "
+                  "Re-run with force=true to overwrite."
+              )
+
+          # Check if we can promote verified binaries from an earlier channel of the exact same commit
+          mode = "build"
+          promote_from_tag = ""
+          required_targets = ("linux-x86_64", "linux-arm64", "macos-arm64")
+          if event == "workflow_dispatch" and not skip_promote and channel in {"beta", "stable"}:
+              commit_count = git("rev-list", "--count", commit).stdout.strip()
+              candidates = (
+                  [f"v{base_ver}-alpha.{commit_count}"]
+                  if channel == "beta"
+                  else [f"v{base_ver}-beta.{commit_count}", f"v{base_ver}-alpha.{commit_count}"]
+              )
+              for cand in candidates:
+                  rel = gh_json(f"repos/{repo}/releases/tags/{cand}")
+                  if not rel:
+                      continue
+                  tag_rev = git("rev-parse", f"refs/tags/{cand}^{{commit}}", check=False)
+                  if tag_rev.returncode != 0 or tag_rev.stdout.strip().lower() != commit:
+                      continue
+                  asset_names = {a["name"] for a in rel.get("assets", [])}
+                  cand_ver = cand.removeprefix("v")
+                  expected = {f"bloodfrost-{cand_ver}-{t}.tar.gz" for t in required_targets} | {"SHA256SUMS.txt"}
+                  if expected.issubset(asset_names):
+                      mode = "promote"
+                      promote_from_tag = cand
+                      break
+
+          short_sha = commit[:7]
+          title = f"Bloodfrost {tag}"
+          outputs = {
+              "commit": commit,
+              "short_sha": short_sha,
+              "channel": channel,
+              "version": version,
+              "tag": tag,
+              "title": title,
+              "prerelease": "true" if prerelease else "false",
+              "mode": mode,
+              "promote_from_tag": promote_from_tag,
+              "force": "true" if force else "false",
+          }
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              for k, v in outputs.items():
+                  fh.write(f"{k}={v}\n")
+          print(json.dumps(outputs, indent=2))
+          PY
+
+  build:
+    name: Build & Verify (${{ matrix.target }})
+    needs: [plan]
+    if: needs.plan.outputs.mode == 'build'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - target: linux-arm64
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
+          - target: macos-arm64
+            runner: macos-15
+    env:
+      TERM: dumb
+      BLOOD_OFFLINE: '1'
+      BLOOD_NO_VERDICT_CACHE: '1'
+      BLOOD_CPU: generic
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Setup Blood 0.0.25
+        uses: ./.github/actions/setup-blood
+        with:
+          version: '0.0.25'
+
+      - name: Run Blood 0.0.25 verification gate
+        working-directory: src
+        run: |
+          set -euo pipefail
+          blood check
+          blood --json lint > "${RUNNER_TEMP}/lint.json"
+          blood --json lint --dead > "${RUNNER_TEMP}/dead.json"
+          blood --json test --release > "${RUNNER_TEMP}/tests.json"
+          python3 - "${RUNNER_TEMP}/lint.json" "${RUNNER_TEMP}/dead.json" "${RUNNER_TEMP}/tests.json" <<'PY'
+          import json, pathlib, sys
+          lint = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if not (lint.get("count") == 0 and lint.get("errors") == 0 and lint.get("warnings") == 0 and lint.get("advice") == 0):
+              print(json.dumps(lint, indent=2), file=sys.stderr)
+              sys.exit("ERROR: blood lint failed")
+          dead = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")).get("dead", {})
+          if int(dead.get("dead_count", -1)) != 0:
+              print(json.dumps(dead.get("dead", []), indent=2), file=sys.stderr)
+              sys.exit("ERROR: blood lint --dead reported unreachable definitions")
+          tests = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+          print("tests:", {k: tests.get(k) for k in ("ok", "executed", "skipped", "refused")})
+          if not (tests.get("ok") is True and tests.get("skipped") == 0 and tests.get("refused") == 0 and int(tests.get("executed", 0)) >= 50):
+              sys.exit("ERROR: blood test --release failed")
+          PY
+
+      - name: Compile portable release binary
+        working-directory: src
+        run: |
+          set -euo pipefail
+          blood build --release -o "${RUNNER_TEMP}/bloodfrost"
+          chmod 0755 "${RUNNER_TEMP}/bloodfrost"
+          ls -lh "${RUNNER_TEMP}/bloodfrost"
+
+      - name: Run integration suite against compiled binary
+        run: python3 scripts/integration_test.py --binary "${RUNNER_TEMP}/bloodfrost"
+
+      - name: Package release archive
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pkg="bloodfrost-${VERSION}-${TARGET}"
+          stage="${RUNNER_TEMP}/stage/${pkg}"
+          rm -rf "${RUNNER_TEMP}/stage" dist
+          mkdir -p "$stage" dist
+
+          cp "${RUNNER_TEMP}/bloodfrost" "${stage}/bloodfrost"
+          chmod 0755 "${stage}/bloodfrost"
+          cp LICENSE README.md SECURITY.md "${stage}/"
+
+          COPYFILE_DISABLE=1 tar -czf "dist/${pkg}.tar.gz" -C "${RUNNER_TEMP}/stage" "$pkg"
+          ls -lh "dist/${pkg}.tar.gz"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release (${{ needs.plan.outputs.channel }})
+    needs: [plan, build]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
+
+      - name: Download freshly built artifacts
+        if: needs.plan.outputs.mode == 'build'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Promote verified artifacts from earlier channel
+        if: needs.plan.outputs.mode == 'promote'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_FROM: ${{ needs.plan.outputs.promote_from_tag }}
+          NEW_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf promote_src dist
+          mkdir -p promote_src dist
+          gh release download "$PROMOTE_FROM" --dir promote_src
+          (cd promote_src && sha256sum -c SHA256SUMS.txt)
+
+          old_ver="${PROMOTE_FROM#v}"
+          for target in linux-x86_64 linux-arm64 macos-arm64; do
+            src_tar="promote_src/bloodfrost-${old_ver}-${target}.tar.gz"
+            dst_pkg="bloodfrost-${NEW_VERSION}-${target}"
+            stage="${RUNNER_TEMP}/repack-${target}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            tar -xzf "$src_tar" -C "$stage"
+            mv "${stage}/bloodfrost-${old_ver}-${target}" "${stage}/${dst_pkg}"
+            tar -czf "dist/${dst_pkg}.tar.gz" -C "$stage" "$dst_pkg"
+          done
+
+      - name: Generate and verify SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(bloodfrost-*.tar.gz)
+          if [[ "${#archives[@]}" -ne 3 ]]; then
+            echo "::error::Expected 3 release archives in dist/, found ${#archives[@]}"
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${archives[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Ensure git tag points to verified commit
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT_SHA: ${{ needs.plan.outputs.commit }}
+          FORCE: ${{ needs.plan.outputs.force }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            existing_sha="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+            if [[ "$existing_sha" != "$COMMIT_SHA" ]]; then
+              if [[ "$FORCE" != "true" ]]; then
+                echo "::error::Tag ${RELEASE_TAG} already points to ${existing_sha} (expected ${COMMIT_SHA})"
+                exit 1
+              fi
+              git tag -f "$RELEASE_TAG" "$COMMIT_SHA"
+              git push -f origin "refs/tags/${RELEASE_TAG}"
+            fi
+          else
+            git tag "$RELEASE_TAG" "$COMMIT_SHA"
+            git push origin "refs/tags/${RELEASE_TAG}"
+          fi
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_TITLE: ${{ needs.plan.outputs.title }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          COMMIT_SHA: ${{ needs.plan.outputs.commit }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          PROMOTE_FROM: ${{ needs.plan.outputs.promote_from_tag }}
+          FORCE: ${{ needs.plan.outputs.force }}
+        run: |
+          set -euo pipefail
+          if [[ "$FORCE" == "true" ]] && gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release delete "$RELEASE_TAG" --yes
+          fi
+
+          extra_flags=()
+          if [[ "$PRERELEASE" == "true" ]]; then
+            extra_flags+=(--prerelease)
+          else
+            extra_flags+=(--latest)
+          fi
+
+          promo_line=""
+          if [[ "$MODE" == "promote" ]]; then
+            promo_line="Promoted verified binaries from \`${PROMOTE_FROM}\`."
+          else
+            promo_line="Built and verified from source with Blood \`0.0.25\` (\`BLOOD_CPU=generic\`)."
+          fi
+
+          gh release create "$RELEASE_TAG" \
+            dist/bloodfrost-*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --title "$RELEASE_TITLE" \
+            --notes "Channel: \`${CHANNEL}\` · Commit: \`${COMMIT_SHA}\` · ${promo_line}" \
+            --generate-notes \
+            --verify-tag \
+            "${extra_flags[@]}"
+
+          {
+            echo "## Bloodfrost Release Published"
+            echo ""
+            echo "- **Channel:** \`${CHANNEL}\`"
+            echo "- **Tag:** \`${RELEASE_TAG}\`"
+            echo "- **Commit:** \`${COMMIT_SHA}\`"
+            echo "- **Mode:** \`${MODE}\`${PROMOTE_FROM:+ (from \`${PROMOTE_FROM}\`)}"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
