@@ -129,15 +129,6 @@ pub fn random_hex(byte_count: u64) -> str
     std.enc.hex_str(bytes)
 }
 
-pub fn new_session(user_id: u64) -> Session
-    needs { std.sys.Random } fails { std.os.Errno } {
-    let token_bytes = std.sys.Random.bytes(24)?
-    Session {
-        token: std.enc.hex_str(token_bytes),
-        user_id: user_id,
-    }
-}
-
 priv fn session_active(session: Session, now_secs: u64) -> bool {
     session.expires_at == 0 || now_secs < session.expires_at
 }
