@@ -64,14 +64,38 @@ curl -sS http://127.0.0.1:8081/v1/chat/completions \
 | Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `POST/GET /api/teams`, `POST /api/teams/{id}/members`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/audit-logs` |
 | Console | `GET /admin`, `GET /` |
 
-## Open-Core Licensing Model
+## Open-Core, Enterprise Plugins & Cloud
 
-- **Bloodfrost OSS (this repository):** 100% open source under the **Apache-2.0 License** — including the streaming proxy, multi-upstream failover, accounts, teams, basic RBAC, virtual keys, budgets, request/audit logs, and embedded admin console.
-- **Bloodfrost Enterprise (future separate private repository):** Commercial add-ons for large organizations (SSO/SAML/OIDC, SCIM provisioning, multi-node HA clustering, compliance exports, and SLAs) built cleanly on top of the Apache-2.0 core.
+Bloodfrost follows a three-repository open-core model: **100% Apache-2.0** for the core gateway and governance console in this repository, commercial Enterprise plugins in private `getbloodfrost/bloodfrost-enterprise` built against [`src/plugin.blood`](src/plugin.blood), and EU-sovereign multi-tenant managed hosting in private `getbloodfrost/bloodfrost-cloud`.
+
+| Capability | Bloodfrost OSS (`Apache-2.0`) | Bloodfrost Enterprise (`Commercial`) |
+|---|---|---|
+| OpenAI-compatible SSE proxy (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`, `/health`) | Included | Included (inherits OSS core) |
+| Multi-upstream failover (`--config`), alias rewriting & `GET /api/providers` | Included | Weighted/latency routing, semantic caching |
+| Argon2id accounts, 24h sessions, password change, teams & basic RBAC | Included | **OIDC / SAML 2.0 SSO**, custom RBAC policies |
+| User lifecycle & team APIs (`/api/users`, `/api/teams`) | Included | **SCIM 2.0** automated provisioning & offboarding |
+| `vk_blood_` virtual keys, key rotation, token/RPM limits, request & audit logs | Included | Hierarchical org budgets, **SIEM / webhook audit export** |
+| Request/response safety | Header stripping & 16 MiB cap | **Custom request/response guardrails** (PII/DLP, prompt safety) |
+| State backend & hosting | Atomic file-locked `fsync` state | **Multi-node HA clustering** & shared Postgres/Valkey state (plus **Bloodfrost Cloud** managed shared pool & dedicated silos) |
+| Embedded `/admin` console v2 (zero CDN, `.textContent`, WCAG AA) | Included | Enterprise console tabs (SSO, SCIM, Guardrails, License) |
+| Plugin SDK & license verification interface (`src/plugin.blood`) | Included | Signed `bflic1` / `BLOODFROST_LICENSE` keys & SLA |
+
+### Plugin Lifecycle Hooks (`src/plugin.blood`)
+
+- **`before_auth`** — Intercept credentials (OIDC/SAML/mTLS) prior to local `vk_blood_` authentication.
+- **`before_route`** — Override primary upstream/model targets or enforce custom RBAC routing policies while preserving failover lists.
+- **`before_forward`** — Inspect or rewrite outbound request bodies (PII redaction, DLP, prompt guardrails).
+- **`after_response`** — Guaranteed **strict reverse-order unwinding** for every plugin entered in `before_forward`, receiving the real HTTP status while preserving non-buffered SSE streaming.
+- **`on_audit`** — Observe committed audit events and emit structured SIEM/webhook exports.
+- **`custom_routes`** — Serve enterprise endpoints (`/api/enterprise/*`, `/scim/v2/*`, `/api/auth/oidc/*`) while protecting reserved OSS routes.
+- **Zero-Overhead OSS Fast Path & Signed License Interface** — `PluginHost.Noop` short-circuits in O(1) when no plugins are active, and `verify_license_envelope` verifies `bflic1.<payload>.<sig>` Ed25519 envelopes with zero hardcoded commercial keys in OSS.
+
+See [docs/enterprise-architecture.md](docs/enterprise-architecture.md) for the full architecture, hook signatures, unwinding guarantees, and license specification.
 
 ## Project Layout
 
-- `src/` — Blood 0.0.25 gateway source & unit tests
+- `src/` — Blood 0.0.25 gateway source, plugin hook SDK (`src/plugin.blood`), & unit tests
+- `docs/` — Architecture & design specifications ([`docs/enterprise-architecture.md`](docs/enterprise-architecture.md))
 - `website/` — Self-contained static landing page (`website/index.html`)
 - `milestones/` — Black-box Linux/Bubblewrap acceptance suite & milestone specifications
 - `parity/` — Read-only OpenAPI compatibility inventory scanner
