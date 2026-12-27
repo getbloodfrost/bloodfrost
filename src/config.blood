@@ -12,6 +12,47 @@ pub struct GatewayConfig {
     pub file_config: FileGatewayConfig,
 }
 
+pub enum CliAction {
+    Help,
+    Version,
+    Validate { path: str },
+}
+
+pub fn version_text() -> str {
+    "bloodfrost 0.1.0\n"
+}
+
+pub fn help_text() -> str {
+    r##"Bloodfrost 0.1.0
+
+Usage:
+  bloodfrost [OPTIONS] <port> <models>
+  bloodfrost --config FILE [--listen ADDR] [--state DIR]
+  bloodfrost --validate-config FILE
+  bloodfrost import-bifrost --input FILE --state DIR [--out-config FILE] [--dry-run]
+
+Options:
+  -h, --help                 Show this help and exit
+  -V, --version              Show version and exit
+  --listen ADDR              Listen address (default 127.0.0.1:0)
+  --upstream ADDR            Upstream host:port
+  --models SPEC              Comma-separated aliases, e.g. public=org/model
+  --state DIR                Persistent state directory
+  --config FILE              Load gateway JSON configuration
+  --validate-config FILE     Validate JSON configuration without starting the server
+
+Config JSON:
+  listen, state_dir, upstreams, routes, cache_max_entries,
+  cache_ttl_secs, cache_default_enabled, mcp_servers
+
+  upstreams: [{"name":"name","addr":"host:port"}]
+  routes: [{"model":"public","targets":[{"upstream":"name","model":"org/model"}]}]
+  mcp_servers: [{"name":"name","addr":"host:port","prefix":"","path":"/mcp","allowed_teams":[]}]
+
+Legacy form: bloodfrost <port> <models>
+"##
+}
+
 pub fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
     let .Ok(parts) = try endpoint.rsplit_once(":") else { return false }
     if parts.before.is_empty() { return false }
@@ -131,6 +172,90 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     })
 }
 
+pub fn parse_cli_action(args: Vec<str>) -> Option<CliAction> {
+    if args.len() == 1 {
+        if args[0] == "--help" || args[0] == "-h" { return .Some(.Help) }
+        if args[0] == "--version" || args[0] == "-V" { return .Some(.Version) }
+    }
+    if args.len() == 2 && args[0] == "--validate-config" {
+        let path = args[1].clone()
+        if path.is_empty() || path.starts_with("--") { return .None }
+        return .Some(.Validate { path: path })
+    }
+    .None
+}
+
+pub fn validate_file_config(file: FileGatewayConfig) -> bool {
+    if !valid_endpoint(file.listen, true) { return false }
+    for i in 0..file.upstreams.len() {
+        if !valid_provider_kind(file.upstreams[i].provider) { return false }
+        if resolve_upstream_endpoint(file.upstreams[i]).is_none() { return false }
+    }
+    for i in 0..file.mcp_servers.len() {
+        if file.mcp_servers[i].name.is_empty() || !valid_endpoint(file.mcp_servers[i].addr, false) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn read_valid_config(path: str) -> Option<FileGatewayConfig>
+    needs { std.sys.Fs } {
+    let file = load_gateway_config(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+        std.json.Bad { .. } => return .None,
+    }
+    if !validate_file_config(file) { return .None }
+    .Some(file)
+}
+
+pub fn config_summary(cfg: FileGatewayConfig) -> str {
+    let out = "listen="
+    out.push(cfg.listen)
+    out.push("\nupstreams=")
+    out.push_u64(cfg.upstreams.len())
+    out.push("\nroutes=")
+    out.push_u64(cfg.routes.len())
+    out.push("\nmcp_servers=")
+    out.push_u64(cfg.mcp_servers.len())
+    out.push("\n")
+    out
+}
+
+priv fn write_cli_text(text: str) -> u8
+    needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}
+
+priv fn run_validate_config_cli(path: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(cfg) = read_valid_config(path) else {
+        std.sys.Stdio.eprintln("bloodfrost: invalid or unreadable config: $path")
+        return 1u8
+    }
+    let out = "config valid: "
+    out.push(path)
+    out.push("\n")
+    out.push(config_summary(cfg))
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}
+
+pub fn run_cli_action(action: CliAction) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } {
+    match action {
+        .Help => write_cli_text(help_text()),
+        .Version => write_cli_text(version_text()),
+        .Validate { path } => run_validate_config_cli(path),
+    }
+}
+
 pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     needs { std.sys.Fs, std.sys.Env } {
     if cfg.config_path.is_empty() { return .Some(cfg.clone()) }
@@ -144,19 +269,12 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     if resolved.listen_override { file.listen = resolved.listen.clone() }
     if resolved.state_override { file.state_dir = resolved.state_dir.clone() }
     if resolved.zero_log { file.zero_log = true }
-    if !valid_endpoint(file.listen, true) { return .None }
+    if !validate_file_config(file) { return .None }
     for i in 0..file.upstreams.len() {
-        if !valid_provider_kind(file.upstreams[i].provider) { return .None }
-        if resolve_upstream_endpoint(file.upstreams[i]).is_none() { return .None }
         if file.upstreams[i].api_key.is_empty() && !file.upstreams[i].api_key_env.is_empty() {
             if std.sys.Env.var(file.upstreams[i].api_key_env) is .Some(val) {
                 file.upstreams[i].api_key = sanitize_header_value(val)
             }
-        }
-    }
-    for i in 0..file.mcp_servers.len() {
-        if file.mcp_servers[i].name.is_empty() || !valid_endpoint(file.mcp_servers[i].addr, false) {
-            return .None
         }
     }
     resolved.listen = file.listen.clone()
@@ -346,6 +464,39 @@ test "rewrite leaves identical aliases and malformed JSON unchanged" {
     let body = "{\"model\":\"public\",\"content\":\"public\"}"
     assert rewrite_model_field(body, "public", "public") == body
     assert rewrite_model_field("not json", "public", "upstream") == "not json"
+}
+
+test "CLI help version and validate-config actions parse without serving" {
+    assert parse_cli_action(["--help"]) is .Some(.Help)
+    assert parse_cli_action(["-h"]) is .Some(.Help)
+    assert parse_cli_action(["--version"]) is .Some(.Version)
+    assert parse_cli_action(["-V"]) is .Some(.Version)
+    let .Some(.Validate { path }) = parse_cli_action(["--validate-config", "/tmp/gateway.json"]) else {
+        assert false
+        return
+    }
+    assert path == "/tmp/gateway.json"
+    assert parse_cli_action(["--validate-config"]).is_none()
+    assert parse_cli_action(["--validate-config", "/tmp/gateway.json", "extra"]).is_none()
+    assert help_text().contains("--validate-config")
+    assert version_text() == "bloodfrost 0.1.0\n"
+}
+
+test "config validation loads JSON and rejects malformed or invalid config" {
+    provide { std.sys.MemFs } {
+        let valid = r#"{"listen":"localhost:8081","upstreams":[{"name":"one","addr":"localhost:9000"}],"routes":[{"model":"public","targets":[{"upstream":"one","model":"org/one"}]}]}"#
+        std.sys.Fs.write("/valid-gateway.json", std.bytes.of_str(valid))?
+        assert read_valid_config("/valid-gateway.json").is_some()
+        let cfg = load_gateway_config("/valid-gateway.json")?
+        assert validate_file_config(cfg)
+        assert config_summary(cfg).contains("upstreams=1")
+
+        let invalid = r#"{"listen":"localhost:8081","upstreams":[{"name":"one","addr":"localhost:not-a-port"}]}"#
+        std.sys.Fs.write("/invalid-gateway.json", std.bytes.of_str(invalid))?
+        assert read_valid_config("/invalid-gateway.json").is_none()
+        std.sys.Fs.write("/bad-gateway.json", std.bytes.of_str("{not json"))?
+        assert read_valid_config("/bad-gateway.json").is_none()
+    }
 }
 
 namespace mini_proxy.config
