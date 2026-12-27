@@ -107,8 +107,8 @@ test "request parsing returns method and path only for HTTP 1.1" {
 }
 
 test "gateway token extraction accepts bearer or x-api-key and detects sensitive headers" {
-    assert extract_gateway_key("x-api-key: vk_blood_123\r\nHost: local") == .Some("vk_blood_123")
-    assert extract_gateway_key("Authorization: Bearer vk_blood_abc\r\nx-api-key: other") == .Some("vk_blood_abc")
+    assert extract_gateway_key("x-api-key: bfrost_123\r\nHost: local") == .Some("bfrost_123")
+    assert extract_gateway_key("Authorization: Bearer bfrost_abc\r\nx-api-key: other") == .Some("bfrost_abc")
     assert extract_gateway_key("Host: local") == .None
     assert is_sensitive_header("Authorization")
     assert is_sensitive_header("X-API-Key")

@@ -388,7 +388,7 @@ def test_auth_rbac_keys_budgets_rewrite_and_admin(binary: Path) -> None:
                 ca_bob, _, _ = http_json(port, "GET", "/api/governance/audit-logs", headers=bob_h)
                 expect(ca_bob == 403, f"member audit logs expected 403, got {ca_bob}")
 
-                # Issue vk_blood_ key with max_tokens=20 and rpm_limit=5
+                # Issue bfrost_ key with max_tokens=20 and rpm_limit=5
                 ck, _, vk = http_json(
                     port,
                     "POST",
@@ -396,7 +396,7 @@ def test_auth_rbac_keys_budgets_rewrite_and_admin(binary: Path) -> None:
                     {"team_id": team_a["id"], "name": "k1", "max_tokens": 20, "rpm_limit": 5},
                     ah,
                 )
-                expect(ck in (200, 201) and str(vk["key"]).startswith("vk_blood_"), f"bad virtual key: {ck} {vk!r}")
+                expect(ck in (200, 201) and str(vk["key"]).startswith("bfrost_"), f"bad virtual key: {ck} {vk!r}")
 
                 # Missing auth -> 401; unexposed raw upstream model -> 404/403; >16 MiB -> 413
                 expect(http_json(port, "POST", "/v1/chat/completions", {"model": "public/chat", "messages": []})[0] == 401, "missing auth expected 401")
@@ -462,7 +462,7 @@ def test_auth_rbac_keys_budgets_rewrite_and_admin(binary: Path) -> None:
                 # Key rotation invalidates old key immediately; user disable blocks session
                 old_key = vk["key"]
                 cr, _, rot = http_json(port, "POST", f"/api/virtual-keys/{vk['id']}/rotate", headers=ah)
-                expect(cr == 200 and rot["key"].startswith("vk_blood_") and rot["key"] != old_key, f"rotate failed: {cr}")
+                expect(cr == 200 and rot["key"].startswith("bfrost_") and rot["key"] != old_key, f"rotate failed: {cr}")
                 expect(
                     http_json(port, "POST", "/v1/chat/completions", {"model": "public/chat", "messages": []}, {"Authorization": f"Bearer {old_key}"})[0] == 401,
                     "old key still accepted after rotation",
