@@ -1,0 +1,131 @@
+namespace mini_proxy
+
+@derive(Copy)
+priv struct MetricsSnapshot {
+    requests_total: u64 = 0,
+    prompt_tokens_total: u64 = 0,
+    completion_tokens_total: u64 = 0,
+    tokens_total: u64 = 0,
+    upstream_failovers_total: u64 = 0,
+    rate_limited_total: u64 = 0,
+    active_connections: u64 = 0,
+}
+
+priv fn new_gateway_metrics() -> std.sync.Shared<std.sync.Mutex<MetricsSnapshot>> {
+    std.sync.Shared.new_mutex(MetricsSnapshot {})
+}
+
+priv fn metrics_inc_requests(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) {
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        snap.requests_total += 1
+    })
+}
+
+priv fn metrics_add_tokens(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, usage: Option<TokenUsage>) {
+    let .Some(u) = usage else { return }
+    let total = if u.total_tokens > 0 { u.total_tokens } else { u.prompt_tokens + u.completion_tokens }
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        snap.prompt_tokens_total += u.prompt_tokens
+        snap.completion_tokens_total += u.completion_tokens
+        snap.tokens_total += total
+    })
+}
+
+priv fn metrics_inc_failovers(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, count: u64) {
+    if count == 0 { return }
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        snap.upstream_failovers_total += count
+    })
+}
+
+priv fn metrics_inc_rate_limited(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) {
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        snap.rate_limited_total += 1
+    })
+}
+
+priv fn metrics_inc_active(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) {
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        snap.active_connections += 1
+    })
+}
+
+priv fn metrics_dec_active(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) {
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        if snap.active_connections > 0 {
+            snap.active_connections -= 1
+        }
+    })
+}
+
+priv fn metrics_snapshot(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) -> MetricsSnapshot {
+    std.sync.Shared.with_mutex(m, { mut snap => snap })
+}
+
+priv fn push_prom_metric(mut out: str, name: str, kind: str, help: str, value: u64) {
+    out.push("# HELP ")
+    out.push(name)
+    out.push(" ")
+    out.push(help)
+    out.push("\n# TYPE ")
+    out.push(name)
+    out.push(" ")
+    out.push(kind)
+    out.push("\n")
+    out.push(name)
+    out.push(" ")
+    out.push_u64(value)
+    out.push("\n")
+}
+
+priv fn prometheus_body(snap: MetricsSnapshot) -> str {
+    let out = ""
+    push_prom_metric(mut out, "bloodfrost_requests_total", "counter", "Total number of proxied gateway requests.", snap.requests_total)
+    push_prom_metric(mut out, "bloodfrost_tokens_total", "counter", "Total number of tokens processed across proxied requests.", snap.tokens_total)
+    push_prom_metric(mut out, "bloodfrost_prompt_tokens_total", "counter", "Total number of prompt/input tokens processed.", snap.prompt_tokens_total)
+    push_prom_metric(mut out, "bloodfrost_completion_tokens_total", "counter", "Total number of completion/output tokens processed.", snap.completion_tokens_total)
+    push_prom_metric(mut out, "bloodfrost_upstream_failovers_total", "counter", "Total number of upstream failover retries performed.", snap.upstream_failovers_total)
+    push_prom_metric(mut out, "bloodfrost_rate_limited_total", "counter", "Total number of requests rejected due to rate or budget limits.", snap.rate_limited_total)
+    push_prom_metric(mut out, "bloodfrost_active_connections", "gauge", "Current number of active client connections.", snap.active_connections)
+    out
+}
+
+priv fn metrics_http_response(snap: MetricsSnapshot) -> str {
+    let body = prometheus_body(snap)
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn metrics_response(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) -> str {
+    metrics_http_response(metrics_snapshot(m))
+}
+
+test "prometheus exposition format includes all required metrics with exact HTTP framing" {
+    let m = new_gateway_metrics()
+    defer m.release_mutex()
+    let shared = m.share()
+    defer shared.release_mutex()
+
+    metrics_inc_active(m)
+    metrics_inc_active(shared)
+    metrics_inc_requests(m)
+    metrics_inc_requests(shared)
+    metrics_add_tokens(m, .Some(TokenUsage { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }))
+    metrics_inc_failovers(shared, 2)
+    metrics_inc_rate_limited(m)
+    metrics_dec_active(shared)
+
+    let resp = metrics_response(m)
+    assert resp.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ")
+    let .Ok(parts) = try resp.split_once("\r\n\r\n") else {
+        assert false
+        return
+    }
+    let body = parts.after
+    let expected_len = "Content-Length: ${body.len()}"
+    assert parts.before.contains(expected_len)
+    assert body.contains("# TYPE bloodfrost_requests_total counter\nbloodfrost_requests_total 2\n")
+    assert body.contains("# TYPE bloodfrost_tokens_total counter\nbloodfrost_tokens_total 15\n")
+    assert body.contains("# TYPE bloodfrost_upstream_failovers_total counter\nbloodfrost_upstream_failovers_total 2\n")
+    assert body.contains("# TYPE bloodfrost_rate_limited_total counter\nbloodfrost_rate_limited_total 1\n")
+    assert body.contains("# TYPE bloodfrost_active_connections gauge\nbloodfrost_active_connections 1\n")
+}

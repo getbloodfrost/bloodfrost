@@ -18,7 +18,7 @@ priv fn request_body_limit(request_line: str) -> u64 {
     let .Some((_, path)) = request_method_and_path(request_line) else {
         return MAX_HEADER_BYTES
     }
-    if path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/mcp" {
+    if path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages" || path == "/mcp" {
         return MAX_V1_BODY_BYTES
     }
     if path.starts_with("/api/") { return MAX_API_BODY_BYTES }
@@ -107,82 +107,94 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
 // The fixture accepts one HTTP/1.1 request with canonical Content-Length.
 // The parsed configuration supplies listener, upstream, and public model aliases.
 priv fn serve(cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
     defer std.sync.Shared.release_mutex(move cache)
+    let metrics = new_gateway_metrics()
+    defer std.sync.Shared.release_mutex(move metrics)
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("$port\n")?
     let _ = all {
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
-        accept_loop(listener, cfg, cache),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
+        accept_loop(listener, cfg, cache, metrics),
     }
 }
 
 priv fn serve_stateful(cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
     defer std.sync.Shared.release_mutex(move cache)
+    let metrics = new_gateway_metrics()
+    defer std.sync.Shared.release_mutex(move metrics)
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("$port\n")?
     let _ = all {
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
-        accept_loop_stateful(listener, cfg, cache),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics),
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, cfg: GatewayConfig, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>)
-    needs { std.sys.Net, std.sys.Clock } {
+priv fn accept_loop(
+    listener: std.os.Fd,
+    cfg: GatewayConfig,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let client = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => continue
         }
-        handle_client(move client, cfg, cache) catch {
+        handle_client(move client, cfg, cache, metrics) catch {
             std.sys.IoError { .. } => continue
         }
     }
 }
 
-priv fn accept_loop_stateful(listener: std.os.Fd, cfg: GatewayConfig, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } {
+priv fn accept_loop_stateful(
+    listener: std.os.Fd,
+    cfg: GatewayConfig,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let client = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => continue
         }
-        handle_client_stateful(move client, cfg, cache) catch {
+        handle_client_stateful(move client, cfg, cache, metrics) catch {
             std.sys.IoError { .. } => continue
         }
     }
@@ -193,12 +205,14 @@ priv fn handle_v1_with_plugins(
     cfg: GatewayConfig,
     req: HookRequest,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PluginHost } fails { std.sys.IoError } {
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError } {
     let targets = configured_targets(cfg, req.model)
     if targets.is_empty() {
         reply(client, "404 Not Found")?
         return
     }
+    metrics_inc_requests(metrics)
     let principal_subject = ""
     let principal_role = ""
     let key_id = 0u64
@@ -224,6 +238,7 @@ priv fn handle_v1_with_plugins(
                 return
             }
             if access == 3 {
+                metrics_inc_rate_limited(metrics)
                 std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted"))?
                 return
             }
@@ -231,8 +246,8 @@ priv fn handle_v1_with_plugins(
             team_id = found_team_id
         },
     }
-    let primary_upstream = targets[0].0.clone()
-    let primary_model = targets[0].1.clone()
+    let primary_upstream = targets[0].addr.clone()
+    let primary_model = targets[0].model.clone()
     let routed = PluginHost.before_route(RouteContext {
         method: req.method.clone(),
         path: req.path.clone(),
@@ -247,15 +262,18 @@ priv fn handle_v1_with_plugins(
         std.sys.Net.send(client, rejection_http_response(rej))?
         return
     }
-    let effective_targets: Vec<(str, str)> = []
+    let effective_targets: Vec<ResolvedTarget> = []
     if routed.upstream != primary_upstream || routed.upstream_model != primary_model {
-        effective_targets.push((routed.upstream.clone(), routed.upstream_model.clone()))
+        let override_target = targets[0].clone()
+        override_target.addr = routed.upstream.clone()
+        override_target.model = routed.upstream_model.clone()
+        effective_targets.push(override_target)
         for i in 1..targets.len() {
-            effective_targets.push((targets[i].0.clone(), targets[i].1.clone()))
+            effective_targets.push(targets[i].clone())
         }
     } else {
         for i in 0..targets.len() {
-            effective_targets.push((targets[i].0.clone(), targets[i].1.clone()))
+            effective_targets.push(targets[i].clone())
         }
     }
     let fwd = PluginHost.before_forward(ForwardContext {
@@ -279,7 +297,7 @@ priv fn handle_v1_with_plugins(
         std.sys.Net.send(client, rejection_http_response(rej))?
         return
     }
-    let (forwarded, status, usage) = forward_with_cache(
+    let outcome = forward_with_cache(
         client,
         effective_targets,
         CacheForwardRequest {
@@ -291,22 +309,30 @@ priv fn handle_v1_with_plugins(
         cache,
         now_epoch_secs(),
     )
-    if forwarded && key_id > 0 {
-        let _ = record_request(cfg.state_dir, key_id, team_id, req.model, status, usage)
+    metrics_inc_failovers(metrics, outcome.failovers)
+    metrics_add_tokens(metrics, outcome.usage)
+    if outcome.forwarded && key_id > 0 {
+        let _ = record_request_with_policy(cfg.state_dir, key_id, team_id, req.model, outcome.status, outcome.usage, cfg.zero_log)
     }
     let _ = PluginHost.after_response(ResponseContext {
         path: req.path.clone(),
         upstream: routed.upstream.clone(),
         model: routed.upstream_model.clone(),
-        status_code: status,
+        status_code: outcome.status,
         streaming: true,
         principal_subject: principal_subject,
         team_id: team_id,
     }, fwd.executed)
 }
 
-priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } fails { std.sys.IoError } {
+priv fn handle_client_stateful(
+    move client: std.os.Fd,
+    cfg: GatewayConfig,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError } {
+    metrics_inc_active(metrics)
+    defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
     let .Some((request_line, header, body)) = read_request(client)? else { return }
     if request_line == "GET /admin HTTP/1.1" || request_line == "GET / HTTP/1.1" {
@@ -315,6 +341,10 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache
     }
     if request_line == "GET /health HTTP/1.1" {
         std.sys.Net.send(client, health_response())?
+        return
+    }
+    if request_line == "GET /metrics HTTP/1.1" {
+        std.sys.Net.send(client, metrics_response(metrics))?
         return
     }
     if request_line == "GET /v1/models HTTP/1.1" {
@@ -361,7 +391,7 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache
         std.sys.Net.send(client, handle_mcp_stateful(cfg, header, body))?
         return
     }
-    if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings") {
+    if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages") {
         let model = model_name(body) ?? ""
         if PluginHost.is_active() {
             handle_v1_with_plugins(client, cfg, HookRequest {
@@ -370,7 +400,7 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache
                 header_block: header,
                 body: body,
                 model: model,
-            }, cache)?
+            }, cache, metrics)?
             return
         }
         let targets = configured_targets(cfg, model)
@@ -378,6 +408,7 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache
             reply(client, "404 Not Found")?
             return
         }
+        metrics_inc_requests(metrics)
         let (access, key_id, team_id) = gateway_access_details(cfg.state_dir, header, model)
         if access == 0 {
             reply(client, "401 Unauthorized")?
@@ -388,10 +419,11 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache
             return
         }
         if access == 3 {
+            metrics_inc_rate_limited(metrics)
             std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted"))?
             return
         }
-        let (forwarded, status, usage) = forward_with_cache(
+        let outcome = forward_with_cache(
             client,
             targets,
             CacheForwardRequest {
@@ -403,8 +435,10 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache
             cache,
             now_epoch_secs(),
         )
-        if forwarded {
-            let _ = record_request(cfg.state_dir, key_id, team_id, model, status, usage)
+        metrics_inc_failovers(metrics, outcome.failovers)
+        metrics_add_tokens(metrics, outcome.usage)
+        if outcome.forwarded {
+            let _ = record_request_with_policy(cfg.state_dir, key_id, team_id, model, outcome.status, outcome.usage, cfg.zero_log)
         }
         return
     }
@@ -412,8 +446,14 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig, cache
     return
 }
 
-priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>)
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn handle_client(
+    move client: std.os.Fd,
+    cfg: GatewayConfig,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+    metrics_inc_active(metrics)
+    defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
     let .Some((request_line, header, body)) = read_request(client)? else { return }
     if request_line == "GET /admin HTTP/1.1" || request_line == "GET / HTTP/1.1" {
@@ -422,6 +462,10 @@ priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig, cache: view st
     }
     if request_line == "GET /health HTTP/1.1" {
         std.sys.Net.send(client, health_response())?
+        return
+    }
+    if request_line == "GET /metrics HTTP/1.1" {
+        std.sys.Net.send(client, metrics_response(metrics))?
         return
     }
     if request_line == "GET /v1/models HTTP/1.1" {
@@ -451,7 +495,8 @@ priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig, cache: view st
         reply(client, "404 Not Found")?
         return
     }
-    let _ = forward_with_cache(
+    metrics_inc_requests(metrics)
+    let outcome = forward_with_cache(
         client,
         targets,
         CacheForwardRequest {
@@ -463,6 +508,8 @@ priv fn handle_client(move client: std.os.Fd, cfg: GatewayConfig, cache: view st
         cache,
         now_epoch_secs(),
     )
+    metrics_inc_failovers(metrics, outcome.failovers)
+    metrics_add_tokens(metrics, outcome.usage)
     return
 }
 
@@ -478,11 +525,22 @@ priv fn configured_model_aliases(cfg: GatewayConfig) -> str {
     }
 }
 
-priv fn configured_targets(cfg: GatewayConfig, model: str) -> Vec<(str, str)> {
-    if !cfg.config_path.is_empty() { return resolve_route_targets(cfg.file_config, model) }
-    let targets: Vec<(str, str)> = []
+priv fn configured_targets(cfg: GatewayConfig, model: str) -> Vec<ResolvedTarget> {
+    if !cfg.config_path.is_empty() { return resolve_route_targets_full(cfg.file_config, model) }
+    let targets: Vec<ResolvedTarget> = []
     if resolve_upstream_model(cfg.models, model) is .Some(upstream_model) {
-        targets.push((cfg.upstream.clone(), upstream_model))
+        targets.push(ResolvedTarget {
+            name: "default",
+            addr: cfg.upstream.clone(),
+            model: upstream_model,
+            provider: "openai_compat",
+            api_key: "",
+            api_key_env: "",
+            tls: false,
+            base_path: "",
+            anthropic_version: "",
+            api_version: "",
+        })
     }
     targets
 }
@@ -500,7 +558,7 @@ priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.
 }
 
 pub fn run_with_plugins(cfg: GatewayConfig) -> u8
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } {
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
     try {
         if cfg.state_dir.is_empty() {
             serve(cfg)?
