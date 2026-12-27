@@ -11,7 +11,7 @@ pub struct GatewayConfig {
     pub file_config: FileGatewayConfig,
 }
 
-priv fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
+pub fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
     let .Ok(parts) = try endpoint.rsplit_once(":") else { return false }
     if parts.before.is_empty() { return false }
     let port = try {

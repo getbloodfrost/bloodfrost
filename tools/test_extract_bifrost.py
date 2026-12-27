@@ -1,0 +1,232 @@
+import json
+import pathlib
+import sqlite3
+import tempfile
+import unittest
+
+from tools.extract_bifrost import extract_bifrost_bundle
+
+
+def _create_sample_config_db(path: pathlib.Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE config_providers (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                network_config_json TEXT,
+                custom_provider_config_json TEXT
+            );
+            CREATE TABLE config_keys (
+                id TEXT PRIMARY KEY,
+                provider_id TEXT,
+                name TEXT,
+                value TEXT,
+                models_json TEXT,
+                is_encrypted INTEGER DEFAULT 0
+            );
+            CREATE TABLE governance_customers (
+                id TEXT PRIMARY KEY,
+                name TEXT
+            );
+            CREATE TABLE governance_budgets (
+                id TEXT PRIMARY KEY,
+                max_limit REAL,
+                reset_duration TEXT
+            );
+            CREATE TABLE governance_rate_limits (
+                id TEXT PRIMARY KEY,
+                request_max_limit INTEGER,
+                request_reset_duration TEXT,
+                token_max_limit INTEGER,
+                token_reset_duration TEXT
+            );
+            CREATE TABLE governance_teams (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                customer_id TEXT,
+                budget_id TEXT
+            );
+            CREATE TABLE governance_virtual_keys (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                value TEXT,
+                is_active INTEGER,
+                team_id TEXT,
+                customer_id TEXT,
+                budget_id TEXT,
+                rate_limit_id TEXT,
+                is_encrypted INTEGER DEFAULT 0
+            );
+            CREATE TABLE governance_virtual_key_provider_configs (
+                id TEXT PRIMARY KEY,
+                virtual_key_id TEXT,
+                provider TEXT,
+                allowed_models TEXT
+            );
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                email TEXT,
+                password_hash TEXT,
+                role TEXT
+            );
+            CREATE TABLE governance_audit_logs (
+                id TEXT PRIMARY KEY,
+                actor TEXT,
+                action TEXT,
+                target TEXT,
+                detail TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO config_providers VALUES (?, ?, ?, ?)",
+            ("p1", "local-vllm", json.dumps({"base_url": "http://127.0.0.1:8000/v1"}), ""),
+        )
+        conn.execute(
+            "INSERT INTO config_providers VALUES (?, ?, ?, ?)",
+            ("p2", "openai", json.dumps({"base_url": "https://api.openai.com/v1"}), ""),
+        )
+        conn.execute(
+            "INSERT INTO config_keys VALUES (?, ?, ?, ?, ?, ?)",
+            ("k1", "p1", "local", "", json.dumps(["llama-3-8b"]), 0),
+        )
+        conn.execute(
+            "INSERT INTO config_keys VALUES (?, ?, ?, ?, ?, ?)",
+            ("k2", "p2", "prod", "ciphertext", json.dumps(["gpt-4o"]), 1),
+        )
+        conn.execute("INSERT INTO governance_customers VALUES (?, ?)", ("c1", "acme"))
+        conn.execute("INSERT INTO governance_budgets VALUES (?, ?, ?)", ("b1", 50.0, "1M"))
+        conn.execute("INSERT INTO governance_rate_limits VALUES (?, ?, ?, ?, ?)", ("rl1", 60, "1m", 0, ""))
+        conn.execute("INSERT INTO governance_teams VALUES (?, ?, ?, ?)", ("t1", "platform", "c1", "b1"))
+        conn.execute(
+            "INSERT INTO governance_virtual_keys VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("vk1", "dev-key", "sk-bf-sqlite-123", 1, "t1", "", "b1", "rl1", 0),
+        )
+        conn.execute(
+            "INSERT INTO governance_virtual_keys VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("vk2", "enc-key", "cipherblob", 1, "t1", "", "", "", 1),
+        )
+        conn.execute(
+            "INSERT INTO governance_virtual_key_provider_configs VALUES (?, ?, ?, ?)",
+            ("pc1", "vk1", "local-vllm", json.dumps(["llama-3-8b"])),
+        )
+        conn.execute(
+            "INSERT INTO users VALUES (?, ?, ?, ?)",
+            ("u1", "admin@example.test", "$2a$12$neverexported", "admin"),
+        )
+        conn.execute(
+            "INSERT INTO governance_audit_logs VALUES (?, ?, ?, ?, ?)",
+            ("a1", "admin@example.test", "key.create", "dev-key", "initial"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _create_sample_logs_db(path: pathlib.Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE logs (
+                id TEXT PRIMARY KEY,
+                virtual_key_id TEXT,
+                virtual_key_name TEXT,
+                model TEXT,
+                status TEXT,
+                token_usage TEXT,
+                timestamp TEXT
+            );
+            """
+        )
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO logs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"log-{i}",
+                    "vk1",
+                    "dev-key",
+                    "llama-3-8b",
+                    "success",
+                    json.dumps({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
+                    f"2026-12-27T10:00:0{i}Z",
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class ExtractBifrostTests(unittest.TestCase):
+    def test_extracts_sqlite_config_and_logs_without_exporting_password_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg_db = root / "config.db"
+            logs_db = root / "logs.db"
+            _create_sample_config_db(cfg_db)
+            _create_sample_logs_db(logs_db)
+
+            bundle = extract_bifrost_bundle(config_db=cfg_db, logs_db=logs_db, max_logs=3)
+
+            self.assertIn("local-vllm", bundle["providers"])
+            self.assertIn("openai", bundle["providers"])
+            self.assertEqual(len(bundle["governance"]["teams"]), 1)
+            self.assertEqual(len(bundle["governance"]["virtual_keys"]), 2)
+
+            vk1 = bundle["governance"]["virtual_keys"][0]
+            self.assertEqual(vk1["value"], "sk-bf-sqlite-123")
+            self.assertEqual(vk1["provider_configs"][0]["allowed_models"], ["llama-3-8b"])
+            # Cumulative usage covers all 5 logs even though max_logs=3
+            self.assertEqual(vk1["usage"], {
+                "requests": 5,
+                "prompt_tokens": 50,
+                "completion_tokens": 25,
+                "total_tokens": 75,
+            })
+
+            vk2 = bundle["governance"]["virtual_keys"][1]
+            self.assertTrue(vk2["value"].startswith("enc:"))
+
+            # Password hash is never included in extracted users
+            self.assertEqual(len(bundle["users"]), 1)
+            self.assertNotIn("password_hash", bundle["users"][0])
+            self.assertNotIn("neverexported", json.dumps(bundle))
+
+            # Logs trimmed to max_logs=3 with an explicit warning
+            self.assertEqual(len(bundle["request_logs"]), 3)
+            self.assertEqual(bundle["request_logs"][0]["status"], 200)
+            self.assertGreater(bundle["request_logs"][0]["timestamp"], 0)
+            warning_kinds = {w["kind"] for w in bundle["warnings"]}
+            self.assertIn("provider_key", warning_kinds)
+            self.assertIn("request_log_extract_limit", warning_kinds)
+
+    def test_merges_config_json_and_preserves_unsupported_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_json = pathlib.Path(tmp) / "config.json"
+            cfg_json.write_text(
+                json.dumps({
+                    "providers": {
+                        "local": {
+                            "network_config": {"base_url": "http://127.0.0.1:8000"},
+                            "keys": [{"name": "local", "value": "", "models": ["alpha"]}],
+                        }
+                    },
+                    "governance": {
+                        "virtual_keys": [
+                            {"id": "vk1", "name": "dev", "value": "sk-bf-1", "allowed_models": ["alpha"]}
+                        ]
+                    },
+                    "mcp": {"servers": [{"name": "docs"}]},
+                }),
+                encoding="utf-8",
+            )
+            bundle = extract_bifrost_bundle(config_json=cfg_json)
+            self.assertIn("local", bundle["providers"])
+            self.assertEqual(len(bundle["governance"]["virtual_keys"]), 1)
+            self.assertIn("mcp", bundle)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -950,7 +950,7 @@ pub fn gateway_access(dir: str, header_block: str, model: str) -> u64
 
 pub fn gateway_access_details(dir: str, header_block: str, model: str) -> (u64, u64, u64)
     needs { std.sys.Fs, std.sys.Clock } {
-    let token = extract_bearer(header_block) ?? ""
+    let token = extract_gateway_key(header_block) ?? ""
     let now_secs = now_epoch_secs()
     let access = try {
         std.sys.Fs.make_dir_all(dir)?

@@ -35,6 +35,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check Python tools compile and pass tests
+        run: |
+          python3 -m py_compile tools/extract_bifrost.py tools/test_extract_bifrost.py
+          python3 -m unittest discover -s tools -p "test_*.py" -v
       - name: Check admin_ui self-containment and security invariants
         run: |
           python3 - <<'PY'

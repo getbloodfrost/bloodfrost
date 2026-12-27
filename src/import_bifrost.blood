@@ -1,0 +1,1293 @@
+namespace mini_proxy
+
+@derive(std.Json)
+pub struct ImportSkipItem {
+    pub kind: str,
+    pub name: str,
+    pub reason: str,
+}
+
+@derive(std.Json, Copy)
+pub struct ImportCounts {
+    pub teams: u64 = 0,
+    pub virtual_keys: u64 = 0,
+    pub upstreams: u64 = 0,
+    pub routes: u64 = 0,
+    pub request_logs: u64 = 0,
+    pub audit_logs: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct ImportReport {
+    pub dry_run: bool = false,
+    pub config_written: bool = false,
+    pub imported: ImportCounts = ImportCounts {},
+    pub skipped: Vec<ImportSkipItem> = [],
+}
+
+priv struct ImportCli {
+    input_path: str,
+    state_dir: str,
+    out_config: str,
+    dry_run: bool,
+}
+
+priv struct ImportedRateLimit {
+    id: str,
+    request_max_limit: u64,
+    request_reset_duration: str,
+    token_max_limit: u64,
+    token_reset_duration: str,
+}
+
+priv struct TeamLink {
+    source_id: str,
+    bloodfrost_id: u64,
+}
+
+priv struct KeyLink {
+    source_id: str,
+    source_name: str,
+    bloodfrost_id: u64,
+    bloodfrost_team_id: u64,
+    had_explicit_usage: bool,
+}
+
+priv struct ImportResult {
+    report: ImportReport,
+    gateway_config: FileGatewayConfig,
+}
+
+priv fn parse_import_cli(args: Vec<str>) -> Option<ImportCli> {
+    if args.is_empty() || args[0] != "import-bifrost" { return .None }
+    let input_path = ""
+    let state_dir = ""
+    let out_config = ""
+    let dry_run = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--input" || arg == "--state" || arg == "--out-config" {
+            i += 1
+            if i >= args.len() { return .None }
+            let value = args[i].clone()
+            if value.is_empty() || value.starts_with("--") { return .None }
+            if arg == "--input" {
+                input_path = value
+            } else if arg == "--state" {
+                state_dir = value
+            } else {
+                out_config = value
+            }
+        } else if arg == "--dry-run" {
+            dry_run = true
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if input_path.is_empty() || state_dir.is_empty() { return .None }
+    .Some(ImportCli {
+        input_path: input_path,
+        state_dir: state_dir,
+        out_config: out_config,
+        dry_run: dry_run,
+    })
+}
+
+priv fn push_skip(mut report: ImportReport, move item: ImportSkipItem) {
+    report.skipped.push(move item)
+}
+
+priv fn str_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(child) = node.get(key) else { return "" }
+    child.as_str() ?? ""
+}
+
+priv fn u64_field(node: std.json.DocNode, key: str) -> u64 {
+    let .Some(child) = node.get(key) else { return 0 }
+    child.as_u64() ?? 0
+}
+
+priv fn bool_field(node: std.json.DocNode, key: str, default_value: bool) -> bool {
+    let .Some(child) = node.get(key) else { return default_value }
+    child.as_bool() ?? default_value
+}
+
+priv fn alloc_state_id(mut state: GatewayState) -> u64 {
+    let id = state.next_id
+    state.next_id += 1
+    id
+}
+
+priv fn string_list_same_set(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if !right.contains(left[i]) { return false }
+    }
+    true
+}
+
+priv fn push_unique_model(mut models: Vec<str>, model: str, owner_name: str, mut report: ImportReport) {
+    let trimmed = model.trim()
+    if trimmed.is_empty() { return }
+    if trimmed == "*" {
+        push_skip(mut report, ImportSkipItem {
+            kind: "model_wildcard",
+            name: owner_name.clone(),
+            reason: "wildcard '*' allowed_models is not supported; configure explicit model names",
+        })
+        return
+    }
+    if !models.contains(trimmed) {
+        models.push(trimmed)
+    }
+}
+
+priv fn collect_str_array_models(arr: std.json.DocNode, owner_name: str, mut models: Vec<str>, mut report: ImportReport) {
+    if !arr.is_array() { return }
+    let elems = arr.elems()
+    loop {
+        let .Some(elem) = elems.next(arr) else { break }
+        if elem.as_str() is .Some(model) {
+            push_unique_model(mut models, model, owner_name, mut report)
+        }
+    }
+}
+
+priv fn parse_rate_limit_node(node: std.json.DocNode, fallback_id: str) -> ImportedRateLimit {
+    let id = str_field(node, "id")
+    if id.is_empty() { id = fallback_id.clone() }
+    ImportedRateLimit {
+        id: id,
+        request_max_limit: u64_field(node, "request_max_limit"),
+        request_reset_duration: str_field(node, "request_reset_duration"),
+        token_max_limit: u64_field(node, "token_max_limit"),
+        token_reset_duration: str_field(node, "token_reset_duration"),
+    }
+}
+
+priv fn is_minute_duration(dur: str) -> bool {
+    dur == "1m" || dur == "60s"
+}
+
+priv fn apply_rate_limit(limit: ImportedRateLimit, owner_name: str, mut report: ImportReport) -> u64 {
+    let rpm = 0u64
+    if limit.request_max_limit > 0 {
+        if is_minute_duration(limit.request_reset_duration) {
+            rpm = limit.request_max_limit
+        } else {
+            let dur = if limit.request_reset_duration.is_empty() { "unspecified" } else { limit.request_reset_duration.clone() }
+            let reason = "request rate limit duration '$dur' does not map to Bloodfrost 60s rpm_limit"
+            push_skip(mut report, ImportSkipItem {
+                kind: "rate_limit",
+                name: owner_name.clone(),
+                reason: reason,
+            })
+        }
+    }
+    if limit.token_max_limit > 0 {
+        let dur = if limit.token_reset_duration.is_empty() { "rolling" } else { limit.token_reset_duration.clone() }
+        let reason = "token rate limit ($dur) does not map to Bloodfrost lifetime max_tokens"
+        push_skip(mut report, ImportSkipItem {
+            kind: "rate_limit",
+            name: owner_name.clone(),
+            reason: reason,
+        })
+    }
+    rpm
+}
+
+priv fn find_rate_limit(limits: Vec<ImportedRateLimit>, id: str) -> Option<ImportedRateLimit> {
+    for i in 0..limits.len() {
+        if limits[i].id == id { return .Some(limits[i].clone()) }
+    }
+    .None
+}
+
+priv fn is_non_openai_provider(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "anthropic") ||
+        std.text.eq_ignore_ascii_case(name, "bedrock") ||
+        std.text.eq_ignore_ascii_case(name, "vertex") ||
+        std.text.eq_ignore_ascii_case(name, "cohere") ||
+        std.text.eq_ignore_ascii_case(name, "gemini") ||
+        std.text.eq_ignore_ascii_case(name, "azure") ||
+        std.text.eq_ignore_ascii_case(name, "elevenlabs") ||
+        std.text.eq_ignore_ascii_case(name, "huggingface")
+}
+
+priv fn parse_plain_http_endpoint(base_url: str) -> Option<str> {
+    let trimmed = base_url.trim()
+    if !trimmed.starts_with("http://") { return .None }
+    let rest = trimmed[7..]
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let path = rest[slash..].clone()
+    if !path.is_empty() && path != "/" && path != "/v1" && path != "/v1/" {
+        return .None
+    }
+    if !valid_endpoint(authority, false) { return .None }
+    .Some(authority)
+}
+
+priv fn provider_has_secret_key(provider_node: std.json.DocNode) -> bool {
+    let .Some(keys) = provider_node.get("keys") else { return false }
+    if !keys.is_array() { return false }
+    let elems = keys.elems()
+    loop {
+        let .Some(key_node) = elems.next(keys) else { break }
+        if !str_field(key_node, "value").trim().is_empty() { return true }
+    }
+    false
+}
+
+priv fn add_route_target(mut routes: Vec<ModelRoute>, upstream_name: str, model: str) -> bool {
+    for i in 0..routes.len() {
+        if routes[i].model == model {
+            for j in 0..routes[i].targets.len() {
+                if routes[i].targets[j].upstream == upstream_name && routes[i].targets[j].model == model {
+                    return false
+                }
+            }
+            routes[i].targets.push(RouteTarget {
+                upstream: upstream_name.clone(),
+                model: model.clone(),
+            })
+            return false
+        }
+    }
+    routes.push(ModelRoute {
+        model: model.clone(),
+        targets: [RouteTarget {
+            upstream: upstream_name.clone(),
+            model: model.clone(),
+        }],
+    })
+    true
+}
+
+priv fn import_providers(root: std.json.DocNode, mut cfg: FileGatewayConfig, mut report: ImportReport) {
+    let .Some(providers) = root.get("providers") else { return }
+    if !providers.is_object() { return }
+    let fields = providers.fields()
+    loop {
+        let .Some(field) = fields.next(providers) else { break }
+        let name = field.key_str()
+        let node = field.value
+        if !node.is_object() { continue }
+
+        let base_type = ""
+        if node.get("custom_provider_config") is .Some(custom_cfg) {
+            base_type = str_field(custom_cfg, "base_provider_type")
+        }
+        if is_non_openai_provider(name) || (!base_type.is_empty() && !std.text.eq_ignore_ascii_case(base_type, "openai")) {
+            push_skip(mut report, ImportSkipItem {
+                kind: "provider",
+                name: name,
+                reason: "non-OpenAI provider protocol is not supported by Bloodfrost",
+            })
+            continue
+        }
+
+        let base_url = str_field(node, "base_url")
+        if base_url.is_empty() {
+            if node.get("network_config") is .Some(net_cfg) {
+                base_url = str_field(net_cfg, "base_url")
+            }
+        }
+        if base_url.is_empty() || base_url.trim().starts_with("https://") {
+            push_skip(mut report, ImportSkipItem {
+                kind: "provider",
+                name: name,
+                reason: "HTTPS or default cloud provider endpoints are not supported (Bloodfrost forwards plain HTTP host:port upstreams)",
+            })
+            continue
+        }
+        let .Some(addr) = parse_plain_http_endpoint(base_url) else {
+            push_skip(mut report, ImportSkipItem {
+                kind: "provider",
+                name: name,
+                reason: "base_url must be plain http://host:port (with optional /v1 path)",
+            })
+            continue
+        }
+        if provider_has_secret_key(node) {
+            push_skip(mut report, ImportSkipItem {
+                kind: "provider",
+                name: name,
+                reason: "provider requires upstream API key authentication, which Bloodfrost does not inject yet",
+            })
+            continue
+        }
+
+        cfg.upstreams.push(UpstreamDef {
+            name: name.clone(),
+            addr: addr,
+        })
+        report.imported.upstreams += 1
+
+        let models: Vec<str> = []
+        if node.get("models") is .Some(top_models) {
+            collect_str_array_models(top_models, name, mut models, mut report)
+        }
+        if node.get("keys") is .Some(keys) {
+            if keys.is_array() {
+                let elems = keys.elems()
+                loop {
+                    let .Some(key_node) = elems.next(keys) else { break }
+                    if key_node.get("models") is .Some(key_models) {
+                        collect_str_array_models(key_models, name, mut models, mut report)
+                    }
+                }
+            }
+        }
+        for i in 0..models.len() {
+            if add_route_target(mut cfg.routes, name, models[i]) {
+                report.imported.routes += 1
+            }
+        }
+    }
+}
+
+priv fn report_unsupported_sections(root: std.json.DocNode, mut report: ImportReport) {
+    let sections: Vec<str> = [
+        "mcp",
+        "plugins",
+        "guardrails",
+        "cache",
+        "routing_rules",
+        "webhooks",
+        "prompt_repository",
+        "oauth",
+    ]
+    for i in 0..sections.len() {
+        let section = sections[i].clone()
+        if root.get(section) is .Some(node) {
+            if !node.is_null() && ((node.is_array() && node.len() > 0) || (node.is_object() && node.len() > 0)) {
+                push_skip(mut report, ImportSkipItem {
+                    kind: "section",
+                    name: section,
+                    reason: "Bifrost feature section is not imported; configure Bloodfrost natively if needed",
+                })
+            }
+        }
+    }
+}
+
+priv fn report_preexisting_warnings(root: std.json.DocNode, mut report: ImportReport) {
+    let .Some(warnings) = root.get("warnings") else { return }
+    if !warnings.is_array() { return }
+    let elems = warnings.elems()
+    loop {
+        let .Some(item) = elems.next(warnings) else { break }
+        if !item.is_object() { continue }
+        let kind = str_field(item, "kind")
+        let name = str_field(item, "name")
+        let reason = str_field(item, "reason")
+        if kind.is_empty() { kind = "warning" }
+        if reason.is_empty() { continue }
+        push_skip(mut report, ImportSkipItem {
+            kind: kind,
+            name: name,
+            reason: reason,
+        })
+    }
+}
+
+priv fn report_skipped_users(root: std.json.DocNode, mut report: ImportReport) {
+    let .Some(users) = root.get("users") else { return }
+    if !users.is_array() { return }
+    let elems = users.elems()
+    loop {
+        let .Some(user) = elems.next(users) else { break }
+        if !user.is_object() { continue }
+        let email = str_field(user, "email")
+        if email.is_empty() { email = str_field(user, "id") }
+        push_skip(mut report, ImportSkipItem {
+            kind: "user",
+            name: email,
+            reason: "passwords and SSO identities are not portable; create users via /api/users",
+        })
+    }
+}
+
+priv fn find_team_by_name(state: GatewayState, name: str) -> Option<u64> {
+    for i in 0..state.teams.len() {
+        if state.teams[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_team_link(links: Vec<TeamLink>, source_id: str) -> Option<u64> {
+    for i in 0..links.len() {
+        if links[i].source_id == source_id { return .Some(links[i].bloodfrost_id) }
+    }
+    .None
+}
+
+priv fn find_team_index_by_id(state: GatewayState, id: u64) -> Option<u64> {
+    for i in 0..state.teams.len() {
+        if state.teams[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_key_index_by_id(state: GatewayState, id: u64) -> Option<u64> {
+    for i in 0..state.keys.len() {
+        if state.keys[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn key_already_imported(state: GatewayState, team_id: u64, secret: str) -> Option<u64> {
+    for i in 0..state.keys.len() {
+        if state.keys[i].team_id == team_id {
+            let candidate = hash_secret(secret, decimal_u64(state.keys[i].id))
+            if std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(state.keys[i].secret_hash)) {
+                return .Some(state.keys[i].id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn decimal_u64(value: u64) -> str {
+    let out = ""
+    out.push_u64(value)
+    out
+}
+
+priv fn is_encrypted_or_unresolved_secret(value: str) -> Option<str> {
+    if value.is_empty() {
+        return .Some("missing virtual key secret value")
+    }
+    if value.starts_with("env.") {
+        return .Some("unresolved env.* reference; supply resolved secret value to import")
+    }
+    if value.starts_with("enc:") || value.starts_with("aes:") || value.starts_with("bifrost_enc:") {
+        return .Some("encrypted virtual key value; decrypt before importing or rotate after import")
+    }
+    let parts = value.split_whitespace()
+    if parts.len() != 1 || parts[0] != value {
+        return .Some("virtual key value contains leading, trailing, or internal whitespace")
+    }
+    .None
+}
+
+priv fn import_governance(
+    root: std.json.DocNode,
+    mut state: GatewayState,
+    mut report: ImportReport,
+) -> Vec<KeyLink> {
+    let key_links: Vec<KeyLink> = []
+    let .Some(gov) = root.get("governance") else { return key_links }
+    if !gov.is_object() { return key_links }
+
+    if gov.get("customers") is .Some(customers) {
+        if customers.is_array() {
+            let elems = customers.elems()
+            loop {
+                let .Some(cust) = elems.next(customers) else { break }
+                let cname = str_field(cust, "name")
+                if cname.is_empty() { cname = str_field(cust, "id") }
+                push_skip(mut report, ImportSkipItem {
+                    kind: "customer",
+                    name: cname,
+                    reason: "Bloodfrost models teams only; customer hierarchy and budgets are not imported",
+                })
+            }
+        }
+    }
+
+    if gov.get("budgets") is .Some(budgets) {
+        if budgets.is_array() {
+            let elems = budgets.elems()
+            loop {
+                let .Some(budget) = elems.next(budgets) else { break }
+                let bid = str_field(budget, "id")
+                if bid.is_empty() { bid = "unnamed-budget" }
+                push_skip(mut report, ImportSkipItem {
+                    kind: "budget",
+                    name: bid,
+                    reason: "USD rolling budgets do not map to Bloodfrost lifetime request/token limits",
+                })
+            }
+        }
+    }
+
+    let rate_limits: Vec<ImportedRateLimit> = []
+    if gov.get("rate_limits") is .Some(rls) {
+        if rls.is_array() {
+            let elems = rls.elems()
+            loop {
+                let .Some(rl) = elems.next(rls) else { break }
+                if rl.is_object() {
+                    rate_limits.push(parse_rate_limit_node(rl, ""))
+                }
+            }
+        }
+    }
+
+    let team_links: Vec<TeamLink> = []
+    if gov.get("teams") is .Some(teams) {
+        if teams.is_array() {
+            let elems = teams.elems()
+            loop {
+                let .Some(team_node) = elems.next(teams) else { break }
+                if !team_node.is_object() { continue }
+                let source_id = str_field(team_node, "id")
+                let name = str_field(team_node, "name")
+                if name.is_empty() { name = source_id.clone() }
+                if name.is_empty() {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "team",
+                        name: "",
+                        reason: "team is missing both id and name",
+                    })
+                    continue
+                }
+                if !str_field(team_node, "customer_id").is_empty() {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "team_customer_link",
+                        name: name.clone(),
+                        reason: "customer ownership dropped (Bloodfrost has teams only)",
+                    })
+                }
+                if !str_field(team_node, "budget_id").is_empty() || team_node.get("budget").is_some() {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "team_budget",
+                        name: name.clone(),
+                        reason: "team USD rolling budget is not enforced by Bloodfrost",
+                    })
+                }
+                let allowed: Vec<str> = []
+                if team_node.get("allowed_models") is .Some(am) {
+                    collect_str_array_models(am, name, mut allowed, mut report)
+                }
+                let bf_team_id = if find_team_by_name(state, name) is .Some(existing_at) {
+                    state.teams[existing_at].id
+                } else {
+                    let new_id = alloc_state_id(mut state)
+                    state.teams.push(Team {
+                        id: new_id,
+                        name: name.clone(),
+                        allowed_models: allowed,
+                        members: [],
+                    })
+                    report.imported.teams += 1
+                    new_id
+                }
+                if !source_id.is_empty() {
+                    team_links.push(TeamLink {
+                        source_id: source_id,
+                        bloodfrost_id: bf_team_id,
+                    })
+                }
+            }
+        }
+    }
+
+    if gov.get("virtual_keys") is .Some(vks) {
+        if vks.is_array() {
+            let elems = vks.elems()
+            loop {
+                let .Some(vk) = elems.next(vks) else { break }
+                if !vk.is_object() { continue }
+                let source_id = str_field(vk, "id")
+                let name = str_field(vk, "name")
+                if name.is_empty() { name = source_id.clone() }
+                if name.is_empty() { name = "unnamed-key" }
+
+                let secret = str_field(vk, "value")
+                if is_encrypted_or_unresolved_secret(secret) is .Some(bad_reason) {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "virtual_key",
+                        name: name,
+                        reason: bad_reason,
+                    })
+                    continue
+                }
+
+                let src_team_id = str_field(vk, "team_id")
+                let src_customer_id = str_field(vk, "customer_id")
+                if src_team_id.is_empty() && !src_customer_id.is_empty() {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "virtual_key",
+                        name: name,
+                        reason: "customer-scoped virtual keys are not supported (Bloodfrost scopes keys to teams)",
+                    })
+                    continue
+                }
+
+                let key_models: Vec<str> = []
+                if vk.get("allowed_models") is .Some(am) {
+                    collect_str_array_models(am, name, mut key_models, mut report)
+                }
+                if vk.get("provider_configs") is .Some(pcs) {
+                    if pcs.is_array() {
+                        let pc_elems = pcs.elems()
+                        loop {
+                            let .Some(pc) = pc_elems.next(pcs) else { break }
+                            if pc.get("allowed_models") is .Some(pc_models) {
+                                collect_str_array_models(pc_models, name, mut key_models, mut report)
+                            }
+                        }
+                    }
+                }
+
+                let bf_team_id = 0u64
+                if !src_team_id.is_empty() {
+                    let .Some(mapped_id) = find_team_link(team_links, src_team_id) else {
+                        push_skip(mut report, ImportSkipItem {
+                            kind: "virtual_key",
+                            name: name,
+                            reason: "references unknown team_id '$src_team_id'",
+                        })
+                        continue
+                    }
+                    let .Some(team_at) = find_team_index_by_id(state, mapped_id) else { continue }
+                    if !key_models.is_empty() {
+                        if state.teams[team_at].allowed_models.is_empty() {
+                            state.teams[team_at].allowed_models = key_models.clone()
+                        } else if !string_list_same_set(state.teams[team_at].allowed_models, key_models) {
+                            push_skip(mut report, ImportSkipItem {
+                                kind: "virtual_key",
+                                name: name,
+                                reason: "per-key allowed_models differs from team allowlist; Bloodfrost enforces allowed_models per team",
+                            })
+                            continue
+                        }
+                    }
+                    bf_team_id = mapped_id
+                } else {
+                    let scoped_team_name = "vk:$name"
+                    if find_team_by_name(state, scoped_team_name) is .Some(existing_at) {
+                        if !key_models.is_empty() && !state.teams[existing_at].allowed_models.is_empty() &&
+                            !string_list_same_set(state.teams[existing_at].allowed_models, key_models) {
+                            push_skip(mut report, ImportSkipItem {
+                                kind: "virtual_key",
+                                name: name,
+                                reason: "conflicting allowed_models for existing standalone team '$scoped_team_name'",
+                            })
+                            continue
+                        }
+                        bf_team_id = state.teams[existing_at].id
+                    } else {
+                        let new_team_id = alloc_state_id(mut state)
+                        state.teams.push(Team {
+                            id: new_team_id,
+                            name: scoped_team_name,
+                            allowed_models: key_models.clone(),
+                            members: [],
+                        })
+                        report.imported.teams += 1
+                        bf_team_id = new_team_id
+                    }
+                }
+
+                if key_already_imported(state, bf_team_id, secret) is .Some(existing_key_id) {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "virtual_key",
+                        name: name.clone(),
+                        reason: "already imported",
+                    })
+                    key_links.push(KeyLink {
+                        source_id: source_id,
+                        source_name: name,
+                        bloodfrost_id: existing_key_id,
+                        bloodfrost_team_id: bf_team_id,
+                        had_explicit_usage: true,
+                    })
+                    continue
+                }
+
+                if !str_field(vk, "budget_id").is_empty() || vk.get("budget").is_some() {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "key_budget",
+                        name: name.clone(),
+                        reason: "USD rolling budget on virtual key is not enforced by Bloodfrost",
+                    })
+                }
+
+                let rpm_limit = 0u64
+                if vk.get("rate_limit") is .Some(inline_rl) {
+                    if inline_rl.is_object() {
+                        rpm_limit = apply_rate_limit(parse_rate_limit_node(inline_rl, ""), name, mut report)
+                    }
+                } else {
+                    let rl_id = str_field(vk, "rate_limit_id")
+                    if !rl_id.is_empty() {
+                        if find_rate_limit(rate_limits, rl_id) is .Some(found_rl) {
+                            rpm_limit = apply_rate_limit(found_rl, name, mut report)
+                        } else {
+                            push_skip(mut report, ImportSkipItem {
+                                kind: "rate_limit",
+                                name: name.clone(),
+                                reason: "references unknown rate_limit_id '$rl_id'",
+                            })
+                        }
+                    }
+                }
+
+                let new_key_id = alloc_state_id(mut state)
+                let new_key = make_virtual_key(new_key_id, bf_team_id, name, secret)
+                new_key.revoked = !bool_field(vk, "is_active", true)
+                new_key.rpm_limit = rpm_limit
+
+                let had_usage = false
+                if vk.get("usage") is .Some(usage_node) {
+                    if usage_node.is_object() {
+                        new_key.requests = u64_field(usage_node, "requests")
+                        new_key.prompt_tokens = u64_field(usage_node, "prompt_tokens")
+                        new_key.completion_tokens = u64_field(usage_node, "completion_tokens")
+                        new_key.total_tokens = u64_field(usage_node, "total_tokens")
+                        had_usage = true
+                    }
+                }
+
+                state.keys.push(new_key)
+                report.imported.virtual_keys += 1
+                key_links.push(KeyLink {
+                    source_id: source_id,
+                    source_name: name,
+                    bloodfrost_id: new_key_id,
+                    bloodfrost_team_id: bf_team_id,
+                    had_explicit_usage: had_usage,
+                })
+            }
+        }
+    }
+
+    key_links
+}
+
+priv fn find_key_link(links: Vec<KeyLink>, source_id: str, source_name: str) -> Option<KeyLink> {
+    for i in 0..links.len() {
+        if !source_id.is_empty() && links[i].source_id == source_id {
+            return .Some(links[i].clone())
+        }
+        if !source_name.is_empty() && links[i].source_name == source_name {
+            return .Some(links[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn import_request_logs(
+    root: std.json.DocNode,
+    key_links: Vec<KeyLink>,
+    mut state: GatewayState,
+    mut report: ImportReport,
+) {
+    let .Some(logs) = root.get("request_logs") else { return }
+    if !logs.is_array() { return }
+    let elems = logs.elems()
+    loop {
+        let .Some(entry) = elems.next(logs) else { break }
+        if !entry.is_object() { continue }
+        let src_key_id = str_field(entry, "virtual_key_id")
+        let src_key_name = str_field(entry, "virtual_key_name")
+        let model = str_field(entry, "model")
+        let .Some(link) = find_key_link(key_links, src_key_id, src_key_name) else {
+            let label = if !src_key_id.is_empty() { src_key_id } else if !src_key_name.is_empty() { src_key_name } else { model.clone() }
+            push_skip(mut report, ImportSkipItem {
+                kind: "request_log",
+                name: label,
+                reason: "no matching imported virtual key",
+            })
+            continue
+        }
+        let status = u64_field(entry, "status")
+        let prompt_tokens = u64_field(entry, "prompt_tokens")
+        let completion_tokens = u64_field(entry, "completion_tokens")
+        let total_tokens = u64_field(entry, "total_tokens")
+        if total_tokens == 0 && (prompt_tokens > 0 || completion_tokens > 0) {
+            total_tokens = prompt_tokens + completion_tokens
+        }
+        let timestamp = u64_field(entry, "timestamp")
+
+        if !link.had_explicit_usage {
+            if find_key_index_by_id(state, link.bloodfrost_id) is .Some(key_at) {
+                state.keys[key_at].requests += 1
+                state.keys[key_at].prompt_tokens += prompt_tokens
+                state.keys[key_at].completion_tokens += completion_tokens
+                state.keys[key_at].total_tokens += total_tokens
+            }
+        }
+
+        let log_id = alloc_state_id(mut state)
+        state.request_logs.push(RequestLog {
+            id: log_id,
+            key_id: link.bloodfrost_id,
+            team_id: link.bloodfrost_team_id,
+            model: model,
+            status: status,
+            prompt_tokens: prompt_tokens,
+            completion_tokens: completion_tokens,
+            total_tokens: total_tokens,
+            timestamp: timestamp,
+        })
+        report.imported.request_logs += 1
+    }
+
+    if state.request_logs.len() > 500 {
+        let trimmed = state.request_logs.len() - 500
+        state.request_logs.drop_front(trimmed)
+        if report.imported.request_logs > trimmed {
+            report.imported.request_logs -= trimmed
+        } else {
+            report.imported.request_logs = 0
+        }
+        let trimmed_text = decimal_u64(trimmed)
+        push_skip(mut report, ImportSkipItem {
+            kind: "request_log_cap",
+            name: "state.request_logs",
+            reason: "trimmed $trimmed_text oldest log entries to honor Bloodfrost 500-entry retention cap",
+        })
+    }
+}
+
+priv fn import_audit_logs(root: std.json.DocNode, mut state: GatewayState, mut report: ImportReport) {
+    let .Some(logs) = root.get("audit_logs") else { return }
+    if !logs.is_array() { return }
+    let elems = logs.elems()
+    loop {
+        let .Some(entry) = elems.next(logs) else { break }
+        if !entry.is_object() { continue }
+        let actor = str_field(entry, "actor")
+        let action = str_field(entry, "action")
+        let target = str_field(entry, "target")
+        let detail = str_field(entry, "detail")
+        if action.is_empty() {
+            push_skip(mut report, ImportSkipItem {
+                kind: "audit_log",
+                name: target,
+                reason: "audit entry is missing action",
+            })
+            continue
+        }
+        if actor.is_empty() { actor = "bifrost" }
+        let id = alloc_state_id(mut state)
+        state.audit_logs.push(AuditEntry {
+            id: id,
+            actor: actor,
+            action: action,
+            target: target,
+            detail: detail,
+        })
+        report.imported.audit_logs += 1
+    }
+}
+
+priv fn apply_bifrost_json(
+    payload: str,
+    state_dir: str,
+    dry_run: bool,
+    mut state: GatewayState,
+) -> ImportResult fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(payload)?
+    let root = doc.root()
+    if !root.is_object() {
+        return ImportResult {
+            report: ImportReport {
+                dry_run: dry_run,
+                skipped: [ImportSkipItem {
+                    kind: "document",
+                    name: "root",
+                    reason: "expected top-level JSON object",
+                }],
+            },
+            gateway_config: FileGatewayConfig {
+                listen: "127.0.0.1:0",
+                state_dir: state_dir.clone(),
+                upstreams: [],
+                routes: [],
+            },
+        }
+    }
+
+    let report = ImportReport { dry_run: dry_run }
+    let cfg = FileGatewayConfig {
+        listen: "127.0.0.1:8081",
+        state_dir: state_dir.clone(),
+        upstreams: [],
+        routes: [],
+    }
+
+    report_preexisting_warnings(root, mut report)
+    report_unsupported_sections(root, mut report)
+    report_skipped_users(root, mut report)
+    import_providers(root, mut cfg, mut report)
+    let key_links = import_governance(root, mut state, mut report)
+    import_request_logs(root, key_links, mut state, mut report)
+    import_audit_logs(root, mut state, mut report)
+
+    if !dry_run && (report.imported.teams > 0 || report.imported.virtual_keys > 0 || report.imported.request_logs > 0 || report.imported.audit_logs > 0) {
+        let audit_id = alloc_state_id(mut state)
+        let teams_n = decimal_u64(report.imported.teams)
+        let keys_n = decimal_u64(report.imported.virtual_keys)
+        state.audit_logs.push(AuditEntry {
+            id: audit_id,
+            actor: "import-bifrost",
+            action: "import.bifrost",
+            target: "state",
+            detail: "teams=$teams_n keys=$keys_n",
+        })
+    }
+
+    ImportResult {
+        report: report,
+        gateway_config: cfg,
+    }
+}
+
+priv fn execute_import(cli: ImportCli) -> ImportReport
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let payload = std.sys.Fs.read_text(cli.input_path)?
+    let _ = std.json.Doc.parse(payload)?
+    if cli.dry_run {
+        let state = if std.sys.Fs.exists(std.path.join(cli.state_dir, "state.json"))? {
+            load_state(cli.state_dir)?
+        } else {
+            GatewayState {
+                users: [],
+                sessions: [],
+                teams: [],
+                keys: [],
+                audit_logs: [],
+                next_id: 1,
+            }
+        }
+        let result = apply_bifrost_json(payload, cli.state_dir, true, mut state)?
+        return result.report
+    }
+
+    let out_report = ImportReport { dry_run: false }
+    let out_cfg = FileGatewayConfig {
+        listen: "127.0.0.1:8081",
+        state_dir: cli.state_dir.clone(),
+        upstreams: [],
+        routes: [],
+    }
+    let _ = transact(cli.state_dir, { mut state =>
+        let applied = apply_bifrost_json(payload.clone(), cli.state_dir.clone(), false, mut state) catch {
+            std.json.Bad { .. } => return "bad",
+        }
+        out_report = applied.report
+        out_cfg = applied.gateway_config
+        "ok"
+    })?
+
+    if !cli.out_config.is_empty() && !out_cfg.upstreams.is_empty() {
+        let encoded = std.json.encode(out_cfg)
+        std.sys.Fs.write_durable(cli.out_config, std.bytes.of_str(encoded), .Stable)?
+        out_report.config_written = true
+    }
+    out_report
+}
+
+pub fn run_import_bifrost_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(cli) = parse_import_cli(args) else {
+        std.sys.Stdio.eprintln("usage: bloodfrost import-bifrost --input <path.json> --state <dir> [--out-config <gateway.json>] [--dry-run]")
+        return 2u8
+    }
+    let report = execute_import(cli) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("import-bifrost: I/O error reading input or writing state")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("import-bifrost: invalid UTF-8 input")
+            return 2u8
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("import-bifrost: malformed JSON input")
+            return 2u8
+        },
+    }
+    let body = std.json.encode(report)
+    body.push("\n")
+    std.sys.Stdio.write_out(body) catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}
+
+test "parse import-bifrost CLI flags and reject invalid invocations" {
+    let .Some(cli) = parse_import_cli(["import-bifrost", "--input", "/tmp/in.json", "--state", "/tmp/state", "--out-config", "/tmp/gw.json", "--dry-run"]) else {
+        assert false
+        return
+    }
+    assert cli.input_path == "/tmp/in.json"
+    assert cli.state_dir == "/tmp/state"
+    assert cli.out_config == "/tmp/gw.json"
+    assert cli.dry_run
+    assert parse_import_cli(["import-bifrost", "--input", "/tmp/in.json"]).is_none()
+    assert parse_import_cli(["import-bifrost", "--state", "/tmp/state"]).is_none()
+    assert parse_import_cli(["import-bifrost", "--unknown", "x"]).is_none()
+}
+
+test "import Bifrost config preserves sk-bf virtual keys and skips unsupported cloud providers and USD budgets" {
+    let payload = r##"{
+        "providers": {
+            "local-vllm": {
+                "network_config": { "base_url": "http://127.0.0.1:8000/v1" },
+                "keys": [{ "name": "local", "value": "", "models": ["llama-3-8b"] }]
+            },
+            "openai": {
+                "keys": [{ "name": "primary", "value": "env.OPENAI_API_KEY", "models": ["gpt-4o"] }]
+            },
+            "anthropic": {
+                "network_config": { "base_url": "http://127.0.0.1:9000" },
+                "keys": []
+            }
+        },
+        "governance": {
+            "customers": [{ "id": "c1", "name": "acme" }],
+            "budgets": [{ "id": "b1", "max_limit": 100.0, "reset_duration": "1M" }],
+            "rate_limits": [
+                { "id": "rl-rpm", "request_max_limit": 30, "request_reset_duration": "1m" },
+                { "id": "rl-hour", "request_max_limit": 500, "request_reset_duration": "1h", "token_max_limit": 10000, "token_reset_duration": "1h" }
+            ],
+            "teams": [{ "id": "t1", "name": "platform", "customer_id": "c1", "budget_id": "b1" }],
+            "virtual_keys": [
+                {
+                    "id": "vk1",
+                    "name": "platform-dev",
+                    "value": "sk-bf-secret-1",
+                    "is_active": true,
+                    "team_id": "t1",
+                    "rate_limit_id": "rl-rpm",
+                    "provider_configs": [{ "provider": "local-vllm", "allowed_models": ["llama-3-8b"] }]
+                },
+                {
+                    "id": "vk2",
+                    "name": "standalone-key",
+                    "value": "sk-bf-secret-2",
+                    "is_active": false,
+                    "rate_limit_id": "rl-hour",
+                    "allowed_models": ["llama-3-8b", "*"]
+                },
+                {
+                    "id": "vk3",
+                    "name": "encrypted-key",
+                    "value": "enc:abc123",
+                    "team_id": "t1"
+                },
+                {
+                    "id": "vk4",
+                    "name": "customer-only",
+                    "value": "sk-bf-secret-4",
+                    "customer_id": "c1"
+                },
+                {
+                    "id": "vk5",
+                    "name": "conflicting-models",
+                    "value": "sk-bf-secret-5",
+                    "team_id": "t1",
+                    "allowed_models": ["other-model"]
+                }
+            ]
+        },
+        "users": [{ "email": "alice@example.test", "role": "admin" }],
+        "request_logs": [
+            { "virtual_key_id": "vk1", "model": "llama-3-8b", "status": 200, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "timestamp": 1735000000 },
+            { "virtual_key_id": "vk-missing", "model": "llama-3-8b", "status": 200 }
+        ],
+        "audit_logs": [
+            { "actor": "admin@example.test", "action": "key.create", "target": "vk1", "detail": "seed" }
+        ],
+        "mcp": { "servers": [{ "name": "fs" }] }
+    }"##
+
+    let state = GatewayState {
+        users: [],
+        sessions: [],
+        teams: [],
+        keys: [],
+        audit_logs: [],
+        next_id: 1,
+    }
+    let result = apply_bifrost_json(payload, "/tmp/state", false, mut state)?
+
+    assert result.report.imported.upstreams == 1
+    assert result.report.imported.routes == 1
+    assert result.gateway_config.upstreams[0].name == "local-vllm"
+    assert result.gateway_config.upstreams[0].addr == "127.0.0.1:8000"
+    assert result.gateway_config.routes[0].model == "llama-3-8b"
+
+    assert result.report.imported.teams == 2
+    assert result.report.imported.virtual_keys == 2
+    assert result.report.imported.request_logs == 1
+    assert result.report.imported.audit_logs == 1
+
+    assert state.teams.len() == 2
+    assert state.teams[0].name == "platform"
+    assert state.teams[0].allowed_models.len() == 1
+    assert state.teams[0].allowed_models[0] == "llama-3-8b"
+    assert state.teams[1].name == "vk:standalone-key"
+
+    assert state.keys.len() == 2
+    assert verify_secret(state.keys[0], "sk-bf-secret-1")
+    assert !state.keys[0].revoked
+    assert state.keys[0].rpm_limit == 30
+    assert state.keys[0].requests == 1
+    assert state.keys[0].total_tokens == 15
+
+    assert state.keys[1].revoked
+    assert state.keys[1].rpm_limit == 0
+    assert !verify_secret(state.keys[1], "sk-bf-secret-2")
+
+    // Verify skipped items explicitly report unsupported constructs
+    let saw_openai = false
+    let saw_anthropic = false
+    let saw_customer = false
+    let saw_budget = false
+    let saw_user = false
+    let saw_mcp = false
+    let saw_conflict = false
+    let saw_wildcard = false
+    for i in 0..result.report.skipped.len() {
+        let item = result.report.skipped[i].clone()
+        if item.kind == "provider" && item.name == "openai" { saw_openai = true }
+        if item.kind == "provider" && item.name == "anthropic" { saw_anthropic = true }
+        if item.kind == "customer" && item.name == "acme" { saw_customer = true }
+        if item.kind == "budget" && item.name == "b1" { saw_budget = true }
+        if item.kind == "user" && item.name == "alice@example.test" { saw_user = true }
+        if item.kind == "section" && item.name == "mcp" { saw_mcp = true }
+        if item.kind == "virtual_key" && item.name == "conflicting-models" { saw_conflict = true }
+        if item.kind == "model_wildcard" && item.name == "standalone-key" { saw_wildcard = true }
+    }
+    assert saw_openai
+    assert saw_anthropic
+    assert saw_customer
+    assert saw_budget
+    assert saw_user
+    assert saw_mcp
+    assert saw_conflict
+    assert saw_wildcard
+}
+
+test "import-bifrost persists state, writes gateway config, and is idempotent on re-run" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_import_bifrost", { dir =>
+            let in_path = std.path.join(dir, "bifrost.json")
+            let state_dir = std.path.join(dir, "state")
+            let out_cfg = std.path.join(dir, "gateway.json")
+            let payload = r##"{
+                "providers": {
+                    "local": {
+                        "network_config": { "base_url": "http://127.0.0.1:8000" },
+                        "keys": [{ "name": "k", "value": "", "models": ["alpha"] }]
+                    }
+                },
+                "governance": {
+                    "teams": [{ "id": "t1", "name": "eng" }],
+                    "virtual_keys": [{
+                        "id": "vk1",
+                        "name": "eng-key",
+                        "value": "sk-bf-live-1234",
+                        "is_active": true,
+                        "team_id": "t1",
+                        "allowed_models": ["alpha"]
+                    }]
+                }
+            }"##
+            std.sys.Fs.write(in_path, std.bytes.of_str(payload))?
+
+            let dry = execute_import(ImportCli {
+                input_path: in_path.clone(),
+                state_dir: state_dir.clone(),
+                out_config: out_cfg.clone(),
+                dry_run: true,
+            })?
+            assert dry.dry_run
+            assert !dry.config_written
+            assert dry.imported.teams == 1
+            assert dry.imported.virtual_keys == 1
+            assert !std.sys.Fs.exists(std.path.join(state_dir, "state.json"))?
+            assert !std.sys.Fs.exists(out_cfg)?
+
+            let first = execute_import(ImportCli {
+                input_path: in_path.clone(),
+                state_dir: state_dir.clone(),
+                out_config: out_cfg.clone(),
+                dry_run: false,
+            })?
+            assert !first.dry_run
+            assert first.config_written
+            assert first.imported.teams == 1
+            assert first.imported.virtual_keys == 1
+            assert std.sys.Fs.exists(out_cfg)?
+
+            // Imported sk-bf-* key authenticates via both x-bf-vk and Authorization: Bearer
+            assert gateway_access_details(state_dir, "x-bf-vk: sk-bf-live-1234\r\n", "alpha").0 == 1
+            assert gateway_access_details(state_dir, "Authorization: Bearer sk-bf-live-1234\r\n", "alpha").0 == 1
+            assert gateway_access_details(state_dir, "x-bf-vk: sk-bf-live-1234\r\n", "beta").0 == 2
+
+            // Second run does not duplicate the team or virtual key
+            let second = execute_import(ImportCli {
+                input_path: in_path.clone(),
+                state_dir: state_dir.clone(),
+                out_config: "",
+                dry_run: false,
+            })?
+            assert second.imported.teams == 0
+            assert second.imported.virtual_keys == 0
+            let loaded = load_state(state_dir)?
+            assert loaded.teams.len() == 1
+            assert loaded.keys.len() == 1
+        })?
+    }
+}
+
+test "import-bifrost rejects malformed JSON without touching state and caps logs at 500" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_import_edge", { dir =>
+            let bad_path = std.path.join(dir, "bad.json")
+            let bad_state = std.path.join(dir, "bad_state")
+            std.sys.Fs.write(bad_path, std.bytes.of_str("{not valid"))?
+            let failed = try {
+                let _ = execute_import(ImportCli {
+                    input_path: bad_path,
+                    state_dir: bad_state.clone(),
+                    out_config: "",
+                    dry_run: false,
+                })?
+                false
+            } catch {
+                std.json.Bad { .. } => true,
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            assert failed
+            assert !std.sys.Fs.exists(bad_state)?
+        })?
+    }
+
+    let payload = "{\"governance\":{\"teams\":[{\"id\":\"t1\",\"name\":\"logs-team\"}],\"virtual_keys\":[{\"id\":\"vk1\",\"name\":\"k1\",\"value\":\"sk-bf-cap\",\"team_id\":\"t1\",\"allowed_models\":[\"m1\"]}]},\"request_logs\":["
+    for i in 0..505u64 {
+        if i > 0 { payload.push(",") }
+        payload.push("{\"virtual_key_id\":\"vk1\",\"model\":\"m1\",\"status\":200,\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3,\"timestamp\":100}")
+    }
+    payload.push("]}")
+    let state = GatewayState {
+        users: [],
+        sessions: [],
+        teams: [],
+        keys: [],
+        audit_logs: [],
+        next_id: 1,
+    }
+    let result = apply_bifrost_json(payload, "/tmp/state", false, mut state)?
+    assert state.request_logs.len() == 500
+    assert result.report.imported.request_logs == 500
+    assert state.keys[0].requests == 505
+    assert state.keys[0].total_tokens == 1515
+    let saw_cap = false
+    for i in 0..result.report.skipped.len() {
+        if result.report.skipped[i].kind == "request_log_cap" { saw_cap = true }
+    }
+    assert saw_cap
+}
