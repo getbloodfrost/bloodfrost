@@ -1,0 +1,16 @@
+{
+  "name": "bloodfrost-console",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:bundle": "vite build",
+    "embed": "node scripts/embed.mjs",
+    "build": "npm run typecheck && npm run build:bundle && npm run embed"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
