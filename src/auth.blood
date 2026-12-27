@@ -202,10 +202,6 @@ priv fn team_member_role(team: Team, user_id: u64) -> Option<str> {
     .None
 }
 
-priv fn team_has_member(team: Team, user_id: u64) -> bool {
-    team_member_role(team, user_id).is_some()
-}
-
 priv fn can_access_key(actor: User, state: GatewayState, key: VirtualKey) -> bool {
     let role: Option<str> = if team_index(state, key.team_id) is .Some(team_at) {
         team_member_role(state.teams[team_at], actor.id)
