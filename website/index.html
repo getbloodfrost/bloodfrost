@@ -19,20 +19,24 @@
     --accent: #ef4444;
     --primary: #cf3036;
     --primary-hover: #b91c1c;
+    --frost: #93c5fd;
+    --frost-bg: rgba(147, 197, 253, 0.12);
+    --frost-border: rgba(147, 197, 253, 0.34);
     --focus: #93c5fd;
     --accent-soft: rgba(239, 68, 68, 0.14);
     --green: #22c55e;
     --green-soft: rgba(34, 197, 94, 0.14);
     --amber-soft: rgba(245, 158, 11, 0.14);
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-    background: radial-gradient(circle at 18% 0%, rgba(239, 68, 68, 0.12), transparent 44%), var(--bg);
+    font-family: var(--sans);
+    background: radial-gradient(circle at 86% -8%, rgba(147, 197, 253, 0.1), transparent 42%), radial-gradient(circle at 16% 0%, rgba(239, 68, 68, 0.12), transparent 44%), var(--bg);
     color: var(--text);
-    line-height: 1.6;
+    line-height: 1.5;
   }
   button { font-family: inherit; }
   :where(a, button):focus-visible {
@@ -169,6 +173,97 @@
   }
   .code-card .dim { color: var(--code-muted); }
 
+  .brand-lockup { display: block; height: 28px; width: auto; }
+  .brand-lockup.sm { height: 22px; }
+  .console-preview {
+    margin-top: 28px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .cp-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: #0c0f17;
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .cp-shell {
+    display: grid;
+    grid-template-columns: 196px minmax(0, 1fr);
+  }
+  .cp-side {
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    padding: 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 0.8rem;
+    color: var(--muted);
+  }
+  .cp-nav-item {
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+  }
+  .cp-nav-item.active {
+    background: linear-gradient(90deg, rgba(239,68,68,.14), rgba(147,197,253,.08));
+    border-color: var(--frost-border);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .cp-main { padding: 16px 18px; background: var(--bg); }
+  .cp-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .cp-kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .cp-kpi span { display: block; font-size: 0.72rem; color: var(--muted); }
+  .cp-kpi strong { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+  .cp-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    font-size: 0.8rem;
+  }
+  .cp-pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    background: var(--green-soft);
+    color: #86efac;
+    border: 1px solid rgba(34,197,94,.3);
+  }
+  .cp-pill.frost {
+    background: var(--frost-bg);
+    color: #dbeafe;
+    border-color: var(--frost-border);
+  }
+  @media (max-width: 720px) {
+    .cp-shell { grid-template-columns: 1fr; }
+    .cp-side { border-right: 0; border-bottom: 1px solid var(--border); flex-direction: row; overflow-x: auto; }
+    .cp-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   .flow {
     margin-top: 32px;
     background: var(--surface);
@@ -289,7 +384,98 @@
 
   @media (max-width: 860px) {
     .hero-grid { grid-template-columns: 1fr; }
-    .flow { grid-template-columns: 1fr; }
+    .brand-lockup { display: block; height: 28px; width: auto; }
+  .brand-lockup.sm { height: 22px; }
+  .console-preview {
+    margin-top: 28px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .cp-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: #0c0f17;
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .cp-shell {
+    display: grid;
+    grid-template-columns: 196px minmax(0, 1fr);
+  }
+  .cp-side {
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    padding: 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 0.8rem;
+    color: var(--muted);
+  }
+  .cp-nav-item {
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+  }
+  .cp-nav-item.active {
+    background: linear-gradient(90deg, rgba(239,68,68,.14), rgba(147,197,253,.08));
+    border-color: var(--frost-border);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .cp-main { padding: 16px 18px; background: var(--bg); }
+  .cp-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .cp-kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .cp-kpi span { display: block; font-size: 0.72rem; color: var(--muted); }
+  .cp-kpi strong { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+  .cp-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    font-size: 0.8rem;
+  }
+  .cp-pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    background: var(--green-soft);
+    color: #86efac;
+    border: 1px solid rgba(34,197,94,.3);
+  }
+  .cp-pill.frost {
+    background: var(--frost-bg);
+    color: #dbeafe;
+    border-color: var(--frost-border);
+  }
+  @media (max-width: 720px) {
+    .cp-shell { grid-template-columns: 1fr; }
+    .cp-side { border-right: 0; border-bottom: 1px solid var(--border); flex-direction: row; overflow-x: auto; }
+    .cp-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .flow { grid-template-columns: 1fr; }
     .flow-arrow { transform: rotate(90deg); }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -301,7 +487,7 @@
   <a class="skip-link" href="#main-content">Skip to main content</a>
   <div class="wrap">
     <header>
-      <a class="brand" href="#"><img src="assets/bloodfrost-mark.svg" alt="" width="24" height="24" style="display:block;"> Bloodfrost</a>
+      <a class="brand" href="#"><img class="brand-lockup" src="assets/bloodfrost-logo-dark.svg" alt="Bloodfrost"></a>
       <nav aria-label="Primary navigation">
         <a href="#features">Features</a>
         <a href="#endpoints">API Endpoints</a>
@@ -357,6 +543,36 @@ cd ..
           <div class="flow-node">
             <strong>Upstream Inference</strong>
             <span>vLLM / OpenAI-compatible backends</span>
+          </div>
+        </div>
+
+        <div class="console-preview" aria-label="Embedded Bloodfrost Admin Console preview">
+          <div class="cp-bar">
+            <span>GET /admin · Embedded Zero-CDN Console</span>
+            <span class="cp-pill">Online</span>
+          </div>
+          <div class="cp-shell">
+            <div class="cp-side">
+              <div style="padding:2px 6px 8px;"><img class="brand-lockup sm" src="assets/bloodfrost-logo-dark.svg" alt="Bloodfrost"></div>
+              <div class="cp-nav-item active">Overview</div>
+              <div class="cp-nav-item">Virtual Keys</div>
+              <div class="cp-nav-item">Teams &amp; Models</div>
+              <div class="cp-nav-item">Users</div>
+              <div class="cp-nav-item">Usage &amp; Budgets</div>
+              <div class="cp-nav-item">Audit Logs</div>
+            </div>
+            <div class="cp-main">
+              <div class="cp-kpis">
+                <div class="cp-kpi"><span>Models</span><strong>4</strong></div>
+                <div class="cp-kpi"><span>Active Keys</span><strong>12</strong></div>
+                <div class="cp-kpi"><span>Teams</span><strong>3</strong></div>
+                <div class="cp-kpi"><span>Requests</span><strong>18,420</strong></div>
+              </div>
+              <div class="cp-row">
+                <span><strong>fx-workstation</strong> · <code>vk_blood_••••••••</code></span>
+                <span><span class="cp-pill frost">local/mistral</span> <span class="cp-pill">Active</span></span>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -499,7 +715,7 @@ blood build --release -o ../bloodfrost</code></pre>
     </main>
 
     <footer>
-      <span>Bloodfrost · Apache-2.0 Open-Core · Built natively in Blood 0.0.25</span>
+      <span style="display:inline-flex;align-items:center;gap:10px;"><img class="brand-lockup sm" src="assets/bloodfrost-logo-dark.svg" alt="Bloodfrost"> <span>Apache-2.0 Open-Core · Built natively in Blood 0.0.25</span></span>
       <div class="footer-links">
         <a href="https://github.com/getbloodfrost/bloodfrost">Repository</a>
         <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/LICENSE">License</a>

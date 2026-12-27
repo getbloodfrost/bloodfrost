@@ -7,6 +7,7 @@ pub fn admin_html_response() -> str {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bloodfrost · Admin Console</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgdmlld0JveD0iMCAwIDY0IDY0IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IkJsb29kZnJvc3QiPgogIDxwYXRoIGZpbGw9IiNlZjQ0NDQiIGQ9Ik0zMiAxIDQ4IDIwSDI2TDM5IDM2IDIwIDU5QzEyLjUgNTUgOCA0Ny41IDggMzkgOCAzMyAxMCAyOCAxNCAyM1oiLz4KICA8cGF0aCBmaWxsPSIjOTNjNWZkIiBkPSJNMzkgMjZINTJDNTUgMzAgNTYgMzQgNTYgMzkgNTYgNTIuMjUgNDUuMjUgNjMgMzIgNjNMMjYgNjIgNDcgMzZaIi8+Cjwvc3ZnPgo=">
 <style>
 :root {
   --bg: #090b10;
@@ -19,6 +20,9 @@ pub fn admin_html_response() -> str {
   --accent: #ef4444;
   --primary: #cf3036;
   --primary-hover: #b91c1c;
+  --frost: #93c5fd;
+  --frost-bg: rgba(147,197,253,.12);
+  --frost-border: rgba(147,197,253,.34);
   --focus: #93c5fd;
   --accent-bg: rgba(239,68,68,.13);
   --green: #22c55e;
@@ -27,14 +31,15 @@ pub fn admin_html_response() -> str {
   --amber-bg: rgba(245,158,11,.13);
   --blue: #3b82f6;
   --blue-bg: rgba(59,130,246,.14);
+  --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  font-family: var(--sans);
   line-height: 1.5;
-  background: var(--bg);
+  background: radial-gradient(circle at 86% -10%, rgba(147,197,253,.08), transparent 40%), radial-gradient(circle at 12% 0%, rgba(239,68,68,.09), transparent 38%), var(--bg);
   color: var(--text);
   min-height: 100vh;
 }
@@ -73,7 +78,7 @@ button, input, select, textarea { font-family: inherit; }
   display: grid;
   place-items: center;
   padding: 24px;
-  background: radial-gradient(circle at 20% 0%, rgba(239,68,68,.12), transparent 45%), var(--bg);
+  background: radial-gradient(circle at 22% 10%, rgba(239,68,68,.14), transparent 44%), radial-gradient(circle at 80% 88%, rgba(147,197,253,.11), transparent 42%), var(--bg);
 }
 .auth-card {
   width: 100%;
@@ -91,14 +96,8 @@ button, input, select, textarea { font-family: inherit; }
   font-size: 1rem;
   letter-spacing: -0.02em;
 }
-.dot {
-  width: 10px;
-  height: 10px;
-  flex-shrink: 0;
-  border-radius: 999px;
-  background: var(--accent);
-  box-shadow: 0 0 10px rgba(239,68,68,.65);
-}
+.brand-lockup { display: block; height: 28px; width: auto; }
+.brand-lockup.lg { height: 34px; }
 .auth-sub { color: var(--muted); font-size: .9rem; margin: 8px 0 20px; }
 .tabs-inline {
   display: grid;
@@ -237,8 +236,8 @@ input:disabled, select:disabled, textarea:disabled {
 }
 .nav button:hover { background: rgba(255,255,255,.04); color: var(--text); }
 .nav button.active {
-  background: var(--panel-2);
-  border-color: var(--border);
+  background: linear-gradient(90deg, rgba(239,68,68,.14), rgba(147,197,253,.08));
+  border-color: var(--frost-border);
   color: var(--text);
   font-weight: 600;
 }
@@ -255,7 +254,24 @@ input:disabled, select:disabled, textarea:disabled {
   border-radius: 8px;
   padding: 10px 12px;
   margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
+.user-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  font-size: .76rem;
+  font-weight: 700;
+  color: #eef2f8;
+  background: linear-gradient(135deg, rgba(239,68,68,.36), rgba(147,197,253,.28));
+  border: 1px solid var(--frost-border);
+}
+.user-meta { min-width: 0; }
 .user-pill strong {
   display: block;
   color: var(--text);
@@ -576,7 +592,7 @@ dialog p { margin: 0 0 14px; color: var(--muted); font-size: .9rem; }
 
 <div id="auth-view" class="auth-wrap">
   <div class="auth-card">
-    <div class="brand"><svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true"><path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/><path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/><path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/><path fill="#eef2f8" fill-opacity=".6" d="M39 26H51.2L47 36Z"/></svg> Bloodfrost</div>
+    <div class="brand"><svg class="brand-lockup lg" viewBox="0 0 330 64" role="img" aria-label="Bloodfrost"><path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/><path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/><path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/><path fill="#eef2f8" fill-opacity=".6" d="M39 26H51.2L47 36Z"/><g fill="#eef2f8" fill-rule="evenodd"><path d="M70 16H85.5C93 16 97 19.6 97 25.3 97 29.2 94.8 31.9 91.6 33.1 96 34.2 98.5 37.3 98.5 41.8 98.5 48.2 93.7 52 86.3 52H70ZM76.8 21.7V31H85C88.4 31 90.1 29.3 90.1 26.3S88.3 21.7 84.8 21.7ZM76.8 36.4V46.3H85.8C89.5 46.3 91.5 44.5 91.5 41.4S89.4 36.4 85.7 36.4Z"/><path d="M103 14H109.5V52H103Z"/><path transform="translate(114 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path transform="translate(145.5 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path d="M199 14H205.5V52H199.2V48.3C197.2 51 194.1 52.5 190 52.5 182.5 52.5 177 46.6 177 38.5S182.5 24.5 190 24.5C194 24.5 197 26 199 28.5ZM191.3 30.3C186.8 30.3 183.6 33.6 183.6 38.5S186.8 46.7 191.3 46.7 199.1 43.4 199.1 38.5 195.8 30.3 191.3 30.3Z"/><path d="M213.5 52V30.5H209V25H213.5V23.4C213.5 17.2 217 14 223.2 14H227.5V19.6H224.1C221.3 19.6 220 20.9 220 23.5V25H227V30.5H220V52Z"/><path d="M231 25H237.3V29.9C238.9 26.5 241.9 24.7 245.6 24.7H247V31.3H245C240.2 31.3 237.5 34 237.5 39.2V52H231Z"/><path transform="translate(248 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path d="M279 44H285.4C285.9 46.3 288 47.5 291.2 47.5 293.9 47.5 295.7 46.5 295.7 44.6 295.7 39.3 279.8 43.6 279.8 32.9 279.8 27.9 284.1 24.5 290.6 24.5 297 24.5 301.3 27.8 301.8 33H295.5C295.1 30.8 293.3 29.5 290.5 29.5 287.8 29.5 286.2 30.6 286.2 32.4 286.2 37.5 302.2 33.4 302.2 44 302.2 49.3 297.6 52.5 291 52.5 284.2 52.5 279.6 49.3 279 44Z"/><path d="M308.5 18H315V25H322V30.5H315V42.7C315 45.4 316.1 46.4 318.9 46.4H322V52H317.5C311.5 52 308.5 49.2 308.5 43.4V30.5H304V25H308.5Z"/></g></svg></div>
     <p class="auth-sub">Sign in to manage models, teams, virtual keys, budgets, and audit logs.</p>
     <div class="tabs-inline" role="group" aria-label="Authentication mode">
       <button id="mode-login" class="active" type="button" aria-pressed="true">Sign in</button>
@@ -599,7 +615,7 @@ dialog p { margin: 0 0 14px; color: var(--muted); font-size: .9rem; }
 
 <div id="app-view" class="shell hidden">
   <aside class="sidebar">
-    <div class="brand"><svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true"><path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/><path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/><path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/><path fill="#eef2f8" fill-opacity=".6" d="M39 26H51.2L47 36Z"/></svg> Bloodfrost</div>
+    <div class="brand"><svg class="brand-lockup" viewBox="0 0 330 64" role="img" aria-label="Bloodfrost"><path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/><path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/><path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/><path fill="#eef2f8" fill-opacity=".6" d="M39 26H51.2L47 36Z"/><g fill="#eef2f8" fill-rule="evenodd"><path d="M70 16H85.5C93 16 97 19.6 97 25.3 97 29.2 94.8 31.9 91.6 33.1 96 34.2 98.5 37.3 98.5 41.8 98.5 48.2 93.7 52 86.3 52H70ZM76.8 21.7V31H85C88.4 31 90.1 29.3 90.1 26.3S88.3 21.7 84.8 21.7ZM76.8 36.4V46.3H85.8C89.5 46.3 91.5 44.5 91.5 41.4S89.4 36.4 85.7 36.4Z"/><path d="M103 14H109.5V52H103Z"/><path transform="translate(114 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path transform="translate(145.5 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path d="M199 14H205.5V52H199.2V48.3C197.2 51 194.1 52.5 190 52.5 182.5 52.5 177 46.6 177 38.5S182.5 24.5 190 24.5C194 24.5 197 26 199 28.5ZM191.3 30.3C186.8 30.3 183.6 33.6 183.6 38.5S186.8 46.7 191.3 46.7 199.1 43.4 199.1 38.5 195.8 30.3 191.3 30.3Z"/><path d="M213.5 52V30.5H209V25H213.5V23.4C213.5 17.2 217 14 223.2 14H227.5V19.6H224.1C221.3 19.6 220 20.9 220 23.5V25H227V30.5H220V52Z"/><path d="M231 25H237.3V29.9C238.9 26.5 241.9 24.7 245.6 24.7H247V31.3H245C240.2 31.3 237.5 34 237.5 39.2V52H231Z"/><path transform="translate(248 24.5)" d="M14.25 0C22.5 0 28.5 5.9 28.5 14S22.5 28 14.25 28 0 22.1 0 14 6 0 14.25 0ZM14.25 5.8C9.8 5.8 6.6 9.1 6.6 14S9.8 22.2 14.25 22.2 21.9 18.9 21.9 14 18.7 5.8 14.25 5.8Z"/><path d="M279 44H285.4C285.9 46.3 288 47.5 291.2 47.5 293.9 47.5 295.7 46.5 295.7 44.6 295.7 39.3 279.8 43.6 279.8 32.9 279.8 27.9 284.1 24.5 290.6 24.5 297 24.5 301.3 27.8 301.8 33H295.5C295.1 30.8 293.3 29.5 290.5 29.5 287.8 29.5 286.2 30.6 286.2 32.4 286.2 37.5 302.2 33.4 302.2 44 302.2 49.3 297.6 52.5 291 52.5 284.2 52.5 279.6 49.3 279 44Z"/><path d="M308.5 18H315V25H322V30.5H315V42.7C315 45.4 316.1 46.4 318.9 46.4H322V52H317.5C311.5 52 308.5 49.2 308.5 43.4V30.5H304V25H308.5Z"/></g></svg></div>
     <nav class="nav" aria-label="Primary navigation">
       <button data-tab="overview" class="active" type="button" aria-current="page">Overview</button>
       <div class="nav-group">Gateway</div>
@@ -613,8 +629,11 @@ dialog p { margin: 0 0 14px; color: var(--muted); font-size: .9rem; }
     </nav>
     <div class="sidebar-foot">
       <div class="user-pill">
-        <strong id="me-email">-</strong>
-        <span id="me-role">-</span>
+        <div id="me-avatar" class="user-avatar" aria-hidden="true">-</div>
+        <div class="user-meta">
+          <strong id="me-email">-</strong>
+          <span id="me-role">-</span>
+        </div>
       </div>
       <button id="logout-btn" class="btn full sm" type="button">Sign out</button>
     </div>
@@ -1177,8 +1196,10 @@ function renderCurlSnippet() {
 
 function renderAll() {
   const isAdmin = state.me && state.me.role === "admin";
-  $("me-email").textContent = state.me ? state.me.email : "-";
+  const meEmail = state.me ? state.me.email : "-";
+  $("me-email").textContent = meEmail;
   $("me-role").textContent = isAdmin ? "Administrator" : "Member";
+  $("me-avatar").textContent = state.me && state.me.email ? state.me.email.slice(0, 2).toUpperCase() : "-";
   $("nav-users").classList.toggle("hidden", !isAdmin);
   $("nav-audit").classList.toggle("hidden", !isAdmin);
   $("create-team-card").classList.toggle("hidden", !isAdmin);
