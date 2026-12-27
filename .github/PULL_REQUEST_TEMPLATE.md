@@ -1,6 +1,14 @@
+<!--
+Bloodfrost is issues-first. Pull requests are restricted to repository
+maintainers and invited collaborators. Open a structured issue instead:
+https://github.com/getbloodfrost/bloodfrost/issues/new/choose
+-->
+
 ## Summary
 
-<!-- Briefly describe what changed and why. -->
+<!-- Briefly describe what changed and why. Link the issue this pull request resolves. -->
+
+Closes #
 
 ## Type of Change
 
@@ -26,3 +34,4 @@ Run inside `src/` on Blood 0.0.25 and paste or confirm results:
 
 - [ ] PR title follows [Conventional Commits](https://www.conventionalcommits.org/)
 - [ ] All code and tests are original clean-room Apache-2.0 work
+- [ ] I am a repository maintainer or invited collaborator

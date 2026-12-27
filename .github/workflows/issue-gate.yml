@@ -1,0 +1,209 @@
+name: Issue Gate
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  deterministic-gate:
+    name: Flag low-evidence issues
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.issue.pull_request == null &&
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
+    steps:
+      - name: Check issue completeness and account age
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+
+          repo = os.environ["REPO"]
+          event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          issue = event["issue"]
+          number = str(issue["number"])
+          author = issue["user"]["login"]
+          association = issue.get("author_association") or ""
+          title = issue.get("title") or ""
+          body = issue.get("body") or ""
+          existing_labels = {lbl["name"].lower() for lbl in issue.get("labels", [])}
+
+          if association in {"OWNER", "MEMBER", "COLLABORATOR"}:
+              print(f"OK: skip gate for {author} ({association})")
+              sys.exit(0)
+
+          def run_gh(args):
+              return subprocess.run(
+                  ["gh", *args],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+              )
+
+          def gh_json(path):
+              proc = run_gh(["api", path])
+              if proc.returncode != 0:
+                  return None
+              try:
+                  return json.loads(proc.stdout)
+              except json.JSONDecodeError:
+                  return None
+
+          def ensure_label(name, color, description):
+              proc = run_gh([
+                  "label", "create", name,
+                  "--color", color,
+                  "--description", description,
+                  "--repo", repo,
+              ])
+              if proc.returncode != 0 and "already exists" not in proc.stderr.lower():
+                  print(proc.stderr)
+                  sys.exit(proc.returncode)
+
+          def parse_sections(markdown):
+              sections = {}
+              current = None
+              buf = []
+              for line in markdown.splitlines():
+                  m = re.match(r"^###\s+(.+?)\s*$", line)
+                  if m:
+                      if current is not None:
+                          val = "\n".join(buf).strip()
+                          if val != "_No response_":
+                              sections[current] = val
+                      current = m.group(1).strip().lower()
+                      buf = []
+                  elif current is not None:
+                      buf.append(line)
+              if current is not None:
+                  val = "\n".join(buf).strip()
+                  if val != "_No response_":
+                      sections[current] = val
+              return sections
+
+          def has_blood_version(text):
+              return bool(re.search(r"\b\d+\.\d+\.\d+\b", text))
+
+          def has_bloodfrost_revision(text):
+              lowered_text = text.lower()
+              for m in re.finditer(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", lowered_text):
+                  if any(ch.isdigit() for ch in m.group(0)):
+                      return True
+              if re.search(r"\bv?\d+\.\d+(?:\.\d+)?(?:-[0-9a-z.-]+)?\b", lowered_text):
+                  return True
+              if re.search(r"\bmain\b", lowered_text):
+                  return True
+              return False
+
+          sections = parse_sections(body)
+          stripped = body.strip()
+          lowered = f"{title}\n{body}".strip().lower()
+
+          is_feature = (
+              "enhancement" in existing_labels
+              or "problem or use case" in sections
+              or title.strip().lower().startswith("[feat]")
+          )
+          is_bug = (
+              "bug" in existing_labels
+              or "reproduction steps" in sections
+              or "what happened?" in sections
+              or title.strip().lower().startswith("[bug]")
+          )
+
+          info_reasons = []
+          if len(stripped) < 80:
+              info_reasons.append("issue body is shorter than 80 characters")
+
+          placeholders = (
+              "lorem ipsum",
+              "asdfasdf",
+              "test issue",
+              "your text here",
+              "placeholder text",
+          )
+          if any(token in lowered for token in placeholders) and len(stripped) < 240:
+              info_reasons.append("issue body looks like placeholder text")
+
+          if is_bug or not is_feature:
+              version_text = sections.get("blood version", "" if sections else body)
+              if not has_blood_version(version_text):
+                  info_reasons.append("missing a Blood version (e.g. `0.0.25` from `TERM=dumb blood --version`)")
+
+              revision_text = sections.get("bloodfrost revision", "" if sections else body)
+              if not has_bloodfrost_revision(revision_text):
+                  info_reasons.append("missing a Bloodfrost commit SHA, release tag (e.g. `v0.1.0`), or `main` reference")
+
+          # Account age is a triage signal only; never ask the reporter to edit their issue for it.
+          encoded_author = urllib.parse.quote(author, safe="")
+          user = gh_json(f"users/{encoded_author}") or {}
+          created = user.get("created_at")
+          if created:
+              created_at = dt.datetime.fromisoformat(created.replace("Z", "+00:00"))
+              age = dt.datetime.now(dt.timezone.utc) - created_at
+              if age < dt.timedelta(hours=24) and "new-account" not in existing_labels:
+                  ensure_label(
+                      "new-account",
+                      "D4C5F9",
+                      "Issue opened by a GitHub account younger than 24 hours",
+                  )
+                  proc = run_gh(["issue", "edit", number, "--repo", repo, "--add-label", "new-account"])
+                  if proc.returncode != 0:
+                      print(proc.stderr)
+                      sys.exit(proc.returncode)
+
+          if not info_reasons:
+              if "needs-info" in existing_labels:
+                  proc = run_gh(["issue", "edit", number, "--repo", repo, "--remove-label", "needs-info"])
+                  if proc.returncode != 0:
+                      print(proc.stderr)
+                      sys.exit(proc.returncode)
+                  print(f"Cleared needs-info on issue #{number}")
+              else:
+                  print(f"OK: issue #{number} passed deterministic checks")
+              sys.exit(0)
+
+          ensure_label(
+              "needs-info",
+              "FBCA04",
+              "Issue needs a verifiable reproduction or revision details",
+          )
+          if "needs-info" not in existing_labels:
+              proc = run_gh(["issue", "edit", number, "--repo", repo, "--add-label", "needs-info"])
+              if proc.returncode != 0:
+                  print(proc.stderr)
+                  sys.exit(proc.returncode)
+
+          marker = "<!-- bloodfrost-issue-gate -->"
+          existing = gh_json(f"repos/{repo}/issues/{number}/comments") or []
+          if any(marker in (c.get("body") or "") for c in existing):
+              print(f"Already commented on issue #{number}")
+              sys.exit(0)
+
+          bullets = "\n".join(f"- {reason}" for reason in info_reasons)
+          comment = (
+              f"{marker}\n"
+              "This issue stays open. Maintainers need a few verifiable details before triage:\n\n"
+              f"{bullets}\n\n"
+              "Please edit the issue to add the missing details; the `needs-info` label "
+              "will be removed automatically once updated.\n\n"
+              f"Structured forms: https://github.com/{repo}/issues/new/choose"
+          )
+          proc = run_gh(["api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={comment}"])
+          if proc.returncode != 0:
+              print(proc.stderr)
+              sys.exit(proc.returncode)
+          print(f"Flagged issue #{number}: {', '.join(info_reasons)}")
+          PY
