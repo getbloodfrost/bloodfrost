@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/getbloodfrost/bloodfrost/security/advisories/new
+    about: Report vulnerabilities privately through GitHub Security Advisories. Do not open a public issue.
+  - name: Security policy
+    url: https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md
+    about: Read the private reporting instructions, scope, and pre-alpha security notice.
+  - name: Contribution policy
+    url: https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md
+    about: Bloodfrost is issues-first. Open a structured issue; maintainers land the change.

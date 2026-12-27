@@ -1,25 +1,97 @@
 name: Bug Report
-description: Report a defect, regression, or framing/RBAC issue in Bloodfrost
+description: Report a defect, regression, or framing/RBAC issue with a verifiable reproduction
+title: "[bug]: "
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before filing. Bloodfrost accepts bug reports as issues.
+        Pull requests are restricted to repository maintainers and invited collaborators.
+
+        Do not paste secrets, virtual keys, session cookies, private keys, or full state files.
+        Security problems belong in a private advisory, not a public issue.
+  - type: input
+    id: blood_version
+    attributes:
+      label: Blood version
+      description: Paste the exact output of `TERM=dumb blood --version`. Bloodfrost currently targets Blood 0.0.25.
+      placeholder: "blood 0.0.25"
+    validations:
+      required: true
+      min_length: 5
+  - type: input
+    id: bloodfrost_ref
+    attributes:
+      label: Bloodfrost revision
+      description: Git commit SHA, release tag, or `main` plus the date you built. A 7+ character SHA is preferred.
+      placeholder: "72c6e53 or v0.1.0"
+    validations:
+      required: true
+      min_length: 4
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Host OS and architecture used to run Bloodfrost.
+      options:
+        - Linux x86_64
+        - Linux arm64
+        - macOS Apple Silicon
+        - macOS Intel
+        - Other (describe in environment details)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment details
+      description: Upstream engine, listen address, relevant CLI flags, and whether `--state` was used. Redact secrets and private network addresses.
+      placeholder: "vLLM on loopback, --listen 127.0.0.1:8081, --state enabled"
+    validations:
+      required: true
+      min_length: 12
   - type: textarea
     id: summary
     attributes:
       label: What happened?
-      description: Clear description of the bug and expected behavior.
+      description: Actual behavior and the expected behavior. Include HTTP status, log lines, or assertion failures when you have them.
     validations:
       required: true
+      min_length: 40
   - type: textarea
     id: repro
     attributes:
       label: Reproduction steps
-      description: CLI flags, curl command, or unit test showing the issue.
+      description: The smallest command sequence, curl request, or unit test that shows the bug. Number the steps.
+      placeholder: |
+        1. bloodfrost --listen 127.0.0.1:8081 --upstream 127.0.0.1:8000 ...
+        2. curl -sS ...
+        3. Observe ...
+      render: shell
     validations:
       required: true
-  - type: input
-    id: env
+      min_length: 40
+  - type: textarea
+    id: evidence
     attributes:
-      label: Environment
-      placeholder: "e.g., Linux x86_64, Blood 0.0.25, vLLM 0.x"
+      label: Evidence
+      description: Redacted logs, response headers, or failing test output. This field is optional when the reproduction already includes the failure.
+      render: shell
     validations:
-      required: true
+      required: false
+  - type: checkboxes
+    id: acknowledgements
+    attributes:
+      label: Acknowledgements
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I can reproduce this on the Blood and Bloodfrost revisions named above.
+          required: true
+        - label: This report contains no secrets, credentials, or private network addresses.
+          required: true
+        - label: I understand Bloodfrost is issues-first and that pull requests are restricted to maintainers and invited collaborators.
+          required: true
+        - label: This is not a security vulnerability. Security reports go through a private advisory.
+          required: true

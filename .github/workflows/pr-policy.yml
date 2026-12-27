@@ -1,0 +1,100 @@
+name: PR Policy
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  close-unsolicited:
+    name: Close unsolicited external pull requests
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.user.type != 'Bot' &&
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    steps:
+      - name: Allow maintainers, close everyone else
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import urllib.parse
+
+          repo = os.environ["REPO"]
+          event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          pr = event["pull_request"]
+          number = str(pr["number"])
+          author = pr["user"]["login"]
+          user_type = pr["user"].get("type") or ""
+          association = pr.get("author_association") or ""
+
+          allowed_associations = {"OWNER", "MEMBER", "COLLABORATOR"}
+          allowed_permissions = {"admin", "maintain", "write"}
+
+          def gh_json(args):
+              proc = subprocess.run(
+                  ["gh", "api", *args],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  return None
+              try:
+                  return json.loads(proc.stdout)
+              except json.JSONDecodeError:
+                  return None
+
+          allowed = user_type == "Bot" or association in allowed_associations
+          if not allowed:
+              encoded_author = urllib.parse.quote(author, safe="")
+              perm = gh_json([f"repos/{repo}/collaborators/{encoded_author}/permission"])
+              permission = (perm or {}).get("permission", "")
+              allowed = permission in allowed_permissions
+
+          if allowed:
+              print(f"OK: {author} may open pull requests ({association or user_type})")
+              sys.exit(0)
+
+          body = (
+              "Thanks for the interest in Bloodfrost.\n\n"
+              "This repository is **issues-first**. Pull requests are restricted to "
+              "repository maintainers and invited collaborators so review stays focused "
+              "on verified reports.\n\n"
+              "Please open a structured issue with a reproduction, Blood version, and "
+              "Bloodfrost revision:\n"
+              f"https://github.com/{repo}/issues/new/choose\n\n"
+              "See CONTRIBUTING.md for the full policy."
+          )
+
+          comment = subprocess.run(
+              ["gh", "api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}"],
+              check=False,
+              capture_output=True,
+              text=True,
+          )
+          if comment.returncode != 0:
+              print(comment.stderr)
+              sys.exit(comment.returncode)
+
+          close = subprocess.run(
+              ["gh", "api", "-X", "PATCH", f"repos/{repo}/pulls/{number}", "-f", "state=closed"],
+              check=False,
+              capture_output=True,
+              text=True,
+          )
+          if close.returncode != 0:
+              print(close.stderr)
+              sys.exit(close.returncode)
+
+          print(f"Closed unsolicited pull request #{number} from {author} ({association})")
+          PY
