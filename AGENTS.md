@@ -4,7 +4,7 @@ Engineering, security, and contribution rules for humans and coding agents worki
 
 ## Project Summary
 
-**Bloodfrost** is a clean-room, Apache-2.0, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** (`src/`). It provides streaming SSE proxying, model alias rewriting, Argon2id accounts, teams & RBAC, `vk_blood_` virtual keys, request/token budgets, audit logging, and an embedded `/admin` console.
+**Bloodfrost** is a clean-room, Apache-2.0, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** (`src/`). It provides streaming SSE proxying, model alias rewriting, Argon2id accounts, teams & RBAC, `bfrost_` virtual keys, request/token budgets, audit logging, and an embedded `/admin` console.
 
 ## Toolchain & Verification Gate
 
@@ -40,7 +40,7 @@ TERM=dumb blood build --release -o /tmp/bloodfrost
 2. **Auth, RBAC & Persistence:**
    - Hash passwords with salted Argon2id (`std.crypto.argon2id`) and verify secrets in constant time.
    - Enforce 24-hour session TTL (`expires_at`), strict team isolation, and admin-only access for user management and audit logs.
-   - Prefix issued virtual keys with `vk_blood_` for proxy coexistence.
+   - Prefix newly issued virtual keys with `bfrost_` for proxy coexistence; verification remains prefix-agnostic so existing keys continue to authenticate.
    - Persist state atomically with file locks and `fsync` durability under `--state DIR`.
 3. **Embedded Admin Console (`src/admin_ui.blood`):**
    - Zero external URLs (`!body.contains("http://")` and `!body.contains("https://")`), zero CDN fonts/scripts.

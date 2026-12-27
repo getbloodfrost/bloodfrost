@@ -524,7 +524,7 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: VirtualKeyRequest = std.json.decode(body)?
     let token = extract_bearer(header_block) ?? ""
-    let secret = "vk_blood_"
+    let secret = "bfrost_"
     secret.push(random_hex(24)?)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
@@ -567,7 +567,7 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
 priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let token = extract_bearer(header_block) ?? ""
-    let secret = "vk_blood_"
+    let secret = "bfrost_"
     secret.push(random_hex(24)?)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
@@ -1038,6 +1038,73 @@ test "zero-log mode persists metadata only and redacts freeform log text" {
             assert !raw.contains("prompt_content")
             assert !raw.contains("authorization")
             assert !raw.contains("x-api-key")
+        })?
+    }
+}
+
+test "issued and rotated virtual keys use bfrost and legacy keys still authenticate" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_key_prefix", { dir =>
+            let header = "Authorization: Bearer admin-token\r\n"
+            let state = GatewayState {
+                users: [User {
+                    id: 1,
+                    email: "admin@example.test",
+                    password_salt: "salt",
+                    password_hash: "hash",
+                    role: "admin",
+                }],
+                sessions: [Session { token: "admin-token", user_id: 1 }],
+                teams: [Team {
+                    id: 10,
+                    name: "team",
+                    allowed_models: ["model"],
+                    members: [],
+                }],
+                keys: [make_virtual_key(1, 10, "legacy", "vk_blood_legacy")],
+                audit_logs: [],
+                next_id: 2,
+            }
+            save_state(dir, state)?
+
+            let created_response = create_key(dir, header, "{\"team_id\":10,\"name\":\"created\"}")?
+            let created_parts = created_response.split("\r\n\r\n")
+            assert created_parts.len() == 2
+            let created_doc = std.json.Doc.parse(created_parts[1].clone())?
+            let .Some(created_key) = created_doc.root().get("key") else {
+                assert false
+                return
+            }
+            let .Some(created_secret) = created_key.as_str() else {
+                assert false
+                return
+            }
+            assert created_secret.starts_with("bfrost_")
+            let created_state = load_state(dir)?
+            assert created_state.keys.len() == 2
+            let key_id = created_state.keys[1].id
+            assert verify_secret(created_state.keys[1], created_secret)
+
+            let rotated_response = rotate_key(dir, header, key_id)?
+            let rotated_parts = rotated_response.split("\r\n\r\n")
+            assert rotated_parts.len() == 2
+            let rotated_doc = std.json.Doc.parse(rotated_parts[1].clone())?
+            let .Some(rotated_key) = rotated_doc.root().get("key") else {
+                assert false
+                return
+            }
+            let .Some(rotated_secret) = rotated_key.as_str() else {
+                assert false
+                return
+            }
+            assert rotated_secret.starts_with("bfrost_")
+            let rotated_state = load_state(dir)?
+            assert verify_secret(rotated_state.keys[1], rotated_secret)
+            assert !verify_secret(rotated_state.keys[1], created_secret)
+
+            let legacy_access = gateway_access_details(dir, "Authorization: Bearer vk_blood_legacy\r\n", "model")
+            assert legacy_access.0 == 1
+            assert legacy_access.1 == 1
         })?
     }
 }

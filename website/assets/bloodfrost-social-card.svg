@@ -112,5 +112,5 @@
   <!-- Subtle bottom divider & metadata bar -->
   <line x1="96" y1="518" x2="1184" y2="518" stroke="#222b3e" stroke-width="1"/>
   <text x="96" y="558" fill="#8b98b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="500">github.com/getbloodfrost/bloodfrost</text>
-  <text x="1184" y="558" text-anchor="end" fill="#8b98b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="500">vk_blood_ · Argon2id · Budgets · Embedded /admin</text>
+  <text x="1184" y="558" text-anchor="end" fill="#8b98b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="500">bfrost_ · Argon2id · Budgets · Embedded /admin</text>
 </svg>

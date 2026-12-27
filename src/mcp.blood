@@ -857,7 +857,7 @@ test "MCP virtual-key auth validates key, team scoping, and budgets against stor
                 allowed_models: ["gpt-4", "mcp:github"],
                 members: [],
             }
-            let key = make_virtual_key(20, 10, "mcp-key", "vk_blood_testsecret")
+            let key = make_virtual_key(20, 10, "mcp-key", "bfrost_testsecret")
             let state = GatewayState {
                 users: [],
                 sessions: [],
@@ -868,9 +868,9 @@ test "MCP virtual-key auth validates key, team scoping, and budgets against stor
                 next_id: 21,
             }
             save_state(dir, state)?
-            let (code_bad, _, _) = mcp_authenticate(dir, "Authorization: Bearer vk_blood_wrong")
+            let (code_bad, _, _) = mcp_authenticate(dir, "Authorization: Bearer bfrost_wrong")
             assert code_bad == 0
-            let (code_ok, key_id, ctx) = mcp_authenticate(dir, "Authorization: Bearer vk_blood_testsecret")
+            let (code_ok, key_id, ctx) = mcp_authenticate(dir, "Authorization: Bearer bfrost_testsecret")
             assert code_ok == 1
             assert key_id == 20
             assert ctx.team_id == 10
