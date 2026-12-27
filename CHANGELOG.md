@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Blood Gateway follow [Conventional Commits](https://www.conventionalcommits.org/).
+All notable changes to Bloodfrost follow [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## Unreleased
 

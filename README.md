@@ -1,8 +1,8 @@
-# Blood Gateway
+# Bloodfrost
 
 A clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** with streaming SSE, model alias rewriting, Argon2id accounts, teams & strict RBAC, `vk_blood_` virtual keys, request budgets, audit logs, and an embedded admin console.
 
-> **Pre-alpha security notice:** Blood Gateway is built on Blood 0.0.25, a pre-alpha toolchain whose standard-library cryptography (`std.crypto`) is unaudited. Terminate TLS in a hardened reverse proxy and bind management endpoints to loopback or a private mesh — see [SECURITY.md](SECURITY.md).
+> **Pre-alpha security notice:** Bloodfrost is built on Blood 0.0.25, a pre-alpha toolchain whose standard-library cryptography (`std.crypto`) is unaudited. Terminate TLS in a hardened reverse proxy and bind management endpoints to loopback or a private mesh — see [SECURITY.md](SECURITY.md).
 
 ## Features
 
@@ -11,28 +11,28 @@ A clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway writt
 - **Accounts, Teams & Strict RBAC** — Persistent file-locked state (`--state DIR`), salted Argon2id password hashing, constant-time secret verification, 24h session TTL, team-scoped keys and usage, and admin-only audit logs.
 - **Virtual Keys & Budgets** — `vk_blood_`-prefixed keys (friendly for side-by-side reverse-proxy routing) with per-team model allowlists, confirmation-gated revocation, and `429 Too Many Requests` budget caps.
 - **Embedded Admin Console** — Self-contained dark-mode console at `GET /admin` with zero external CDN requests, strict `.textContent` rendering, HTTP clipboard fallback, native `<dialog>` confirmations, and WCAG AA contrast.
-- **Open Source (Apache-2.0)** — Independently engineered in Blood with zero external runtime dependencies.
+- **Apache-2.0 Open-Core** — Independently engineered clean-room open-source gateway in Blood with zero external runtime dependencies.
 
 ## Quickstart
 
 Requires **Blood 0.0.25** (Linux x86_64 or macOS).
 
 ```sh
-git clone https://github.com/rodrigoehlers/blood-gateway.git
-cd blood-gateway/src
+git clone https://github.com/rodzillr/bloodfrost.git
+cd bloodfrost/src
 TERM=dumb blood check && TERM=dumb blood --json lint && TERM=dumb blood test
-blood build --release -o ../blood-gateway
+blood build --release -o ../bloodfrost
 ```
 
 Start the gateway pointing at a local or remote OpenAI-compatible inference engine (e.g. `vLLM` on `127.0.0.1:8000`):
 
 ```sh
 cd ..
-./blood-gateway \
+./bloodfrost \
   --listen 127.0.0.1:8081 \
   --upstream 127.0.0.1:8000 \
   --models local/mistral=mistral-5-nano \
-  --state ~/.local/state/blood-gateway
+  --state ~/.local/state/bloodfrost
 ```
 
 Open `http://127.0.0.1:8081/admin` in your browser, select **First-run setup** to bootstrap the initial administrator, create a team with an allowed model, and issue a `vk_blood_` virtual key. Then send your first request:
@@ -53,6 +53,11 @@ curl -sS http://127.0.0.1:8081/v1/chat/completions \
 | Governance | `POST/GET /api/users`, `POST/GET /api/teams`, `POST /api/teams/{id}/members`, `POST/GET /api/virtual-keys`, `DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/audit-logs` |
 | Console | `GET /admin`, `GET /` |
 
+## Open-Core Licensing Model
+
+- **Bloodfrost OSS (this repository):** 100% open source under the **Apache-2.0 License** — including the streaming proxy, multi-upstream failover, accounts, teams, basic RBAC, virtual keys, budgets, request/audit logs, and embedded admin console.
+- **Bloodfrost Enterprise (future separate private repository):** Commercial add-ons for large organizations (SSO/SAML/OIDC, SCIM provisioning, multi-node HA clustering, compliance exports, and SLAs) built cleanly on top of the Apache-2.0 core.
+
 ## Project Layout
 
 - `src/` — Blood 0.0.25 gateway source & unit tests
@@ -67,4 +72,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). All commits a
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE). Bloodfrost is an independent clean-room project and is not affiliated with Maxim AI or any third-party gateway vendor.

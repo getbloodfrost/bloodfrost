@@ -591,7 +591,7 @@ def milestone_specs() -> dict[str, dict]:
                     "review": False,
                     "goal": (
                         "Upgrade admin_ui.blood only on Blood 0.0.25 (zero lint findings, zero external URLs, strict DOM `.textContent` rendering—never `innerHTML`!).\n"
-                        "Build a sleek, accessible dark-mode app-shell Admin Console served by `admin_html_response()` with:\n"
+                        "Build a sleek, accessible dark-mode app-shell Admin Console branded **Bloodfrost** (`Bloodfrost · Admin Console`) served by `admin_html_response()` with:\n"
                         "- Grouped sidebar navigation (`Overview`, `Gateway`: Providers & Routing / Virtual Keys, `Access`: Teams & Models / Users, `Observability`: Usage & Budgets / Request Logs / Audit Logs, plus Account footer with Change Password & Sign Out)\n"
                         "- WCAG AA tokens (`--primary: #cf3036`, `--control-border: #62728e`, `--focus: #93c5fd`), `:focus-visible` rings, `aria-current=\"page\"`, tabular-nums on numeric columns, and mobile-safe layout (`.shell { grid-template-columns: 232px minmax(0, 1fr); }`, `.table-wrap { overflow-x: auto; }`)\n"
                         "- Hardened interaction lifecycle: shared `resetSessionUI()` clearing secrets/forms/state and invalidating in-flight requests on sign-out or 401; structured `api()` errors preserving HTTP `status` (do NOT log out on 401 from `/api/auth/change-password`!); shared `copyText()` with read-only textarea fallback over plain HTTP; native `<dialog id=\"confirm-dialog\">` confirmations for Revoke Key, Rotate Key, and Disable/Enable User; pending/disabled state on all submit buttons\n"

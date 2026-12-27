@@ -6,7 +6,7 @@ pub fn admin_html_response() -> str {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Blood Gateway · Admin Console</title>
+<title>Bloodfrost · Admin Console</title>
 <style>
 :root {
   --bg: #090b10;
@@ -576,7 +576,7 @@ dialog p { margin: 0 0 14px; color: var(--muted); font-size: .9rem; }
 
 <div id="auth-view" class="auth-wrap">
   <div class="auth-card">
-    <div class="brand"><span class="dot" aria-hidden="true"></span> Blood Gateway</div>
+    <div class="brand"><span class="dot" aria-hidden="true"></span> Bloodfrost</div>
     <p class="auth-sub">Sign in to manage models, teams, virtual keys, budgets, and audit logs.</p>
     <div class="tabs-inline" role="group" aria-label="Authentication mode">
       <button id="mode-login" class="active" type="button" aria-pressed="true">Sign in</button>
@@ -599,7 +599,7 @@ dialog p { margin: 0 0 14px; color: var(--muted); font-size: .9rem; }
 
 <div id="app-view" class="shell hidden">
   <aside class="sidebar">
-    <div class="brand"><span class="dot" aria-hidden="true"></span> Blood Gateway</div>
+    <div class="brand"><span class="dot" aria-hidden="true"></span> Bloodfrost</div>
     <nav class="nav" aria-label="Primary navigation">
       <button data-tab="overview" class="active" type="button" aria-current="page">Overview</button>
       <div class="nav-group">Gateway</div>
@@ -1005,7 +1005,7 @@ function selectTab(tab, moveFocus) {
   Object.keys(TABS).forEach(k => $("tab-" + k).classList.toggle("hidden", k !== tab));
   $("page-title").textContent = TABS[tab].title;
   $("page-desc").textContent = TABS[tab].desc;
-  document.title = TABS[tab].title + " · Blood Gateway";
+  document.title = TABS[tab].title + " · Bloodfrost";
   if (window.location.hash !== "#" + tab) {
     try { history.replaceState(null, "", "#" + tab); } catch (_) {}
   }

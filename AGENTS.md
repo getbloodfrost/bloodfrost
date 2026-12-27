@@ -1,10 +1,10 @@
-# AGENTS.md — Blood Gateway
+# AGENTS.md — Bloodfrost
 
 Engineering, security, and contribution rules for humans and coding agents working in this repository.
 
 ## Project Summary
 
-**Blood Gateway** is a clean-room, Apache-2.0, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** (`src/`). It provides streaming SSE proxying, model alias rewriting, Argon2id accounts, teams & RBAC, `vk_blood_` virtual keys, request/token budgets, audit logging, and an embedded `/admin` console.
+**Bloodfrost** is a clean-room, Apache-2.0, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** (`src/`). It provides streaming SSE proxying, model alias rewriting, Argon2id accounts, teams & RBAC, `vk_blood_` virtual keys, request/token budgets, audit logging, and an embedded `/admin` console.
 
 ## Toolchain & Verification Gate
 
@@ -15,7 +15,7 @@ cd src
 TERM=dumb blood check
 TERM=dumb blood --json lint   # must report {"count":0,"errors":0,"warnings":0,"advice":0}
 TERM=dumb blood test
-TERM=dumb blood build --release -o /tmp/blood-gateway
+TERM=dumb blood build --release -o /tmp/bloodfrost
 ```
 
 - Always set `TERM=dumb` when capturing `blood --version` or running `blood rewrite` in scripts.
