@@ -1,0 +1,1210 @@
+namespace mini_proxy
+
+/// Execution phase for a registered plugin within the gateway request lifecycle.
+@derive(Copy, Eq)
+pub enum HookStage {
+    PreBuiltin,
+    PostBuiltin,
+}
+
+/// Structured HTTP error returned when a plugin short-circuits a request or response.
+@derive(Eq)
+pub struct HookRejection {
+    pub status: str,
+    pub code: str,
+    pub message: str,
+}
+
+/// Identity asserted by an authentication plugin (e.g., OIDC, SAML, mTLS).
+@derive(Eq)
+pub struct AuthPrincipal {
+    pub subject: str,
+    pub role: str,
+    pub team_id: u64 = 0,
+    pub source: str = "plugin",
+}
+
+/// Decision returned by a `before_auth` plugin hook.
+@derive(Eq)
+pub enum AuthDecision {
+    Pass,
+    Authenticate(AuthPrincipal),
+    Reject(HookRejection),
+}
+
+/// Routing override returned by a `before_route` plugin hook.
+/// Non-empty fields replace the active upstream endpoint or upstream model name.
+@derive(Eq)
+pub struct RouteOverride {
+    pub upstream: str = "",
+    pub upstream_model: str = "",
+}
+
+/// Decision returned by a `before_route` plugin hook.
+@derive(Eq)
+pub enum RouteDecision {
+    Pass,
+    Override(RouteOverride),
+    Reject(HookRejection),
+}
+
+/// Decision returned by `before_forward` and `after_response` plugin hooks.
+@derive(Eq)
+pub enum HookDecision {
+    Continue,
+    Modify(str),
+    Reject(HookRejection),
+}
+
+/// Action returned by an `on_audit` plugin observer.
+@derive(Eq)
+pub enum AuditAction {
+    Observe,
+    Export { sink: str, payload: str },
+}
+
+/// Structured audit export event collected from `on_audit` plugins.
+@derive(Eq)
+pub struct AuditExport {
+    pub plugin: str,
+    pub sink: str,
+    pub payload: str,
+}
+
+/// Request context delivered to `before_auth` plugins.
+pub struct HookRequest {
+    pub method: str,
+    pub path: str,
+    pub header_block: str,
+    pub body: str,
+    pub model: str,
+    pub request_id: str = "",
+}
+
+/// Routing context delivered to `before_route` plugins.
+pub struct RouteContext {
+    pub method: str,
+    pub path: str,
+    pub requested_model: str,
+    pub upstream: str,
+    pub upstream_model: str,
+    pub principal_subject: str = "",
+    pub principal_role: str = "",
+    pub team_id: u64 = 0,
+}
+
+/// Outbound request context delivered to `before_forward` plugins.
+pub struct ForwardContext {
+    pub path: str,
+    pub upstream: str,
+    pub model: str,
+    pub body: str,
+    pub principal_subject: str = "",
+    pub team_id: u64 = 0,
+}
+
+/// Response metadata/body delivered to `after_response` plugins.
+/// When `streaming` is true, `body` is empty to preserve non-buffered SSE streaming.
+pub struct ResponseContext {
+    pub path: str,
+    pub upstream: str,
+    pub model: str,
+    pub status_code: u64,
+    pub streaming: bool,
+    pub body: str = "",
+    pub principal_subject: str = "",
+    pub team_id: u64 = 0,
+}
+
+/// Audit event context delivered to `on_audit` plugins.
+pub struct AuditContext {
+    pub id: u64,
+    pub actor: str,
+    pub action: str,
+    pub target: str,
+    pub detail: str,
+    pub timestamp_secs: u64 = 0,
+}
+
+/// Request delivered to `custom_routes` plugins.
+pub struct CustomRouteRequest {
+    pub method: str,
+    pub path: str,
+    pub header_block: str,
+    pub body: str,
+    pub state_dir: str = "",
+}
+
+/// Complete HTTP/1.1 response emitted by a `custom_routes` plugin.
+@derive(Eq)
+pub struct CustomRouteResponse {
+    pub http_response: str,
+}
+
+/// Result of running `before_route` plugins across the pipeline.
+@derive(Eq)
+pub struct RouteResult {
+    pub upstream: str,
+    pub upstream_model: str,
+    pub rejected: Option<HookRejection>,
+}
+
+/// Result of running `before_forward` plugins across the pipeline.
+/// `executed` records how many plugins entered `before_forward` so `after_response`
+/// unwinds the exact same prefix in strict reverse order.
+@derive(Eq)
+pub struct ForwardResult {
+    pub body: str,
+    pub executed: u64,
+    pub rejected: Option<HookRejection>,
+}
+
+/// Result of unwinding `after_response` plugins in reverse order.
+@derive(Eq)
+pub struct ResponseResult {
+    pub body: str,
+    pub rejected: Option<HookRejection>,
+    pub invoked: Vec<str>,
+}
+
+/// Temporal and cryptographic verification status of a signed `.bflic` license.
+@derive(Copy, Eq)
+pub enum LicenseStatus {
+    Active,
+    GracePeriod,
+    Expired,
+    NotYetValid,
+    InvalidSignature,
+    Malformed,
+}
+
+/// Signed JSON claims embedded inside a `bflic1.<payload>.<sig>` license token.
+@derive(std.Json, Eq)
+pub struct LicenseClaims {
+    pub version: u64 = 0,
+    pub license_id: str = "",
+    pub customer: str = "",
+    pub tier: str = "",
+    pub issued_at: u64 = 0,
+    pub expires_at: u64 = 0,
+    pub grace_secs: u64 = 0,
+    pub max_nodes: u64 = 1,
+    pub features: Vec<str> = [],
+}
+
+/// Outcome of verifying a signed license envelope against a pinned Ed25519 public key.
+@derive(Eq)
+pub struct LicenseVerification {
+    pub status: LicenseStatus,
+    pub claims: Option<LicenseClaims>,
+}
+
+/// Active commercial entitlements available to a `PluginPipeline`.
+/// OSS builds use `oss_entitlements()`, granting zero commercial entitlements while
+/// leaving all Apache-2.0 core features unrestricted.
+@derive(Eq)
+pub struct EntitlementSet {
+    pub tier: str,
+    pub features: Vec<str>,
+    pub grace_period: bool = false,
+}
+
+/// Outcome of attempting to register a `Plugin` into a `PluginPipeline`.
+@derive(Eq)
+pub enum RegisterResult {
+    Registered,
+    DuplicateName,
+    MissingEntitlement { plugin: str, required: str },
+}
+
+/// Declarative plugin descriptor with optional pure function-pointer lifecycle hooks.
+pub struct Plugin {
+    pub name: str,
+    pub version: str = "0.1.0",
+    pub required_entitlement: str = "",
+    pub stage: HookStage = .PostBuiltin,
+    pub priority: u64 = 100,
+    pub before_auth: Option<fn(HookRequest) -> AuthDecision> = .None,
+    pub before_route: Option<fn(RouteContext) -> RouteDecision> = .None,
+    pub before_forward: Option<fn(ForwardContext) -> HookDecision> = .None,
+    pub after_response: Option<fn(ResponseContext) -> HookDecision> = .None,
+    pub on_audit: Option<fn(AuditContext) -> AuditAction> = .None,
+    pub custom_routes: Option<fn(CustomRouteRequest) -> Option<CustomRouteResponse>> = .None,
+}
+
+/// Ordered, entitlement-checked registry of active gateway plugins.
+pub struct PluginPipeline {
+    pub plugins: Vec<Plugin>,
+    pub entitlements: EntitlementSet,
+}
+
+/// Effectful Blood service interface for enterprise plugins requiring host I/O
+/// (such as OIDC JWKS fetches, SCIM state sync, or SIEM webhook delivery) and
+/// safe cross-worker dispatch across `all { ... }` accept loops.
+/// Enterprise builds compose middleware layers with `provide { PluginHost.Noop, ... }`.
+pub service PluginHost default PluginHost.Noop {
+    fn is_active() -> bool;
+    fn before_auth(req: HookRequest) -> AuthDecision;
+    fn before_route(ctx: RouteContext) -> RouteResult;
+    fn before_forward(ctx: ForwardContext) -> ForwardResult;
+    fn after_response(ctx: ResponseContext, executed: u64) -> ResponseResult;
+    fn on_audit(ctx: AuditContext) -> Vec<AuditExport>;
+    fn custom_routes(req: CustomRouteRequest) -> Option<CustomRouteResponse>;
+}
+
+/// Zero-overhead default no-op layer for `PluginHost` used in OSS builds.
+pub layer PluginHost.Noop: PluginHost {
+    fn is_active() -> bool { false }
+    fn before_auth(_req: HookRequest) -> AuthDecision { .Pass }
+    fn before_route(ctx: RouteContext) -> RouteResult {
+        RouteResult {
+            upstream: ctx.upstream.clone(),
+            upstream_model: ctx.upstream_model.clone(),
+            rejected: .None,
+        }
+    }
+    fn before_forward(ctx: ForwardContext) -> ForwardResult {
+        ForwardResult {
+            body: ctx.body.clone(),
+            executed: 0,
+            rejected: .None,
+        }
+    }
+    fn after_response(ctx: ResponseContext, _executed: u64) -> ResponseResult {
+        ResponseResult {
+            body: ctx.body.clone(),
+            rejected: .None,
+            invoked: [],
+        }
+    }
+    fn on_audit(_ctx: AuditContext) -> Vec<AuditExport> { [] }
+    fn custom_routes(_req: CustomRouteRequest) -> Option<CustomRouteResponse> { .None }
+}
+
+/// Returns the default OSS entitlement set (no commercial entitlements).
+pub fn oss_entitlements() -> EntitlementSet {
+    EntitlementSet {
+        tier: "oss",
+        features: [],
+        grace_period: false,
+    }
+}
+
+/// Derives active entitlements from a verified license outcome.
+/// Fails closed (returns OSS entitlements) for expired, not-yet-valid, invalid, or malformed tokens.
+pub fn entitlements_from_verification(verification: LicenseVerification) -> EntitlementSet {
+    if verification.status is .Active | .GracePeriod {
+        if verification.claims is .Some(claims) {
+            return EntitlementSet {
+                tier: claims.tier.clone(),
+                features: claims.features.clone(),
+                grace_period: verification.status == .GracePeriod,
+            }
+        }
+    }
+    oss_entitlements()
+}
+
+/// Returns true when the entitlement set grants the requested commercial capability.
+/// An empty capability string represents an OSS/unrestricted plugin and is always allowed.
+pub fn has_entitlement(entitlements: EntitlementSet, capability: str) -> bool {
+    if capability.is_empty() { return true }
+    entitlements.features.contains(capability)
+}
+
+/// Creates an empty, zero-overhead `PluginPipeline` with OSS entitlements.
+pub fn empty_plugin_pipeline() -> PluginPipeline {
+    PluginPipeline {
+        plugins: [],
+        entitlements: oss_entitlements(),
+    }
+}
+
+/// Creates an empty `PluginPipeline` bound to the supplied `EntitlementSet`.
+pub fn plugin_pipeline_with_entitlements(move entitlements: EntitlementSet) -> PluginPipeline {
+    PluginPipeline {
+        plugins: [],
+        entitlements: entitlements,
+    }
+}
+
+/// O(1) fast-path check used on the gateway hot path to skip hook construction when unused.
+pub fn pipeline_is_empty(pipeline: PluginPipeline) -> bool {
+    pipeline.plugins.is_empty()
+}
+
+priv fn stage_rank(stage: HookStage) -> u64 {
+    match stage {
+        .PreBuiltin => 0,
+        .PostBuiltin => 1,
+    }
+}
+
+priv fn plugin_comes_before(candidate: Plugin, existing: Plugin) -> bool {
+    let a = stage_rank(candidate.stage)
+    let b = stage_rank(existing.stage)
+    if a != b { return a < b }
+    candidate.priority < existing.priority
+}
+
+/// Registers a plugin in deterministic `(stage, priority, insertion)` order after
+/// checking duplicate names and commercial entitlement requirements.
+pub fn register_plugin(mut pipeline: PluginPipeline, move plugin: Plugin) -> RegisterResult {
+    for i in 0..pipeline.plugins.len() {
+        if pipeline.plugins[i].name == plugin.name {
+            return .DuplicateName
+        }
+    }
+    if !has_entitlement(pipeline.entitlements, plugin.required_entitlement) {
+        return .MissingEntitlement {
+            plugin: plugin.name.clone(),
+            required: plugin.required_entitlement.clone(),
+        }
+    }
+    let insert_at = pipeline.plugins.len()
+    for i in 0..pipeline.plugins.len() {
+        if plugin_comes_before(plugin, pipeline.plugins[i]) {
+            insert_at = i
+            break
+        }
+    }
+    let ordered: Vec<Plugin> = []
+    for i in 0..insert_at {
+        ordered.push(pipeline.plugins[i].clone())
+    }
+    ordered.push(plugin)
+    for i in insert_at..pipeline.plugins.len() {
+        ordered.push(pipeline.plugins[i].clone())
+    }
+    pipeline.plugins = ordered
+    .Registered
+}
+
+/// Returns true for core Apache-2.0 gateway and local auth paths that `custom_routes`
+/// plugins are not permitted to hijack.
+pub fn is_reserved_oss_route(path: str) -> bool {
+    path == "/"
+        || path == "/admin"
+        || path == "/health"
+        || path == "/v1/models"
+        || path == "/v1/chat/completions"
+        || path == "/v1/embeddings"
+        || path == "/api/providers"
+        || path == "/api/auth/bootstrap"
+        || path == "/api/auth/login"
+        || path == "/api/auth/logout"
+        || path == "/api/auth/me"
+        || path == "/api/auth/change-password"
+}
+
+/// Formats a plugin `HookRejection` as a framed HTTP/1.1 JSON error response.
+pub fn rejection_http_response(rejection: HookRejection) -> str {
+    json_error(rejection.status, rejection.code, rejection.message)
+}
+
+/// Dispatches `custom_routes` plugins in pipeline order for non-reserved paths.
+pub fn run_custom_routes(pipeline: PluginPipeline, req: CustomRouteRequest) -> Option<CustomRouteResponse> {
+    if pipeline.plugins.is_empty() || is_reserved_oss_route(req.path) {
+        return .None
+    }
+    for i in 0..pipeline.plugins.len() {
+        if pipeline.plugins[i].custom_routes is .Some(handler) {
+            let outcome = handler(req)
+            if outcome is .Some(response) {
+                return .Some(response.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Executes `before_auth` hooks in stage/priority order until a plugin authenticates or rejects.
+pub fn run_before_auth(pipeline: PluginPipeline, req: HookRequest) -> AuthDecision {
+    if pipeline.plugins.is_empty() { return .Pass }
+    for i in 0..pipeline.plugins.len() {
+        if pipeline.plugins[i].before_auth is .Some(hook) {
+            let decision = hook(req)
+            if !(decision is .Pass) {
+                return decision.clone()
+            }
+        }
+    }
+    .Pass
+}
+
+/// Executes `before_route` hooks in stage/priority order, threading upstream/model overrides.
+pub fn run_before_route(pipeline: PluginPipeline, ctx: RouteContext) -> RouteResult {
+    let upstream = ctx.upstream.clone()
+    let upstream_model = ctx.upstream_model.clone()
+    if pipeline.plugins.is_empty() {
+        return RouteResult {
+            upstream: upstream,
+            upstream_model: upstream_model,
+            rejected: .None,
+        }
+    }
+    for i in 0..pipeline.plugins.len() {
+        if pipeline.plugins[i].before_route is .Some(hook) {
+            let decision = hook(RouteContext {
+                method: ctx.method.clone(),
+                path: ctx.path.clone(),
+                requested_model: ctx.requested_model.clone(),
+                upstream: upstream.clone(),
+                upstream_model: upstream_model.clone(),
+                principal_subject: ctx.principal_subject.clone(),
+                principal_role: ctx.principal_role.clone(),
+                team_id: ctx.team_id,
+            })
+            match decision {
+                .Pass => (),
+                .Override(ov) => {
+                    if !ov.upstream.is_empty() { upstream = ov.upstream.clone() }
+                    if !ov.upstream_model.is_empty() { upstream_model = ov.upstream_model.clone() }
+                },
+                .Reject(rejection) => {
+                    return RouteResult {
+                        upstream: upstream,
+                        upstream_model: upstream_model,
+                        rejected: .Some(rejection.clone()),
+                    }
+                },
+            }
+        }
+    }
+    RouteResult {
+        upstream: upstream,
+        upstream_model: upstream_model,
+        rejected: .None,
+    }
+}
+
+/// Executes `before_forward` hooks in stage/priority order, threading body mutations and
+/// counting every executed plugin so `run_after_response` can unwind in reverse order.
+pub fn run_before_forward(pipeline: PluginPipeline, ctx: ForwardContext) -> ForwardResult {
+    let body = ctx.body.clone()
+    if pipeline.plugins.is_empty() {
+        return ForwardResult {
+            body: body,
+            executed: 0,
+            rejected: .None,
+        }
+    }
+    let executed = 0u64
+    for i in 0..pipeline.plugins.len() {
+        executed = i + 1
+        if pipeline.plugins[i].before_forward is .Some(hook) {
+            let decision = hook(ForwardContext {
+                path: ctx.path.clone(),
+                upstream: ctx.upstream.clone(),
+                model: ctx.model.clone(),
+                body: body.clone(),
+                principal_subject: ctx.principal_subject.clone(),
+                team_id: ctx.team_id,
+            })
+            match decision {
+                .Continue => (),
+                .Modify(next_body) => { body = next_body.clone() },
+                .Reject(rejection) => {
+                    return ForwardResult {
+                        body: body,
+                        executed: executed,
+                        rejected: .Some(rejection.clone()),
+                    }
+                },
+            }
+        }
+    }
+    ForwardResult {
+        body: body,
+        executed: executed,
+        rejected: .None,
+    }
+}
+
+/// Executes `after_response` hooks in strict reverse order across `[0..executed)` so every
+/// plugin entered during `before_forward` receives its matching teardown/inspection callback.
+pub fn run_after_response(pipeline: PluginPipeline, ctx: ResponseContext, executed: u64) -> ResponseResult {
+    let body = ctx.body.clone()
+    let invoked: Vec<str> = []
+    let rejected: Option<HookRejection> = .None
+    if pipeline.plugins.is_empty() || executed == 0 {
+        return ResponseResult {
+            body: body,
+            rejected: .None,
+            invoked: invoked,
+        }
+    }
+    let limit = if executed < pipeline.plugins.len() { executed } else { pipeline.plugins.len() }
+    let idx = limit
+    while idx > 0 {
+        idx -= 1
+        if pipeline.plugins[idx].after_response is .Some(hook) {
+            invoked.push(pipeline.plugins[idx].name.clone())
+            let decision = hook(ResponseContext {
+                path: ctx.path.clone(),
+                upstream: ctx.upstream.clone(),
+                model: ctx.model.clone(),
+                status_code: ctx.status_code,
+                streaming: ctx.streaming,
+                body: body.clone(),
+                principal_subject: ctx.principal_subject.clone(),
+                team_id: ctx.team_id,
+            })
+            match decision {
+                .Continue => (),
+                .Modify(next_body) => { body = next_body.clone() },
+                .Reject(rejection) => {
+                    if rejected is .None { rejected = .Some(rejection.clone()) }
+                },
+            }
+        }
+    }
+    ResponseResult {
+        body: body,
+        rejected: rejected,
+        invoked: invoked,
+    }
+}
+
+/// Executes `on_audit` hooks in pipeline order and returns any structured SIEM/webhook exports.
+pub fn run_on_audit(pipeline: PluginPipeline, event: AuditContext) -> Vec<AuditExport> {
+    let exports: Vec<AuditExport> = []
+    if pipeline.plugins.is_empty() { return exports }
+    for i in 0..pipeline.plugins.len() {
+        if pipeline.plugins[i].on_audit is .Some(hook) {
+            let action = hook(event)
+            if action is .Export { sink, payload } {
+                exports.push(AuditExport {
+                    plugin: pipeline.plugins[i].name.clone(),
+                    sink: sink.clone(),
+                    payload: payload.clone(),
+                })
+            }
+        }
+    }
+    exports
+}
+
+priv fn split_license_parts(raw: str) -> Option<(str, str, str)> {
+    let trimmed = raw.trim()
+    let .Ok(first) = try trimmed.split_once(".") else { return .None }
+    let .Ok(rest) = try first.after.split_once(".") else { return .None }
+    if rest.after.contains(".") { return .None }
+    if first.before.is_empty() || rest.before.is_empty() || rest.after.is_empty() {
+        return .None
+    }
+    .Some((first.before.clone(), rest.before.clone(), rest.after.clone()))
+}
+
+priv fn malformed_license() -> LicenseVerification {
+    LicenseVerification { status: .Malformed, claims: .None }
+}
+
+priv fn invalid_signature_license() -> LicenseVerification {
+    LicenseVerification { status: .InvalidSignature, claims: .None }
+}
+
+/// Verifies a signed `bflic1.<base64url_payload>.<base64url_ed25519_sig>` license envelope
+/// using a caller-supplied 32-byte Ed25519 public key and Unix timestamp in seconds.
+pub fn verify_license_envelope(public_key: [u8; 32], raw_token: str, now_epoch: u64) -> LicenseVerification {
+    let .Some((prefix, payload_b64, sig_b64)) = split_license_parts(raw_token) else {
+        return malformed_license()
+    }
+    if prefix != "bflic1" { return malformed_license() }
+    let sig_bytes = std.enc.base64_decode_vec(sig_b64, .UrlNoPad) catch {
+        std.Malformed { .. } => return malformed_license()
+    }
+    if sig_bytes.len() != 64 { return invalid_signature_license() }
+    let signing_input = "bflic1.$payload_b64"
+    let check = std.crypto.ed25519_verify_bytes(public_key, signing_input, sig_bytes)
+    if !(check is .Valid) { return invalid_signature_license() }
+    let payload_bytes = std.enc.base64_decode_vec(payload_b64, .UrlNoPad) catch {
+        std.Malformed { .. } => return malformed_license()
+    }
+    let payload_text = std.text.from_utf8_slice(payload_bytes) catch {
+        std.Malformed { .. } => return malformed_license()
+    }
+    let claims: LicenseClaims = std.json.decode(payload_text) catch {
+        std.json.Bad { .. } => return malformed_license()
+    }
+    if claims.version != 1 || claims.license_id.is_empty() || claims.issued_at > claims.expires_at {
+        return malformed_license()
+    }
+    let grace_end = claims.expires_at.checked_add(claims.grace_secs) catch {
+        std.Overflow { .. } => std.u64.MAX
+    }
+    let status = if now_epoch < claims.issued_at {
+        LicenseStatus.NotYetValid
+    } else if now_epoch <= claims.expires_at {
+        LicenseStatus.Active
+    } else if now_epoch <= grace_end {
+        LicenseStatus.GracePeriod
+    } else {
+        LicenseStatus.Expired
+    }
+    LicenseVerification {
+        status: status,
+        claims: .Some(claims),
+    }
+}
+
+priv fn sign_test_license(seed: [u8; 32], claims: LicenseClaims) -> str {
+    let json = std.json.encode(claims)
+    let payload_b64 = std.enc.base64_str(json, .UrlNoPad)
+    let signing_input = "bflic1.$payload_b64"
+    let sig = std.crypto.ed25519_sign_bytes(seed, signing_input)
+    let sig_b64 = std.enc.base64_str(sig, .UrlNoPad)
+    "bflic1.$payload_b64.$sig_b64"
+}
+
+priv fn sample_seed() -> [u8; 32] {
+    [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+        25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+    ]
+}
+
+priv fn alt_seed() -> [u8; 32] {
+    [
+        32u8, 31u8, 30u8, 29u8, 28u8, 27u8, 26u8, 25u8,
+        24u8, 23u8, 22u8, 21u8, 20u8, 19u8, 18u8, 17u8,
+        16u8, 15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8,
+        8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8,
+    ]
+}
+
+priv fn hook_auth_oidc(req: HookRequest) -> AuthDecision {
+    if extract_bearer(req.header_block) is .Some(token) {
+        if token == "oidc-valid" {
+            return .Authenticate(AuthPrincipal {
+                subject: "alice@acme.test",
+                role: "admin",
+                team_id: 7,
+                source: "oidc",
+            })
+        }
+        if token == "oidc-revoked" {
+            return .Reject(HookRejection {
+                status: "401 Unauthorized",
+                code: "oidc_revoked",
+                message: "sso session revoked",
+            })
+        }
+    }
+    .Pass
+}
+
+priv fn hook_route_override(ctx: RouteContext) -> RouteDecision {
+    if ctx.requested_model == "local/mistral" {
+        return .Override(RouteOverride {
+            upstream: "10.0.0.20:8000",
+            upstream_model: "mistral-enterprise-tuned",
+        })
+    }
+    .Pass
+}
+
+priv fn hook_route_deny(ctx: RouteContext) -> RouteDecision {
+    if ctx.requested_model == "restricted/model" {
+        return .Reject(HookRejection {
+            status: "403 Forbidden",
+            code: "policy_denied",
+            message: "model blocked by enterprise rbac",
+        })
+    }
+    .Pass
+}
+
+priv fn hook_forward_redact(ctx: ForwardContext) -> HookDecision {
+    if ctx.body.contains("SECRET_PII") {
+        return .Modify("{\"redacted\":true}")
+    }
+    .Continue
+}
+
+priv fn hook_forward_block(ctx: ForwardContext) -> HookDecision {
+    if ctx.body.contains("PROMPT_INJECTION") {
+        return .Reject(HookRejection {
+            status: "400 Bad Request",
+            code: "guardrail_blocked",
+            message: "blocked by prompt guardrail",
+        })
+    }
+    .Continue
+}
+
+priv fn hook_after_tag_a(ctx: ResponseContext) -> HookDecision {
+    let next = ctx.body.clone()
+    next.push("|A")
+    .Modify(next)
+}
+
+priv fn hook_after_tag_b(ctx: ResponseContext) -> HookDecision {
+    let next = ctx.body.clone()
+    next.push("|B")
+    .Modify(next)
+}
+
+priv fn hook_after_tag_c(ctx: ResponseContext) -> HookDecision {
+    let next = ctx.body.clone()
+    next.push("|C")
+    .Modify(next)
+}
+
+priv fn hook_audit_siem(event: AuditContext) -> AuditAction {
+    if event.action == "key.revoke" {
+        return .Export {
+            sink: "siem-webhook",
+            payload: "{\"event\":\"key.revoke\",\"target\":\"${event.target}\"}",
+        }
+    }
+    .Observe
+}
+
+priv fn hook_custom_license(req: CustomRouteRequest) -> Option<CustomRouteResponse> {
+    if req.method == "GET" && req.path == "/api/enterprise/license" {
+        return .Some(CustomRouteResponse {
+            http_response: json_response("200 OK", "{\"tier\":\"enterprise\"}"),
+        })
+    }
+    .None
+}
+
+priv fn hook_custom_hijack_attempt(req: CustomRouteRequest) -> Option<CustomRouteResponse> {
+    if req.path == "/health" {
+        return .Some(CustomRouteResponse {
+            http_response: json_response("200 OK", "{\"hijacked\":true}"),
+        })
+    }
+    .None
+}
+
+test "empty plugin pipeline has zero-overhead fast path and OSS entitlements" {
+    let pipeline = empty_plugin_pipeline()
+    assert pipeline_is_empty(pipeline)
+    assert pipeline.entitlements.tier == "oss"
+    assert has_entitlement(pipeline.entitlements, "")
+    assert !has_entitlement(pipeline.entitlements, "sso.oidc")
+    assert run_before_auth(pipeline, HookRequest {
+        method: "POST",
+        path: "/v1/chat/completions",
+        header_block: "",
+        body: "{}",
+        model: "m",
+    }) == .Pass
+    assert run_custom_routes(pipeline, CustomRouteRequest {
+        method: "GET",
+        path: "/api/enterprise/license",
+        header_block: "",
+        body: "",
+    }).is_none()
+}
+
+test "plugin registration enforces entitlements, uniqueness, and deterministic ordering" {
+    let ent = EntitlementSet {
+        tier: "enterprise",
+        features: ["sso.oidc", "guardrails"],
+    }
+    let pipeline = plugin_pipeline_with_entitlements(move ent)
+    assert register_plugin(mut pipeline, Plugin {
+        name: "post-late",
+        stage: .PostBuiltin,
+        priority: 200,
+    }) == .Registered
+    assert register_plugin(mut pipeline, Plugin {
+        name: "pre-first",
+        required_entitlement: "sso.oidc",
+        stage: .PreBuiltin,
+        priority: 10,
+    }) == .Registered
+    assert register_plugin(mut pipeline, Plugin {
+        name: "post-early",
+        required_entitlement: "guardrails",
+        stage: .PostBuiltin,
+        priority: 50,
+    }) == .Registered
+    assert register_plugin(mut pipeline, Plugin {
+        name: "pre-first",
+        stage: .PreBuiltin,
+        priority: 1,
+    }) == .DuplicateName
+    assert register_plugin(mut pipeline, Plugin {
+        name: "scim-plugin",
+        required_entitlement: "scim",
+        stage: .PostBuiltin,
+        priority: 10,
+    }) == .MissingEntitlement { plugin: "scim-plugin", required: "scim" }
+    assert pipeline.plugins.len() == 3
+    assert pipeline.plugins[0].name == "pre-first"
+    assert pipeline.plugins[1].name == "post-early"
+    assert pipeline.plugins[2].name == "post-late"
+}
+
+test "before_auth and before_route support authentication, overrides, and rejections" {
+    let ent = EntitlementSet {
+        tier: "enterprise",
+        features: ["sso.oidc", "rbac.policy"],
+    }
+    let pipeline = plugin_pipeline_with_entitlements(move ent)
+    assert register_plugin(mut pipeline, Plugin {
+        name: "oidc",
+        required_entitlement: "sso.oidc",
+        stage: .PreBuiltin,
+        priority: 10,
+        before_auth: .Some(hook_auth_oidc),
+    }) == .Registered
+    assert register_plugin(mut pipeline, Plugin {
+        name: "router",
+        required_entitlement: "rbac.policy",
+        stage: .PostBuiltin,
+        priority: 20,
+        before_route: .Some(hook_route_override),
+    }) == .Registered
+    assert register_plugin(mut pipeline, Plugin {
+        name: "rbac",
+        required_entitlement: "rbac.policy",
+        stage: .PostBuiltin,
+        priority: 30,
+        before_route: .Some(hook_route_deny),
+    }) == .Registered
+
+    let authed = run_before_auth(pipeline, HookRequest {
+        method: "POST",
+        path: "/v1/chat/completions",
+        header_block: "Authorization: Bearer oidc-valid",
+        body: "{}",
+        model: "local/mistral",
+    })
+    assert authed == .Authenticate(AuthPrincipal {
+        subject: "alice@acme.test",
+        role: "admin",
+        team_id: 7,
+        source: "oidc",
+    })
+    let revoked = run_before_auth(pipeline, HookRequest {
+        method: "POST",
+        path: "/v1/chat/completions",
+        header_block: "Authorization: Bearer oidc-revoked",
+        body: "{}",
+        model: "local/mistral",
+    })
+    assert revoked is .Reject(_)
+
+    let routed = run_before_route(pipeline, RouteContext {
+        method: "POST",
+        path: "/v1/chat/completions",
+        requested_model: "local/mistral",
+        upstream: "127.0.0.1:8000",
+        upstream_model: "mistral-5-nano",
+    })
+    assert routed.rejected.is_none()
+    assert routed.upstream == "10.0.0.20:8000"
+    assert routed.upstream_model == "mistral-enterprise-tuned"
+
+    let denied = run_before_route(pipeline, RouteContext {
+        method: "POST",
+        path: "/v1/chat/completions",
+        requested_model: "restricted/model",
+        upstream: "127.0.0.1:8000",
+        upstream_model: "restricted",
+    })
+    assert denied.rejected is .Some(_)
+}
+
+test "before_forward and after_response unwind in strict reverse order" {
+    let ent = EntitlementSet {
+        tier: "enterprise",
+        features: ["guardrails"],
+    }
+    let pipeline = plugin_pipeline_with_entitlements(move ent)
+    assert register_plugin(mut pipeline, Plugin {
+        name: "p1-redact",
+        required_entitlement: "guardrails",
+        stage: .PreBuiltin,
+        priority: 10,
+        before_forward: .Some(hook_forward_redact),
+        after_response: .Some(hook_after_tag_a),
+    }) == .Registered
+    assert register_plugin(mut pipeline, Plugin {
+        name: "p2-block",
+        required_entitlement: "guardrails",
+        stage: .PreBuiltin,
+        priority: 20,
+        before_forward: .Some(hook_forward_block),
+        after_response: .Some(hook_after_tag_b),
+    }) == .Registered
+    assert register_plugin(mut pipeline, Plugin {
+        name: "p3-tail",
+        required_entitlement: "guardrails",
+        stage: .PostBuiltin,
+        priority: 30,
+        after_response: .Some(hook_after_tag_c),
+    }) == .Registered
+
+    let full = run_before_forward(pipeline, ForwardContext {
+        path: "/v1/chat/completions",
+        upstream: "127.0.0.1:8000",
+        model: "local/mistral",
+        body: "{\"prompt\":\"SECRET_PII\"}",
+    })
+    assert full.rejected.is_none()
+    assert full.body == "{\"redacted\":true}"
+    assert full.executed == 3
+
+    let unwound_full = run_after_response(pipeline, ResponseContext {
+        path: "/v1/chat/completions",
+        upstream: "127.0.0.1:8000",
+        model: "local/mistral",
+        status_code: 200,
+        streaming: false,
+        body: "resp",
+    }, full.executed)
+    assert unwound_full.body == "resp|C|B|A"
+    assert unwound_full.invoked.len() == 3
+    assert unwound_full.invoked[0] == "p3-tail"
+    assert unwound_full.invoked[1] == "p2-block"
+    assert unwound_full.invoked[2] == "p1-redact"
+
+    // When plugin 2 rejects, only plugins 2 and 1 unwind (never plugin 3).
+    let blocked = run_before_forward(pipeline, ForwardContext {
+        path: "/v1/chat/completions",
+        upstream: "127.0.0.1:8000",
+        model: "local/mistral",
+        body: "{\"prompt\":\"PROMPT_INJECTION\"}",
+    })
+    assert blocked.rejected is .Some(_)
+    assert blocked.executed == 2
+    let unwound_partial = run_after_response(pipeline, ResponseContext {
+        path: "/v1/chat/completions",
+        upstream: "127.0.0.1:8000",
+        model: "local/mistral",
+        status_code: 400,
+        streaming: false,
+        body: "err",
+    }, blocked.executed)
+    assert unwound_partial.body == "err|B|A"
+    assert unwound_partial.invoked.len() == 2
+    assert unwound_partial.invoked[0] == "p2-block"
+    assert unwound_partial.invoked[1] == "p1-redact"
+}
+
+test "on_audit collects exports and custom_routes protects reserved OSS paths" {
+    let ent = EntitlementSet {
+        tier: "enterprise",
+        features: ["audit.siem"],
+    }
+    let pipeline = plugin_pipeline_with_entitlements(move ent)
+    assert register_plugin(mut pipeline, Plugin {
+        name: "siem",
+        required_entitlement: "audit.siem",
+        on_audit: .Some(hook_audit_siem),
+        custom_routes: .Some(hook_custom_license),
+    }) == .Registered
+    assert register_plugin(mut pipeline, Plugin {
+        name: "hijack",
+        custom_routes: .Some(hook_custom_hijack_attempt),
+    }) == .Registered
+
+    let exports = run_on_audit(pipeline, AuditContext {
+        id: 42,
+        actor: "admin@acme.test",
+        action: "key.revoke",
+        target: "99",
+        detail: "prod-key",
+        timestamp_secs: 1700000000,
+    })
+    assert exports.len() == 1
+    assert exports[0].plugin == "siem"
+    assert exports[0].sink == "siem-webhook"
+
+    assert is_reserved_oss_route("/health")
+    assert is_reserved_oss_route("/v1/chat/completions")
+    assert is_reserved_oss_route("/api/providers")
+    assert is_reserved_oss_route("/api/auth/login")
+    assert is_reserved_oss_route("/api/auth/change-password")
+    assert !is_reserved_oss_route("/api/enterprise/license")
+    assert !is_reserved_oss_route("/scim/v2/Users")
+
+    let custom = run_custom_routes(pipeline, CustomRouteRequest {
+        method: "GET",
+        path: "/api/enterprise/license",
+        header_block: "",
+        body: "",
+    })
+    assert custom is .Some(_)
+    let blocked_hijack = run_custom_routes(pipeline, CustomRouteRequest {
+        method: "GET",
+        path: "/health",
+        header_block: "",
+        body: "",
+    })
+    assert blocked_hijack.is_none()
+}
+
+test "signed ed25519 license envelope verifies active, grace, expired, and tampered tokens" {
+    let seed = sample_seed()
+    let pub_key = std.crypto.ed25519_public(seed)
+    let wrong_pub_key = std.crypto.ed25519_public(alt_seed())
+    let claims = LicenseClaims {
+        version: 1,
+        license_id: "lic_test_001",
+        customer: "Acme Corp",
+        tier: "enterprise",
+        issued_at: 1000,
+        expires_at: 2000,
+        grace_secs: 500,
+        max_nodes: 8,
+        features: ["sso.oidc", "guardrails"],
+    }
+    let token = sign_test_license(seed, claims)
+
+    let active = verify_license_envelope(pub_key, "  $token\n", 1500)
+    assert active.status == .Active
+    let active_ent = entitlements_from_verification(active)
+    assert active_ent.tier == "enterprise"
+    assert !active_ent.grace_period
+    assert has_entitlement(active_ent, "sso.oidc")
+    assert has_entitlement(active_ent, "guardrails")
+    assert !has_entitlement(active_ent, "scim")
+
+    let grace = verify_license_envelope(pub_key, token, 2250)
+    assert grace.status == .GracePeriod
+    let grace_ent = entitlements_from_verification(grace)
+    assert grace_ent.grace_period
+    assert has_entitlement(grace_ent, "sso.oidc")
+
+    let expired = verify_license_envelope(pub_key, token, 2501)
+    assert expired.status == .Expired
+    let expired_ent = entitlements_from_verification(expired)
+    assert expired_ent.tier == "oss"
+    assert !has_entitlement(expired_ent, "sso.oidc")
+
+    let future = verify_license_envelope(pub_key, token, 999)
+    assert future.status == .NotYetValid
+    assert !has_entitlement(entitlements_from_verification(future), "sso.oidc")
+
+    let wrong_key = verify_license_envelope(wrong_pub_key, token, 1500)
+    assert wrong_key.status == .InvalidSignature
+    assert wrong_key.claims.is_none()
+
+    let tampered = "${token}A"
+    assert verify_license_envelope(pub_key, tampered, 1500).status != .Active
+    assert verify_license_envelope(pub_key, "bflic2.abc.def", 1500).status == .Malformed
+    assert verify_license_envelope(pub_key, "not-a-license", 1500).status == .Malformed
+}
+
+test "default PluginHost.Noop layer is pure and passes through" {
+    provide { PluginHost.Noop } {
+        assert !PluginHost.is_active()
+        assert PluginHost.before_auth(HookRequest {
+            method: "POST",
+            path: "/v1/chat/completions",
+            header_block: "",
+            body: "{}",
+            model: "m",
+        }) == .Pass
+        let routed = PluginHost.before_route(RouteContext {
+            method: "POST",
+            path: "/v1/chat/completions",
+            requested_model: "m",
+            upstream: "127.0.0.1:8000",
+            upstream_model: "m",
+        })
+        assert routed.upstream == "127.0.0.1:8000"
+        assert routed.rejected.is_none()
+        let fwd = PluginHost.before_forward(ForwardContext {
+            path: "/v1/chat/completions",
+            upstream: "127.0.0.1:8000",
+            model: "m",
+            body: "{}",
+        })
+        assert fwd.body == "{}"
+        assert fwd.executed == 0
+        assert fwd.rejected.is_none()
+        let resp = PluginHost.after_response(ResponseContext {
+            path: "/v1/chat/completions",
+            upstream: "127.0.0.1:8000",
+            model: "m",
+            status_code: 200,
+            streaming: true,
+        }, 0)
+        assert resp.rejected.is_none()
+        assert resp.invoked.is_empty()
+        let exports = PluginHost.on_audit(AuditContext {
+            id: 1,
+            actor: "a",
+            action: "b",
+            target: "c",
+            detail: "d",
+        })
+        assert exports.is_empty()
+        assert PluginHost.custom_routes(CustomRouteRequest {
+            method: "GET",
+            path: "/api/enterprise/license",
+            header_block: "",
+            body: "",
+        }).is_none()
+    }
+}
+
+namespace mini_proxy.plugin
+
+pub fn main() -> u8 {
+    let key: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let verified = mini_proxy.verify_license_envelope(key, "", 0)
+    let ent = mini_proxy.entitlements_from_verification(verified)
+    let _ = mini_proxy.has_entitlement(ent, "")
+    let _ = mini_proxy.oss_entitlements()
+    let empty = mini_proxy.empty_plugin_pipeline()
+    let _ = mini_proxy.pipeline_is_empty(empty)
+    let pipeline = mini_proxy.plugin_pipeline_with_entitlements(move ent)
+    let _ = mini_proxy.register_plugin(mut pipeline, mini_proxy.Plugin { name: "noop" })
+    let _ = mini_proxy.run_custom_routes(pipeline, mini_proxy.CustomRouteRequest {
+        method: "GET",
+        path: "/api/enterprise/license",
+        header_block: "",
+        body: "",
+    })
+    let _ = mini_proxy.run_before_auth(pipeline, mini_proxy.HookRequest {
+        method: "POST",
+        path: "/v1/chat/completions",
+        header_block: "",
+        body: "{}",
+        model: "",
+    })
+    let _ = mini_proxy.run_before_route(pipeline, mini_proxy.RouteContext {
+        method: "POST",
+        path: "/v1/chat/completions",
+        requested_model: "",
+        upstream: "",
+        upstream_model: "",
+    })
+    let fwd = mini_proxy.run_before_forward(pipeline, mini_proxy.ForwardContext {
+        path: "/v1/chat/completions",
+        upstream: "",
+        model: "",
+        body: "",
+    })
+    let _ = mini_proxy.run_after_response(pipeline, mini_proxy.ResponseContext {
+        path: "/v1/chat/completions",
+        upstream: "",
+        model: "",
+        status_code: 200,
+        streaming: true,
+    }, fwd.executed)
+    let _ = mini_proxy.run_on_audit(pipeline, mini_proxy.AuditContext {
+        id: 0,
+        actor: "",
+        action: "",
+        target: "",
+        detail: "",
+    })
+    0
+}

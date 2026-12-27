@@ -133,7 +133,7 @@ priv fn serve(cfg: GatewayConfig)
 }
 
 priv fn serve_stateful(cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -172,7 +172,7 @@ priv fn accept_loop(listener: std.os.Fd, cfg: GatewayConfig)
 }
 
 priv fn accept_loop_stateful(listener: std.os.Fd, cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let client = std.sys.Net.accept(listener) catch {
@@ -184,8 +184,113 @@ priv fn accept_loop_stateful(listener: std.os.Fd, cfg: GatewayConfig)
     }
 }
 
+priv fn handle_v1_with_plugins(
+    client: std.os.Fd,
+    cfg: GatewayConfig,
+    req: HookRequest,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PluginHost } fails { std.sys.IoError } {
+    let targets = configured_targets(cfg, req.model)
+    if targets.is_empty() {
+        reply(client, "404 Not Found")?
+        return
+    }
+    let principal_subject = ""
+    let principal_role = ""
+    let key_id = 0u64
+    let team_id = 0u64
+    match PluginHost.before_auth(req) {
+        .Reject(rej) => {
+            std.sys.Net.send(client, rejection_http_response(rej))?
+            return
+        },
+        .Authenticate(principal) => {
+            principal_subject = principal.subject.clone()
+            principal_role = principal.role.clone()
+            team_id = principal.team_id
+        },
+        .Pass => {
+            let (access, found_key_id, found_team_id) = gateway_access_details(cfg.state_dir, req.header_block, req.model)
+            if access == 0 {
+                reply(client, "401 Unauthorized")?
+                return
+            }
+            if access == 2 {
+                reply(client, "403 Forbidden")?
+                return
+            }
+            if access == 3 {
+                std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted"))?
+                return
+            }
+            key_id = found_key_id
+            team_id = found_team_id
+        },
+    }
+    let primary_upstream = targets[0].0.clone()
+    let primary_model = targets[0].1.clone()
+    let routed = PluginHost.before_route(RouteContext {
+        method: req.method.clone(),
+        path: req.path.clone(),
+        requested_model: req.model.clone(),
+        upstream: primary_upstream.clone(),
+        upstream_model: primary_model.clone(),
+        principal_subject: principal_subject.clone(),
+        principal_role: principal_role,
+        team_id: team_id,
+    })
+    if routed.rejected is .Some(rej) {
+        std.sys.Net.send(client, rejection_http_response(rej))?
+        return
+    }
+    let effective_targets: Vec<(str, str)> = []
+    if routed.upstream != primary_upstream || routed.upstream_model != primary_model {
+        effective_targets.push((routed.upstream.clone(), routed.upstream_model.clone()))
+        for i in 1..targets.len() {
+            effective_targets.push((targets[i].0.clone(), targets[i].1.clone()))
+        }
+    } else {
+        for i in 0..targets.len() {
+            effective_targets.push((targets[i].0.clone(), targets[i].1.clone()))
+        }
+    }
+    let fwd = PluginHost.before_forward(ForwardContext {
+        path: req.path.clone(),
+        upstream: routed.upstream.clone(),
+        model: routed.upstream_model.clone(),
+        body: req.body.clone(),
+        principal_subject: principal_subject.clone(),
+        team_id: team_id,
+    })
+    if fwd.rejected is .Some(rej) {
+        let _ = PluginHost.after_response(ResponseContext {
+            path: req.path.clone(),
+            upstream: routed.upstream.clone(),
+            model: routed.upstream_model.clone(),
+            status_code: 400,
+            streaming: false,
+            principal_subject: principal_subject,
+            team_id: team_id,
+        }, fwd.executed)
+        std.sys.Net.send(client, rejection_http_response(rej))?
+        return
+    }
+    let (forwarded, status, usage) = forward(client, effective_targets, fwd.body, req.model, req.path)
+    if forwarded && key_id > 0 {
+        let _ = record_request(cfg.state_dir, key_id, team_id, req.model, status, usage)
+    }
+    let _ = PluginHost.after_response(ResponseContext {
+        path: req.path.clone(),
+        upstream: routed.upstream.clone(),
+        model: routed.upstream_model.clone(),
+        status_code: status,
+        streaming: true,
+        principal_subject: principal_subject,
+        team_id: team_id,
+    }, fwd.executed)
+}
+
 priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move client)
     let .Some((request_line, header, body)) = read_request(client)? else { return }
     if request_line == "GET /admin HTTP/1.1" || request_line == "GET / HTTP/1.1" {
@@ -203,6 +308,18 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
     let .Some((method, path)) = request_method_and_path(request_line) else {
         reply(client, "404 Not Found")?
         return
+    }
+    if PluginHost.is_active() && !is_reserved_oss_route(path) {
+        if PluginHost.custom_routes(CustomRouteRequest {
+            method: method.clone(),
+            path: path.clone(),
+            header_block: header.clone(),
+            body: body.clone(),
+            state_dir: cfg.state_dir.clone(),
+        }) is .Some(custom) {
+            std.sys.Net.send(client, custom.http_response)?
+            return
+        }
     }
     if method == "GET" && path == "/api/providers" {
         if management_authorized(cfg.state_dir, header) {
@@ -226,6 +343,16 @@ priv fn handle_client_stateful(move client: std.os.Fd, cfg: GatewayConfig)
     }
     if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings") {
         let model = model_name(body) ?? ""
+        if PluginHost.is_active() {
+            handle_v1_with_plugins(client, cfg, HookRequest {
+                method: method,
+                path: path,
+                header_block: header,
+                body: body,
+                model: model,
+            })?
+            return
+        }
         let targets = configured_targets(cfg, model)
         if targets.is_empty() {
             reply(client, "404 Not Found")?
@@ -326,22 +453,27 @@ priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.
     std.sys.Net.send(client, "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
 }
 
+pub fn run_with_plugins(cfg: GatewayConfig) -> u8
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, PluginHost } {
+    try {
+        if cfg.state_dir.is_empty() {
+            serve(cfg)?
+        } else {
+            serve_stateful(cfg)?
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+        std.Malformed { .. } => 2u8
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let .Some(parsed) = parse_cli(std.os.args()) else { return 2 }
         let .Some(cfg) = resolve_gateway_config(parsed) else { return 2 }
-        provide { std.tasks.PoolTasks } {
-            try {
-                if cfg.state_dir.is_empty() {
-                    serve(cfg)?
-                } else {
-                    serve_stateful(cfg)?
-                }
-                0u8
-            } catch {
-                std.sys.IoError { .. } => 1u8,
-                std.Malformed { .. } => 2u8
-            }
+        provide { std.tasks.PoolTasks, PluginHost.Noop } {
+            run_with_plugins(cfg)
         }
     }
 }
