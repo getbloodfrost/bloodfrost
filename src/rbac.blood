@@ -160,3 +160,86 @@ test "gateway token extraction accepts bearer or x-api-key and detects sensitive
     assert is_sensitive_header("Cookie")
     assert !is_sensitive_header("Content-Type")
 }
+
+priv fn exceeds_ceiling(requested: u64, ceiling: u64) -> bool {
+    ceiling > 0 && requested > ceiling
+}
+
+// Called under the same exclusive lock as insertion so concurrent requests
+// cannot both claim the last available slot.
+priv fn apply_member_policy(state: GatewayState, at: u64, owner: u64, mut limits: VirtualKeyRequest) -> Option<str> {
+    let team = state.teams[at]
+    if !team.members_can_create_keys {
+        return .Some(json_error("403 Forbidden", "member_key_creation_disabled", "Member key creation is disabled for this team."))
+    }
+    if team.max_keys_per_member > 0 {
+        let count = 0u64
+        for key in state.keys {
+            if key.team_id == team.id && key.owner_user_id == owner && !key.revoked { count += 1 }
+        }
+        if count >= team.max_keys_per_member {
+            return .Some(json_error("409 Conflict", "key_limit_reached", "Revoke a key before creating another for this team."))
+        }
+    }
+    if exceeds_ceiling(limits.max_requests, team.default_key_max_requests)
+        || exceeds_ceiling(limits.max_tokens, team.default_key_max_tokens)
+        || exceeds_ceiling(limits.rpm_limit, team.default_key_rpm_limit) {
+        return .Some(json_error("403 Forbidden", "limit_exceeds_team_policy", "A key limit exceeds the team policy."))
+    }
+    if limits.max_requests == 0 { limits.max_requests = team.default_key_max_requests }
+    if limits.max_tokens == 0 { limits.max_tokens = team.default_key_max_tokens }
+    if limits.rpm_limit == 0 { limits.rpm_limit = team.default_key_rpm_limit }
+    .None
+}
+
+@derive(std.Json)
+priv struct RoleRequest {
+    role: str,
+}
+
+priv fn set_user_role(dir: str, headers: str, body: str, id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let request: RoleRequest = std.json.decode(body)?
+    transact(dir, { mut state =>
+        let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
+        if !is_admin(actor.role) { return forbidden() }
+        if !valid_role(request.role) { return json_error("400 Bad Request", "invalid_role", "role must be admin or member") }
+        for i in 0..state.users.len() {
+            if state.users[i].id != id { continue }
+            if !is_admin(request.role) && last_enabled_admin(state, i) {
+                return json_error("409 Conflict", "last_admin", "At least one global administrator must remain enabled.")
+            }
+            state.users[i].role = request.role.clone()
+            add_audit(mut state, AuditDetails {
+                actor: actor.email.clone(), action: "user.role_update", target: decimal(id), detail: request.role.clone(),
+            })
+            return json_response("200 OK", user_json(state.users[i]))
+        }
+        json_error("404 Not Found", "not_found", "user not found")
+    })?
+}
+
+priv fn delete_team(dir: str, headers: str, id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    transact(dir, { mut state =>
+        let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
+        if !is_admin(actor.role) { return forbidden() }
+        let .Some(at) = team_index(state, id) else { return json_error("404 Not Found", "not_found", "team not found") }
+        for key in state.keys {
+            if key.team_id == id && !key.revoked {
+                return json_error("409 Conflict", "team_has_active_keys", "Revoke all active keys before deleting this team.")
+            }
+        }
+        let name = state.teams[at].name.clone()
+        state.teams.retain({ team => team.id != id })
+        for i in 0..state.invitations.len() {
+            if !state.invitations[i].revoked && state.invitations[i].accepted_at == 0 {
+                state.invitations[i].team_ids.retain({ team_id => team_id != id })
+            }
+        }
+        add_audit(mut state, AuditDetails {
+            actor: actor.email.clone(), action: "team.delete", target: decimal(id), detail: name,
+        })
+        json_response("200 OK", "{\"ok\":true}")
+    })?
+}

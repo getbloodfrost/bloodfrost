@@ -92,6 +92,11 @@ pub struct UserStatusRequest {
 
 @derive(std.Json)
 pub struct TeamRequest {
+    pub members_can_create_keys: bool = true,
+    pub max_keys_per_member: u64 = 0,
+    pub default_key_max_requests: u64 = 0,
+    pub default_key_max_tokens: u64 = 0,
+    pub default_key_rpm_limit: u64 = 0,
     pub name: str,
     pub allowed_models: Vec<str>,
 }
@@ -99,7 +104,12 @@ pub struct TeamRequest {
 @derive(std.Json)
 pub struct TeamUpdateRequest {
     pub name: str = "",
-    pub allowed_models: Vec<str>,
+    pub allowed_models: Option<Vec<str>> = .None,
+    pub members_can_create_keys: Option<bool> = .None,
+    pub max_keys_per_member: Option<u64> = .None,
+    pub default_key_max_requests: Option<u64> = .None,
+    pub default_key_max_tokens: Option<u64> = .None,
+    pub default_key_rpm_limit: Option<u64> = .None,
 }
 
 @derive(std.Json)
@@ -133,8 +143,8 @@ priv struct AuditDetails {
 }
 
 priv fn audit_label(state: GatewayState, audit: AuditDetails) -> str {
-    if audit.action.starts_with("key.") || audit.action == "team.update" { return audit.detail.clone() }
-    if audit.action == "user.status" || audit.action.starts_with("team.member.") {
+    if audit.action.starts_with("key.") || audit.action == "team.update" || audit.action == "team.delete" { return audit.detail.clone() }
+    if audit.action == "user.status" || audit.action == "user.role_update" || audit.action.starts_with("auth.impersonate_") || audit.action.starts_with("team.member.") {
         for user in state.users {
             if decimal(user.id) == audit.target { return user.email.clone() }
         }
@@ -208,6 +218,16 @@ priv fn team_json(team: Team, include_all_members: bool, viewer_id: u64) -> str 
     body.push(allowed_models_json(team.allowed_models))
     body.push(",\"members\":")
     body.push(team_members_json(team.members, include_all_members, viewer_id))
+    body.push(",\"members_can_create_keys\":")
+    body.push(std.json.encode(team.members_can_create_keys))
+    body.push(",\"max_keys_per_member\":")
+    body.push(std.json.encode(team.max_keys_per_member))
+    body.push(",\"default_key_max_requests\":")
+    body.push(std.json.encode(team.default_key_max_requests))
+    body.push(",\"default_key_max_tokens\":")
+    body.push(std.json.encode(team.default_key_max_tokens))
+    body.push(",\"default_key_rpm_limit\":")
+    body.push(std.json.encode(team.default_key_rpm_limit))
     body.push("}")
     body
 }
@@ -412,6 +432,9 @@ priv fn principal(state: GatewayState, token: str) -> Option<User>
             for j in 0..state.users.len() {
                 if state.users[j].id == state.sessions[i].user_id {
                     if state.users[j].disabled { return .None }
+                    if state.sessions[i].impersonated_by_user_id != 0 {
+                        if is_admin(state.users[j].role) || !valid_impersonator(state, state.sessions[i], now_secs) { return .None }
+                    }
                     return .Some(state.users[j].clone())
                 }
             }
@@ -462,13 +485,15 @@ priv fn forbidden() -> str {
     json_error("403 Forbidden", "forbidden", "insufficient role")
 }
 
-priv fn auth_status(dir: str, allow_signup: bool) -> str
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn auth_status(dir: str, allow_signup: bool, headers: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
     let body = "{\"passkeys_enabled\":true,\"bootstrapped\":"
     body.push(if !state.users.is_empty() { "true" } else { "false" })
     body.push(",\"signup_enabled\":")
     body.push(if allow_signup { "true" } else { "false" })
+    body.push(",\"authenticated\":")
+    body.push(if principal(state, session_credential(headers)).is_some() { "true" } else { "false" })
     body.push("}")
     json_response("200 OK", body)
 }
@@ -548,11 +573,12 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
                     let password_hash = hash_password(request.new_password.clone(), salt.clone())
                     state.users[at].password_salt = salt.clone()
                     state.users[at].password_hash = password_hash
+                    state.sessions.retain({ session => session.user_id != actor.id || std.crypto.ct_eq(session.token, token) })
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
                         action: "user.password_change",
                         target: actor.email.clone(),
-                        detail: "password",
+                        detail: "revoked all other sessions",
                     })
                     json_response("200 OK", "{\"ok\":true}")
                 } else {
@@ -572,6 +598,11 @@ priv fn logout(dir: str, header_block: str) -> str
     let token = session_credential(header_block)
     transact(dir, { mut state =>
         let active = principal(state, token).is_some()
+        if impersonation(state, token) is .Some(child) && session_user(state, child.impersonated_by_user_id) is .Some(admin) {
+            add_audit(mut state, AuditDetails {
+                actor: admin.email.clone(), action: "auth.impersonate_stop", target: decimal(child.user_id), detail: "logout",
+            })
+        }
         state.sessions.retain({ session => !std.crypto.ct_eq(session.token, token) })
         if active {
             cookie_response("200 OK", "{\"ok\":true}", "", secure_request(header_block))
@@ -586,7 +617,7 @@ priv fn me(dir: str, header_block: str) -> str
     let state = load_state(dir)?
     let token = session_credential(header_block)
     if principal(state, token) is .Some(user) {
-        json_response("200 OK", user_json(user))
+        json_response("200 OK", identity_json(state, user, token))
     } else {
         unauthorized()
     }
@@ -709,6 +740,11 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
                     name: request.name.clone(),
                     allowed_models: request.allowed_models.clone(),
                     members: [],
+                    members_can_create_keys: request.members_can_create_keys,
+                    max_keys_per_member: request.max_keys_per_member,
+                    default_key_max_requests: request.default_key_max_requests,
+                    default_key_max_tokens: request.default_key_max_tokens,
+                    default_key_rpm_limit: request.default_key_rpm_limit,
                 }
                 let response = team_json(team, true, actor.id)
                 state.teams.push(team)
@@ -738,7 +774,12 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
                 if !request.name.trim().is_empty() {
                     state.teams[team_at].name = request.name.trim().clone()
                 }
-                state.teams[team_at].allowed_models = request.allowed_models.clone()
+                if request.allowed_models is .Some(models) { state.teams[team_at].allowed_models = models.clone() }
+                if request.members_can_create_keys is .Some(value) { state.teams[team_at].members_can_create_keys = value }
+                if request.max_keys_per_member is .Some(value) { state.teams[team_at].max_keys_per_member = value }
+                if request.default_key_max_requests is .Some(value) { state.teams[team_at].default_key_max_requests = value }
+                if request.default_key_max_tokens is .Some(value) { state.teams[team_at].default_key_max_tokens = value }
+                if request.default_key_rpm_limit is .Some(value) { state.teams[team_at].default_key_rpm_limit = value }
                 let response = team_json(state.teams[team_at], true, actor.id)
                 add_audit(mut state, AuditDetails {
                     actor: actor.email.clone(),
@@ -895,6 +936,10 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
             if team_index(state, request.team_id) is .Some(team_at) {
                 let role = team_member_role(state.teams[team_at], actor.id)
                 if can_create_team_key(actor.role, role) {
+                    let limits = request.clone()
+                    if !is_admin(actor.role) && role != .Some("admin") {
+                        if apply_member_policy(state, team_at, actor.id, mut limits) is .Some(error) { return error }
+                    }
                     let id = allocate_id(mut state)
                     let key = make_virtual_key(id, request.team_id, request.name, secret)
                     key.owner_user_id = actor.id
@@ -902,9 +947,9 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                     key.created_at = now_epoch_secs()
                     key.expires_at = request.expires_at
                     key.allowed_models = request.allowed_models.clone()
-                    key.max_requests = request.max_requests
-                    key.max_tokens = request.max_tokens
-                    key.rpm_limit = request.rpm_limit
+                    key.max_requests = limits.max_requests
+                    key.max_tokens = limits.max_tokens
+                    key.rpm_limit = limits.rpm_limit
                     let response = "{\"id\":"
                     response.push_u64(id)
                     response.push(",\"team_id\":")
@@ -1480,7 +1525,13 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
     let secure = secure_request(header_block)
     let (path, query) = split_path_query(raw_path)
     let response: Option<str> = try {
-        if method == "POST" && (path == "/api/auth/passkey/register/options" || path == "/api/auth/passkey/login/options") {
+        if restricted_during_impersonation(method, path) && impersonation(load_state(dir)?, session_credential(header_block)).is_some() {
+            .Some(json_error("403 Forbidden", "forbidden_during_impersonation", "Exit impersonation before changing account security."))
+        } else if method == "POST" && path == "/api/auth/impersonate" {
+            .Some(start_impersonation(dir, header_block, body)?)
+        } else if method == "POST" && path == "/api/auth/impersonate/stop" {
+            .Some(stop_impersonation(dir, header_block)?)
+        } else if method == "POST" && (path == "/api/auth/passkey/register/options" || path == "/api/auth/passkey/login/options") {
             .Some(passkey_options(dir, header_block, body, path.ends_with("/register/options"))?)
         } else if method == "POST" && (path == "/api/auth/passkey/register/verify" || path == "/api/auth/passkey/login/verify") {
             .Some(verify_passkey(dir, header_block, body, path.ends_with("/register/verify"))?)
@@ -1490,7 +1541,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             let id = id_after(path, "/api/auth/passkeys/") ?? 0
             .Some(edit_passkey(dir, header_block, id, method == "DELETE", body)?)
         } else if method == "GET" && path == "/api/auth/status" {
-            .Some(auth_status(dir, allow_signup)?)
+            .Some(auth_status(dir, allow_signup, header_block)?)
         } else if method == "GET" && path == "/api/auth/invite" {
             .Some(get_invitation(dir, raw_path)?)
         } else if method == "POST" && path == "/api/auth/accept-invite" {
@@ -1521,6 +1572,8 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             .Some(create_user(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/users" {
             .Some(list_users(dir, header_block)?)
+        } else if method == "PUT" && path.starts_with("/api/users/") && path.ends_with("/role") {
+            .Some(set_user_role(dir, header_block, body, id_with_suffix(path, "/api/users/", "/role") ?? 0)?)
         } else if method == "PUT" && path.starts_with("/api/users/") && path.ends_with("/status") {
             if id_with_suffix(path, "/api/users/", "/status") is .Some(user_id) {
                 .Some(set_user_status(dir, header_block, body, user_id)?)
@@ -1549,6 +1602,8 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             } else {
                 .Some(json_error("404 Not Found", "not_found", "member not found"))
             }
+        } else if method == "DELETE" && path.starts_with("/api/teams/") {
+            .Some(delete_team(dir, header_block, id_after(path, "/api/teams/") ?? 0)?)
         } else if method == "POST" && path == "/api/virtual-keys" {
             .Some(create_key(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/virtual-keys" {

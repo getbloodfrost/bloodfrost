@@ -28,9 +28,13 @@ priv fn request_origin(headers: str) -> str {
 }
 
 priv fn cookie_session(headers: str) -> Option<str> {
+    session_cookie_value(headers, "bf_session")
+}
+
+priv fn session_cookie_value(headers: str, name: str) -> Option<str> {
     for pair in request_header(headers, "cookie").split(";") {
         let .Ok(field) = try pair.trim().split_once("=") else { continue }
-        if field.before == "bf_session" && !field.after.is_empty() && !field.after.starts_with("bfrost_") {
+        if field.before == name && !field.after.is_empty() && !field.after.starts_with("bfrost_") {
             return .Some(field.after.clone())
         }
     }
@@ -62,10 +66,15 @@ priv fn csrf_rejected() -> str {
 }
 
 priv fn cookie_response(status: str, body: str, token: str, secure: bool) -> str {
-    let age = if token.is_empty() { "0" } else { "86400" }
+    session_cookies(status, body, token, secure, "", if token.is_empty() { 0 } else { 86400 })
+}
+
+priv fn session_cookies(status: str, body: str, token: str, secure: bool, original: str, age: u64) -> str {
     let suffix = if secure { "; Secure" } else { "" }
     let cookie = "bf_session=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=$age$suffix"
-    "HTTP/1.1 $status\r\nSet-Cookie: $cookie\r\nCache-Control: no-store\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let backup_age = if original.is_empty() { 0u64 } else { 1800u64 }
+    let backup = "bf_admin_session=$original; Path=/; HttpOnly; SameSite=Lax; Max-Age=$backup_age$suffix"
+    "HTTP/1.1 $status\r\nSet-Cookie: $backup\r\nSet-Cookie: $cookie\r\nCache-Control: no-store\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
 }
 
 test "cookie CSRF requires independent origin and non-simple request evidence" {

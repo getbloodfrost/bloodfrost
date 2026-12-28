@@ -1,0 +1,99 @@
+namespace mini_proxy
+
+@derive(std.Json, Copy)
+priv struct ImpersonationRequest {
+    user_id: u64,
+}
+
+priv fn restricted_during_impersonation(method: str, path: str) -> bool {
+    (method == "POST" && (path == "/api/auth/change-password" || path == "/api/auth/impersonate"
+        || path.starts_with("/api/auth/passkey/register/")))
+        || ((method == "PATCH" || method == "DELETE") && path.starts_with("/api/auth/passkeys/"))
+        || (method == "PUT" && path.starts_with("/api/users/") && path.ends_with("/role"))
+}
+
+priv fn impersonation(state: GatewayState, token: str) -> Option<Session> needs { std.sys.Clock } {
+    let now = now_epoch_secs()
+    for session in state.sessions {
+        if session.impersonated_by_user_id > 0 && session_active(session, now) && std.crypto.ct_eq(session.token, token) {
+            return .Some(session.clone())
+        }
+    }
+    .None
+}
+
+priv fn session_user(state: GatewayState, id: u64) -> Option<User> {
+    for user in state.users {
+        if user.id == id { return .Some(user.clone()) }
+    }
+    .None
+}
+
+// Bind each child to the exact original session. Revocation or demotion also
+// terminates access through the child, even before the browser exits.
+priv fn valid_impersonator(state: GatewayState, child: Session, now: u64) -> bool {
+    let .Some(admin) = session_user(state, child.impersonated_by_user_id) else { return false }
+    if admin.disabled || !is_admin(admin.role) { return false }
+    for parent in state.sessions {
+        if parent.user_id == admin.id && parent.impersonated_by_user_id == 0 && session_active(parent, now)
+            && std.crypto.ct_eq(hash_secret(parent.token, child.token), child.impersonator_session_token_hash) { return true }
+    }
+    false
+}
+
+priv fn identity_json(state: GatewayState, user: User, token: str) -> str needs { std.sys.Clock } {
+    let fields = user_json(user)
+    let result = fields[0..fields.len() - 1].clone()
+    if impersonation(state, token) is .Some(child) && session_user(state, child.impersonated_by_user_id) is .Some(admin) {
+        let email = std.json.encode(admin.email)
+        let id = admin.id
+        result.push(",\"impersonating\":true,\"impersonated_by\":{\"id\":$id,\"email\":$email}}")
+    } else {
+        result.push(",\"impersonating\":false}")
+    }
+    result
+}
+
+priv fn start_impersonation(dir: str, headers: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let request: ImpersonationRequest = std.json.decode(body)?
+    let original = session_credential(headers)
+    let token = random_hex(24)?
+    transact(dir, { mut state =>
+        let .Some(actor) = principal(state, original) else { return unauthorized() }
+        if !is_admin(actor.role) { return forbidden() }
+        let .Some(target) = session_user(state, request.user_id) else { return json_error("404 Not Found", "not_found", "user not found") }
+        if target.disabled { return json_error("409 Conflict", "user_disabled", "This user is disabled.") }
+        if actor.id == target.id { return json_error("400 Bad Request", "cannot_impersonate_self", "You cannot impersonate yourself.") }
+        if is_admin(target.role) { return json_error("403 Forbidden", "cannot_impersonate_admin", "You cannot impersonate an administrator.") }
+        state.sessions.push(Session {
+            user_id: target.id, token: token.clone(), expires_at: now_epoch_secs() + 1800,
+            impersonated_by_user_id: actor.id, impersonator_session_token_hash: hash_secret(original, token),
+        })
+        add_audit(mut state, AuditDetails {
+            action: "auth.impersonate_start", actor: actor.email.clone(), target: decimal(target.id), detail: "",
+        })
+        session_cookies("200 OK", identity_json(state, target, token), token, secure_request(headers), original, 1800)
+    })?
+}
+
+priv fn stop_impersonation(dir: str, headers: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let token = session_credential(headers)
+    let original = session_cookie_value(headers, "bf_admin_session") ?? ""
+    let secure = secure_request(headers)
+    transact(dir, { mut state =>
+        let .Some(child) = impersonation(state, token) else { return forbidden() }
+        state.sessions.retain({ session => !std.crypto.ct_eq(session.token, token) })
+        if session_user(state, child.impersonated_by_user_id) is .Some(admin) {
+            add_audit(mut state, AuditDetails {
+                action: "auth.impersonate_stop", actor: admin.email.clone(), target: decimal(child.user_id), detail: "",
+            })
+            if valid_impersonator(state, child, now_epoch_secs())
+                && std.crypto.ct_eq(hash_secret(original, child.token), child.impersonator_session_token_hash) {
+                return cookie_response("200 OK", identity_json(state, admin, original), original, secure)
+            }
+        }
+        cookie_response("401 Unauthorized", "{\"error\":{\"type\":\"unauthorized\"}}", "", secure)
+    })?
+}

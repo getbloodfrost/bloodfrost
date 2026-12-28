@@ -392,6 +392,12 @@ pub fn is_reserved_oss_route(path: str) -> bool {
         || clean == "/v1/models"
         || clean == "/openai/v1/models"
         || clean == "/anthropic/v1/models"
+        || clean == "/api/users"
+        || clean.starts_with("/api/users/")
+        || clean == "/api/teams"
+        || clean.starts_with("/api/teams/")
+        || clean == "/api/auth/impersonate"
+        || clean == "/api/auth/impersonate/stop"
         || clean == "/v1/chat/completions"
         || clean == "/v1/embeddings"
         || clean == "/v1/messages"
@@ -1051,6 +1057,10 @@ test "on_audit collects exports and custom_routes protects reserved OSS paths" {
     assert is_reserved_oss_route("/api/auth/passkey/register/verify")
     assert is_reserved_oss_route("/api/auth/passkeys/1")
     assert is_reserved_oss_route("/api/auth/login")
+    assert is_reserved_oss_route("/api/auth/impersonate")
+    assert is_reserved_oss_route("/api/auth/impersonate/stop")
+    assert is_reserved_oss_route("/api/users/1/role")
+    assert is_reserved_oss_route("/api/teams/1")
     assert is_reserved_oss_route("/api/auth/change-password")
     assert is_reserved_oss_route("/api/auth/status")
     assert is_reserved_oss_route("/api/auth/invite?token=abc")

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import select
@@ -566,12 +567,12 @@ def test_invitations_and_signup_flow(binary: Path) -> None:
 
                 # 2. Auth status before and after bootstrap; signup disabled by default
                 cs0, _, st0 = http_json(port, "GET", "/api/auth/status")
-                expect(cs0 == 200 and st0 == {"bootstrapped": False, "signup_enabled": False, "passkeys_enabled": True}, f"unexpected pre-bootstrap status: {cs0} {st0!r}")
+                expect(cs0 == 200 and st0 == {"bootstrapped": False, "signup_enabled": False, "passkeys_enabled": True, "authenticated": False}, f"unexpected pre-bootstrap status: {cs0} {st0!r}")
                 expect(http_json(port, "POST", "/api/auth/signup", {"email": "self@local", "password": "password123"})[0] == 403, "signup should be 403 when disabled")
 
                 expect(http_json(port, "POST", "/api/auth/bootstrap", {"email": "admin@local", "password": "admin-password-1"})[0] == 201, "bootstrap failed")
                 cs1, _, st1 = http_json(port, "GET", "/api/auth/status")
-                expect(cs1 == 200 and st1 == {"bootstrapped": True, "signup_enabled": False, "passkeys_enabled": True}, f"unexpected post-bootstrap status: {cs1} {st1!r}")
+                expect(cs1 == 200 and st1 == {"bootstrapped": True, "signup_enabled": False, "passkeys_enabled": True, "authenticated": False}, f"unexpected post-bootstrap status: {cs1} {st1!r}")
                 _, _, admin_login = http_json(port, "POST", "/api/auth/login", {"email": "admin@local", "password": "admin-password-1"})
                 ah = {"Authorization": f"Bearer {admin_login['token']}"}
 
@@ -679,7 +680,7 @@ def test_invitations_and_signup_flow(binary: Path) -> None:
                 http_json(port2, "POST", "/api/teams", {"name": "community", "allowed_models": ["chat-mini"]}, oh)
 
                 cs2, _, st2 = http_json(port2, "GET", "/api/auth/status")
-                expect(cs2 == 200 and st2 == {"bootstrapped": True, "signup_enabled": True, "passkeys_enabled": True}, f"signup status mismatch: {cs2} {st2!r}")
+                expect(cs2 == 200 and st2 == {"bootstrapped": True, "signup_enabled": True, "passkeys_enabled": True, "authenticated": False}, f"signup status mismatch: {cs2} {st2!r}")
 
                 csign, _, signed = http_json(port2, "POST", "/api/auth/signup", {"email": "newcomer@local", "password": "newcomer-pass-1"})
                 expect(csign == 201 and signed.get("token") and signed.get("user", {}).get("role") == "member", f"signup failed: {csign} {signed!r}")
@@ -822,7 +823,148 @@ def test_console_v2(binary: Path) -> None:
                 expect(secret not in state, "sensitive data in state")
 
 
+def test_hardening(binary: Path) -> None:
+    from http.client import HTTPConnection
+    from http.cookies import SimpleCookie
+
+    with tempfile.TemporaryDirectory() as td, start_gateway(
+        binary, ["--upstream", "127.0.0.1:1", "--models", "chat", "--state", td]
+    ) as (port, _):
+        admin = {"email": "admin@test", "password": "test-password"}
+        member = dict(admin, email="member@test")
+        start = "/api/auth/impersonate"
+        stop = start + "/stop"
+        keys = "/api/virtual-keys"
+        options = "/api/auth/passkey/login/options"
+
+        def call(method, path, body=None, headers=None, status=200, error=None):
+            code, _, data = http_json(port, method, path, body, headers)
+            expect(code == status, f"{method} {path} expected {status}, got {code} {data}")
+            if error:
+                expect(data["error"]["type"] == error, f"expected {error}, got {data}")
+            return data
+
+        def login(creds):
+            return {"Authorization": "Bearer " + call("POST", "/api/auth/login", creds)["token"]}
+
+        def switch(path, cookies, status=200):
+            conn = HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
+            conn.request("POST", path, json.dumps({"user_id": uid}), cookies)
+            res = conn.getresponse()
+            body = json.loads(res.read())
+            expect(res.status == status and "token" not in body, f"switch failed {res.status} {body}")
+            jar = SimpleCookie()
+            for header, value in res.getheaders():
+                if header.lower() == "set-cookie":
+                    jar.load(value)
+                    assert "HttpOnly; SameSite=Lax" in value and "; Secure" in value
+            conn.close()
+            assert set(jar) == {"bf_session", "bf_admin_session"}
+            return jar
+
+        def browser(token, original=""):
+            return {"Cookie": f"bf_session={token}; bf_admin_session={original}",
+                    "Content-Type": "application/json", "Origin": f"https://127.0.0.1:{port}",
+                    "X-Forwarded-Proto": "https"}
+
+        aid = call("POST", "/api/auth/bootstrap", admin, status=201)["id"]
+        ah = login(admin)
+        token = ah["Authorization"].split()[1]
+        uid = call("POST", "/api/users", dict(member, role="member"), ah, 201)["id"]
+        mh = login(member)
+        role = f"/api/users/{uid}/role"
+        assert not call("GET", "/api/auth/status")["authenticated"]
+        assert call("GET", "/api/auth/status", headers=ah)["authenticated"]
+        assert not call("GET", "/api/auth/me", headers=ah)["impersonating"]
+        call("PUT", f"/api/users/{aid}/role", {"role": "member"}, ah, 409, "last_admin")
+        call("PUT", role, {"role": "admin"}, mh, 403)
+        call("PUT", role, {"role": "other"}, ah, 400)
+        call("POST", start, {"user_id": aid}, ah, 400)
+        call("POST", start, {"user_id": 9999}, ah, 404)
+        call("POST", start, {"user_id": uid}, mh, 403)
+        call("POST", start, {"user_id": uid}, {"Cookie": f"bf_session={token}"}, 403, "csrf_rejected")
+        call("PUT", role, {"role": "admin"}, ah)
+        call("POST", start, {"user_id": uid}, ah, 403, "cannot_impersonate_admin")
+        call("PUT", role, {"role": "member"}, ah)
+        call("PUT", f"/api/users/{uid}/status", {"disabled": True}, ah)
+        call("POST", start, {"user_id": uid}, ah, 409, "user_disabled")
+        assert not call("GET", "/api/auth/status", headers=mh)["authenticated"]
+        for email in (member["email"], admin["email"], "unknown@test"):
+            opt = call("POST", options, {"email": email})
+            assert opt["allowCredentials"] == [] and opt["userVerification"] == "required"
+        call("PUT", f"/api/users/{uid}/status", {"disabled": False}, ah)
+        jar = switch(start, browser(token))
+        assert jar["bf_session"]["max-age"] == "1800" and jar["bf_admin_session"].value == token
+        ih = browser(jar["bf_session"].value, token)
+        me = call("GET", "/api/auth/me", headers=ih)
+        assert me["id"] == uid and me["impersonating"] and me["impersonated_by"] == {"id": aid, "email": admin["email"]}
+        call("GET", "/api/users", headers=ih, status=403)
+        for method, path in [("POST", start), ("POST", "/api/auth/change-password"), ("PUT", role),
+                             ("POST", "/api/auth/passkey/register/options"), ("POST", "/api/auth/passkey/register/verify"),
+                             ("PATCH", "/api/auth/passkeys/1"), ("DELETE", "/api/auth/passkeys/1")]:
+            call(method, path, {}, ih, 403, "forbidden_during_impersonation")
+        restored = switch(stop, ih)
+        assert restored["bf_session"].value == token and restored["bf_admin_session"]["max-age"] == "0"
+        call("GET", "/api/auth/me", headers=ih, status=401)
+        jar = switch(start, browser(token))
+        cleared = switch("/api/auth/logout", browser(jar["bf_session"].value, token))
+        assert all(c["max-age"] == "0" for c in cleared.values())
+        assert call("GET", "/api/auth/me", headers=ah)["id"] == aid
+        jar = switch(start, browser(token))
+        second = login(admin)
+        call("POST", "/api/auth/change-password", {"current_password": admin["password"], "new_password": "updated-password"}, second)
+        call("GET", "/api/auth/me", headers=ah, status=401)
+        assert call("GET", "/api/auth/me", headers=second)["id"] == aid
+        cleared = switch(stop, browser(jar["bf_session"].value, token), 401)
+        assert all(c["max-age"] == "0" for c in cleared.values())
+        ah = second
+        policy = dict(members_can_create_keys=True, max_keys_per_member=1, default_key_max_requests=5,
+                      default_key_max_tokens=50, default_key_rpm_limit=3)
+        team = call("POST", "/api/teams", dict(policy, name="test", allowed_models=["chat"]), ah, 201)
+        assert policy.items() <= team.items()
+        path = f"/api/teams/{team['id']}"
+        call("POST", path + "/members", {"user_id": uid, "role": "member"}, ah, 201)
+        call("DELETE", path, headers=mh, status=403)
+        call("PATCH", path, {"max_keys_per_member": 0}, mh, 403)
+        spec = {"name": "mine", "team_id": team["id"]}
+        for field in ("max_requests", "max_tokens", "rpm_limit"):
+            call("POST", keys, dict(spec, **{field: 99}), mh, 403, "limit_exceeds_team_policy")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            attempts = list(pool.map(lambda _: http_json(port, "POST", keys, dict(spec, rpm_limit=2), mh), range(4)))
+        assert sorted(code for code, _, _ in attempts) == [201, 409, 409, 409]
+        key = next(body for code, _, body in attempts if code == 201)
+        saved = call("GET", keys, headers=mh)["keys"][0]
+        assert (saved["max_requests"], saved["max_tokens"], saved["rpm_limit"]) == (5, 50, 2)
+        call("POST", keys, spec, mh, 409, "key_limit_reached")
+        call("DELETE", path, headers=ah, status=409, error="team_has_active_keys")
+        call("DELETE", f"{keys}/{key['id']}", headers=mh)
+        updated = call("PATCH", path, {"members_can_create_keys": False}, ah)
+        assert updated["allowed_models"] == ["chat"] and updated["max_keys_per_member"] == 1
+        call("POST", keys, spec, mh, 403, "member_key_creation_disabled")
+        call("POST", path + "/members", {"user_id": uid, "role": "admin"}, ah)
+        for actor in (mh, ah):
+            kid = call("POST", keys, dict(spec, max_requests=100), actor, 201)["id"]
+            call("DELETE", f"{keys}/{kid}", headers=actor)
+        call("POST", "/api/invitations", {"email": "invite@test", "role": "member", "team_ids": [team["id"]]}, ah, 201)
+        call("DELETE", path, headers=ah)
+        assert not call("GET", "/api/teams", headers=ah)["teams"]
+        state = json.loads((Path(td) / "state.json").read_text())
+        assert state["invitations"][0]["team_ids"] == []
+        audit = {row["action"]: row for row in state["audit_logs"]}
+        assert "team.delete" in audit
+        assert sum(row["action"] == "auth.impersonate_stop" for row in state["audit_logs"]) == 3
+        for action in ("auth.impersonate_start", "auth.impersonate_stop", "user.role_update"):
+            assert audit[action]["actor"] == admin["email"] and audit[action]["target_label"] == member["email"]
+        for _ in range(57):
+            call("POST", options, {})
+        call("POST", options, {}, status=429)
+        assert login(member)
+        registration = call("POST", "/api/auth/passkey/register/options", {}, mh)
+        assert registration["authenticatorSelection"]["userVerification"] == "required"
+
+
 TESTS = (
+    ("hardening", test_hardening),
     ("console_v2", test_console_v2),
     ("health_models_and_routing", test_health_models_and_routing),
     ("streaming_framing_and_rst", test_streaming_framing_and_rst),

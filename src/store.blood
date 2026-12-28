@@ -13,6 +13,8 @@ pub struct User {
 
 @derive(std.Json)
 pub struct Session {
+    pub impersonated_by_user_id: u64 = 0,
+    pub impersonator_session_token_hash: str = "",
     pub token: str,
     pub user_id: u64,
     pub expires_at: u64 = 0,
@@ -40,6 +42,11 @@ pub struct TeamMember {
 
 @derive(std.Json)
 pub struct Team {
+    pub members_can_create_keys: bool = true,
+    pub max_keys_per_member: u64 = 0,
+    pub default_key_max_requests: u64 = 0,
+    pub default_key_max_tokens: u64 = 0,
+    pub default_key_rpm_limit: u64 = 0,
     pub id: u64,
     pub name: str,
     pub allowed_models: Vec<str>,

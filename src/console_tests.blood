@@ -302,3 +302,30 @@ test "console reserves management paths with queries and checks config targets" 
     cfg.routes[0].targets.push(RouteTarget { upstream: "one", model: "   " })
     assert !validate_file_config(cfg)
 }
+
+test "impersonation never confers a newly promoted role or restores another session" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("impersonation", { dir =>
+            let state = console_fixture()
+            state.sessions.push(Session { token: "other", user_id: 1 })
+            state.sessions.push(Session {
+                token: "child", user_id: 2, impersonated_by_user_id: 1, expires_at: now_epoch_secs() + 1800,
+                impersonator_session_token_hash: hash_secret("admin", "child"),
+            })
+            assert principal(state, "child").is_some()
+            state.users[1].role = "admin"
+            assert !principal(state, "child").is_some()
+            state.users[1].role = "member"
+            state.users[0].disabled = true
+            assert !principal(state, "child").is_some()
+            state.users[0].disabled = false
+            state.sessions[0].expires_at = 1
+            assert !principal(state, "child").is_some()
+            state.sessions[0].expires_at = now_epoch_secs() + 3600
+            save_state(dir, state)?
+            let result = stop_impersonation(dir, "Cookie: bf_session=child; bf_admin_session=other")?
+            assert result.contains("401 Unauthorized") && !result.contains("bf_session=other")
+            assert !principal(load_state(dir)?, "child").is_some()
+        })?
+    }
+}
