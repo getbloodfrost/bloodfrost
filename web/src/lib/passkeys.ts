@@ -1,4 +1,4 @@
-import { api, errorMessage } from "./api";
+import { ApiError, api, errorMessage } from "./api";
 import type { LoginResponse } from "@/types";
 
 interface Descriptor {
@@ -114,6 +114,9 @@ export async function signInWithPasskey(email: string): Promise<LoginResponse> {
       },
     });
   } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      throw new Error("This passkey was not accepted. Try another one or use your password.");
+    }
     throw passkeyError(err);
   }
 }

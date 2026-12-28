@@ -75,7 +75,12 @@ def test_browser(binary: Path) -> None:
         page.get_by_role("button", name="Register a Passkey").click()
         expect(page.get_by_text("Test authenticator", exact=True)).to_be_visible()
         assert records()[0]["last_used_at"] == 0
+        page.get_by_label("Passkey name").fill("Duplicate")
+        page.get_by_role("button", name="Register a Passkey").click()
+        expect(page.get_by_text("This passkey is already registered.")).to_be_visible()
         page.get_by_role("button", name="Rename").click()
+        expect(page.get_by_text("This passkey is already registered.")).to_have_count(0)
+        expect(page.get_by_label("Passkey name")).to_be_focused()
         page.get_by_label("Passkey name").fill("Laptop")
         page.get_by_role("button", name="Save name").click()
         expect(page.get_by_text("Laptop", exact=True)).to_be_visible()
@@ -114,7 +119,13 @@ def test_browser(binary: Path) -> None:
         expect(menu).to_be_visible()
         assert session() == previous
         other.close()
-        print(f"Chromium {browser.version} passed password, cookie, new tab, register, rename, logout, discoverable and scoped login, delete, password 401")
+
+        # The authenticator still holds the deleted passkey, so the server must refuse it.
+        account("Sign out")
+        page.get_by_role("button", name="Sign in with Passkey").click()
+        expect(page.get_by_text("This passkey was not accepted. Try another one or use your password.")).to_be_visible()
+        assert not any(c["name"] == "bf_session" for c in context.cookies())
+        print(f"Chromium {browser.version} passed password, cookie, new tab, register, duplicate, rename, logout, discoverable and scoped login, delete, password 401, deleted passkey refusal")
         context.close()
         browser.close()
 

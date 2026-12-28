@@ -27,7 +27,8 @@ export function ConfirmDialog({
   return (
     <AlertDialog.Root open={open} onOpenChange={onOpenChange}>
       <AlertDialog.Portal>
-        <AlertDialog.Backdrop className={scrimClass} />
+        {/* Base UI skips nested backdrops by default, which blends this into a dialog behind it. */}
+        <AlertDialog.Backdrop forceRender className={scrimClass} />
         <AlertDialog.Popup
           id="confirm-dialog"
           className="fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-md border border-border bg-elevated p-4 text-foreground"

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fingerprint } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/alert-dialog";
@@ -27,6 +27,7 @@ export function PasskeysDialog({ onOpenChange }: { onOpenChange: (open: boolean)
   const client = useQueryClient();
   const keys = useQuery({ queryKey, queryFn: ({ signal }) => api<Passkey[]>(path, { signal }) });
   const [name, setName] = useState("");
+  const nameInput = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState<number | null>(null);
   const [removing, setRemoving] = useState<Passkey | null>(null);
   const reset = () => {
@@ -59,7 +60,7 @@ export function PasskeysDialog({ onOpenChange }: { onOpenChange: (open: boolean)
       }}>
         <Field label="Passkey name">
           {(field) => (
-            <Input {...field} required maxLength={32} placeholder="MacBook Touch ID" value={name}
+            <Input {...field} ref={nameInput} required maxLength={32} placeholder="MacBook Touch ID" value={name}
               disabled={change.isPending} onChange={(event) => setName(event.target.value)} />
           )}
         </Field>
@@ -69,7 +70,10 @@ export function PasskeysDialog({ onOpenChange }: { onOpenChange: (open: boolean)
             <Fingerprint aria-hidden="true" />
             {editing === null ? "Register a Passkey" : "Save name"}
           </Button>
-          {editing !== null && <Button disabled={change.isPending} onClick={reset}>Cancel</Button>}
+          {editing !== null && <Button disabled={change.isPending} onClick={() => {
+            change.reset();
+            reset();
+          }}>Cancel</Button>}
         </div>
       </form>
       <h3 className="mt-5 text-body font-semibold">Registered passkeys</h3>
@@ -87,8 +91,10 @@ export function PasskeysDialog({ onOpenChange }: { onOpenChange: (open: boolean)
             <p className="text-muted">Last used {key.last_used_at ? formatFull(key.last_used_at) : "Never"}</p>
             <div className="flex gap-2 pt-1">
               <Button size="sm" disabled={change.isPending} onClick={() => {
+                change.reset();
                 setName(key.name);
                 setEditing(key.id);
+                nameInput.current?.focus();
               }}>Rename</Button>
               <Button size="sm" variant="ghost" disabled={change.isPending} onClick={() => setRemoving(key)}>Delete</Button>
             </div>
