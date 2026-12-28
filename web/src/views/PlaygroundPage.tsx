@@ -129,11 +129,22 @@ export function PlaygroundPage(): JSX.Element {
   ];
 
   let hint = "";
+  let hintAction: ReactNode = null;
   if (loading) hint = "Loading your keys and models…";
   else if (loadError) hint = errorMessage(loadError);
   else if (!apiKey) hint = "You need an active virtual key that you own.";
-  else if (!model) hint = `${team?.name ?? "This team"} and this key do not share a configured model. Update the allowed models to continue.`;
-  else if (tempError || capError) hint = "Fix the highlighted settings first.";
+  else if (!model) {
+    hint = `${team?.name ?? "This team"} and this key do not share a configured model. Update the allowed models to continue.`;
+    hintAction = isGlobalAdmin() ? (
+      <Link to="/teams" className="font-medium text-frost hover:underline">
+        Update team allowed models
+      </Link>
+    ) : (
+      <Link to="/keys" className="font-medium text-frost hover:underline">
+        Review virtual key policy
+      </Link>
+    );
+  } else if (tempError || capError) hint = "Fix the highlighted settings first.";
 
   const stick = useRef(true);
   useEffect(() => {
@@ -249,7 +260,7 @@ export function PlaygroundPage(): JSX.Element {
               onChange={(event) => void navigate({ to: "/playground", search: { key_id: apiKey?.id, model: event.target.value }, replace: true })}
               className="font-mono"
             >
-              {models.length ? null : <option value="">No model available</option>}
+              {models.length ? null : <option value="">No callable models</option>}
               {models.map((item) => (
                 <option key={item} value={item}>
                   {item}
@@ -307,9 +318,10 @@ export function PlaygroundPage(): JSX.Element {
         </div>
         <div className="shrink-0 border-t border-border p-3">
           {hint ? (
-            <p id="run-hint" className={cn("mb-2 text-table", loading ? "text-muted" : "text-warning")}>
-              {hint}
-            </p>
+            <div id="run-hint" className={cn("mb-2 text-table", loading ? "text-muted" : "text-warning")}>
+              <p>{hint}</p>
+              {hintAction ? <p className="mt-1">{hintAction}</p> : null}
+            </div>
           ) : null}
           <form
             className="flex items-end gap-2"

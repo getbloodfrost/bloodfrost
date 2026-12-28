@@ -29,6 +29,11 @@ for (const file of sourceFiles) {
       throw new Error(`Forbidden token ${JSON.stringify(token)} in source file ${file}`);
     }
   }
+  // Model lists come from the session-authenticated providers document. Keep
+  // the inference-only endpoint out of every console API caller.
+  if (/\bapi(?:<[^>]*>)?\(\s*["']\/v1\/models["']/.test(content)) {
+    throw new Error(`Console calls the inference-only /v1/models endpoint in ${file}`);
+  }
 }
 
 // 2. Compiled single-file HTML air-gap & framing checks
@@ -76,7 +81,7 @@ const required = [
   "/api/governance/timeseries",
   "/api/playground/chat",
   "/api/providers/health",
-  "/v1/models",
+  "Callable with this key",
   "bfrost_",
   "max_requests",
   "max_tokens",
@@ -150,7 +155,7 @@ test "admin console includes hardened lifecycle invites and signup endpoints" {
         "/api/invitations",
         "isGlobalAdmin",
         "/api/users",
-        "/v1/models",
+        "Callable with this key",
         "/api/providers",
         "bfrost_",
         "/api/governance/logs",

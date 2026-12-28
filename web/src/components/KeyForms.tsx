@@ -66,16 +66,24 @@ function draftValid(draft: PolicyDraft): boolean {
 }
 
 // One sentence saying what the key will and will not allow, before it is saved.
-function describePolicy(policy: KeyPolicy, team: Team | undefined): string {
-  const models = policy.allowed_models.length
-    ? policy.allowed_models.length <= 3
-      ? `call ${policy.allowed_models.join(", ")}`
-      : `call ${policy.allowed_models.length} selected models`
-    : team
-      ? team.allowed_models.length
-        ? `call every model ${team.name} allows (${team.allowed_models.length})`
-        : `call nothing yet, because ${team.name} allows no models`
-      : "call every model its team allows";
+function describePolicy(policy: KeyPolicy, team: Team | undefined, configured: string[]): string {
+  const teamModels = team?.allowed_models ?? [];
+  const callable = callableModels(configured, teamModels, policy.allowed_models);
+  const teamCallable = callableModels(configured, teamModels, []);
+  let models: string;
+  if (!team) {
+    models = "call every model its team allows";
+  } else if (!teamCallable.length) {
+    models = teamModels.length
+      ? `call no configured models from ${team.name}`
+      : `call nothing yet, because ${team.name} allows no models`;
+  } else if (policy.allowed_models.length) {
+    models = callable.length
+      ? `call ${callable.length} of ${plural(teamCallable.length, "callable model")} in ${team.name}`
+      : `call no models with the current selection in ${team.name}`;
+  } else {
+    models = `call all ${plural(callable.length, "callable model")} in ${team.name}`;
+  }
   const rate = policy.rpm_limit ? `up to ${plural(policy.rpm_limit, "request")} per minute` : "with no rate limit";
   const caps = [
     policy.max_requests ? plural(policy.max_requests, "request") : "",
@@ -84,6 +92,18 @@ function describePolicy(policy: KeyPolicy, team: Team | undefined): string {
   const total = caps.length ? `It stops after ${caps.join(" or ")}` : "It has no total budget";
   const expiry = policy.expires_at ? `expires ${formatFull(policy.expires_at)}` : "never expires";
   return `This key can ${models}, ${rate}. ${total} and ${expiry}.`;
+}
+
+function PolicySummary({ policy, team }: { policy: KeyPolicy; team: Team | undefined }): JSX.Element {
+  const configuredQuery = useModels();
+  if (configuredQuery.data === undefined) {
+    return (
+      <p className="text-table text-muted">
+        {configuredQuery.isError ? "Callable model summary unavailable." : "Loading callable model summary…"}
+      </p>
+    );
+  }
+  return <p>{describePolicy(policy, team, configuredQuery.data)}</p>;
 }
 
 function PolicyFields({
@@ -99,6 +119,13 @@ function PolicyFields({
   ceilings?: Record<(typeof LIMITS)[number]["field"], number>;
   disabled?: boolean;
 }): JSX.Element {
+  const { isGlobalAdmin } = useAuth();
+  const configuredQuery = useModels();
+  const configuredModels = configuredQuery.data ?? [];
+  const configuredReady = configuredQuery.data !== undefined;
+  const teamModels = team?.allowed_models ?? [];
+  const teamCallable = callableModels(configuredModels, teamModels, []);
+  const callable = callableModels(configuredModels, teamModels, draft.models);
   const set = (patch: Partial<PolicyDraft>) => onChange({ ...draft, ...patch });
   const setExpiryIn = (days: string) => set({ expires: days ? toDatetimeLocal(nowSecs() + Number(days) * 86400) : "" });
   return (
@@ -112,12 +139,61 @@ function PolicyFields({
         </div>
         <ModelPicker
           label="Allowed models"
-          options={team?.allowed_models ?? []}
+          options={teamModels}
           selected={draft.models}
           onChange={(models) => set({ models })}
           disabled={disabled || !team}
+          configured={configuredReady ? configuredModels : undefined}
         />
       </div>
+      {team ? (
+        <div className="rounded-md border border-border bg-canvas p-3" aria-live="polite">
+          <p className="text-table font-medium">Callable with this key{configuredReady ? ` (${callable.length})` : ""}</p>
+          {!configuredReady ? (
+            configuredQuery.isError ? (
+              <p role="alert" className="mt-1 text-meta text-warning">
+                Could not load configured models: {errorMessage(configuredQuery.error)}
+              </p>
+            ) : (
+              <p className="mt-1 text-meta text-muted">Loading configured models…</p>
+            )
+          ) : callable.length ? (
+            <>
+              <p className="mt-1 text-meta text-muted">
+                {draft.models.length === 0
+                  ? `Inheriting ${plural(teamCallable.length, "callable model")} from ${team.name}:`
+                  : `Restricted to ${callable.length} of ${plural(teamCallable.length, "callable model")} in ${team.name}:`}
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5" aria-label="Callable models">
+                {callable.map((model) => (
+                  <code key={model} className="rounded border border-border bg-elevated px-1.5 py-0.5 font-mono text-meta text-foreground">
+                    {model}
+                  </code>
+                ))}
+              </div>
+            </>
+          ) : (
+            <Alert tone="warn" className="mt-2">
+              <p>
+                {teamModels.length === 0 ? (
+                  <>
+                    Team {team.name} has no allowed models yet — this key won't be able to call any model until models are added to the team.{" "}
+                    {isGlobalAdmin() ? (
+                      <Link to="/teams" search={{ team: team.id }} className="font-medium underline">
+                        Update team models
+                      </Link>
+                    ) : null}
+                  </>
+                ) : teamCallable.length === 0 ? (
+                  `None of ${team.name}'s allowed models match a configured gateway route.`
+                ) : (
+                  `None of the selected key models are callable with ${team.name}. Choose one or more of the team's callable models.`
+                )}
+              </p>
+            </Alert>
+          )}
+        </div>
+      ) : null}
       <div className="grid gap-3 sm:grid-cols-3">
         {LIMITS.map(({ field, label }) => (
           <Field key={field} label={label} error={limitError(draft[field])}>
@@ -291,7 +367,11 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
           <PolicyFields draft={draft} onChange={setDraft} team={team} ceilings={ceilings} disabled={disabled || full} />
         </div>
       </details>
-      {team && !blocked && draftValid(draft) ? <p className="text-table text-muted">{describePolicy(effective, team)}</p> : null}
+      {team && !blocked && draftValid(draft) ? (
+        <div className="text-table text-muted">
+          <PolicySummary policy={effective} team={team} />
+        </div>
+      ) : null}
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
         <Button type="submit" variant="primary" disabled={blocked || createKey.isPending || !team || !name.trim() || !draftValid(draft)}>
@@ -370,7 +450,7 @@ function EditKeyForm({ apiKey, onClose }: { apiKey: VirtualKey; onClose: () => v
       <PolicyFields draft={draft} onChange={setDraft} team={team} disabled={!canEditPolicy} />
       {draftValid(draft) ? (
         <div className="rounded-md border border-border bg-canvas p-3 text-table">
-          <p>{describePolicy(after, team)}</p>
+          <PolicySummary policy={after} team={team} />
           {exhausted ? (
             <p className="mt-1 text-warning">Usage has already reached this budget, so requests are blocked until it is raised.</p>
           ) : null}

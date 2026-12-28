@@ -42,7 +42,7 @@ function actionTone(entry: AuditLog): BadgeVariant {
 
 function ActionBadge({ entry }: { entry: AuditLog }): JSX.Element {
   return (
-    <Badge variant={actionTone(entry)} className="font-mono">
+    <Badge variant={actionTone(entry)} className="font-mono whitespace-nowrap">
       {entry.action}
     </Badge>
   );
@@ -155,7 +155,7 @@ export function AuditPage(): JSX.Element {
               </span>
             ),
           },
-          { id: "action", header: "Action", className: "w-44", cell: (row) => <ActionBadge entry={row} /> },
+          { id: "action", header: "Action", className: "w-56", cell: (row) => <ActionBadge entry={row} /> },
           { id: "actor", header: "Actor", className: "hidden @3xl:table-cell", cell: (row) => <span title={row.actor}>{row.actor}</span> },
           { id: "target", header: "Target", cell: (row) => <Target entry={row} /> },
           { id: "detail", header: "Detail", className: "hidden @4xl:table-cell w-1/6", cell: (row) => <span className="text-muted">{row.detail || "—"}</span> },

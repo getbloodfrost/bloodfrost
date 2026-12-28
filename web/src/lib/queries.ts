@@ -18,7 +18,6 @@ import type {
   KeyPatch,
   KeySecretResponse,
   LogPage,
-  ModelItem,
   ProvidersDocument,
   PublicInviteInfo,
   RequestLog,
@@ -43,7 +42,6 @@ export const queryKeys = {
   auditLogs: ["auditLogs"] as const,
   providers: ["providers"] as const,
   health: ["health"] as const,
-  models: ["models"] as const,
 };
 
 function queryString(params: Record<string, string | number | undefined>): string {
@@ -246,9 +244,12 @@ export function useProviders(enabled = true) {
 
 export function useModels(enabled = true) {
   return useQuery({
-    queryKey: queryKeys.models,
-    queryFn: async ({ signal }) => (await api<{ data: ModelItem[] }>("/v1/models", { signal })).data.map((m) => m.id),
+    // Browser sessions can read configured routes through the management API;
+    // the inference model-list endpoint requires a key and may be blocked by a WAF.
+    queryKey: queryKeys.providers,
+    queryFn: ({ signal }) => api<ProvidersDocument>("/api/providers", { signal }),
     enabled,
+    select: (data) => Array.from(new Set(data.routes.map((route) => route.model))),
   });
 }
 

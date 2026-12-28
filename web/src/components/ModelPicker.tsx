@@ -10,6 +10,7 @@ export function ModelPicker({
   onChange,
   allowCustom = false,
   disabled = false,
+  configured,
 }: {
   label: string;
   options: string[];
@@ -18,6 +19,8 @@ export function ModelPicker({
   /** Lets the filter text be added as a name that is not configured yet. */
   allowCustom?: boolean;
   disabled?: boolean;
+  /** Configured gateway routes, used to distinguish stale team allowlist entries. */
+  configured?: string[];
 }): JSX.Element {
   const [filter, setFilter] = useState("");
   const all = Array.from(new Set([...options, ...selected]));
@@ -52,6 +55,9 @@ export function ModelPicker({
       <div className="max-h-44 overflow-y-auto p-1">
         {visible.map((model) => {
           const on = selected.includes(model);
+          const notConfigured = configured
+            ? options.includes(model) && !configured.includes(model)
+            : !options.includes(model);
           return (
             <label
               key={model}
@@ -71,7 +77,7 @@ export function ModelPicker({
                 {on ? <Check className="size-3" strokeWidth={3} /> : null}
               </span>
               <span className="min-w-0 break-all">{model}</span>
-              {options.includes(model) ? null : <span className="ml-auto shrink-0 font-sans text-meta text-warning">not configured</span>}
+              {notConfigured ? <span className="ml-auto shrink-0 font-sans text-meta text-warning">not configured</span> : null}
             </label>
           );
         })}
