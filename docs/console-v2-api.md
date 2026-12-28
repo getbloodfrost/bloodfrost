@@ -96,7 +96,7 @@ Stop the gateway gracefully before backing up `state.json` and `request_logs.jso
 
 With one gateway per state directory, admission and completion update in-memory counters. The API includes pending usage and logs. Every 250 ms the gateway checks for dirty counters and batches journal appends under `request_logs.lock`. Compaction runs in the background. The retained window defaults to 5,000 records. Set `--max-logs COUNT` on both the server and `import-bifrost` to change it.
 
-Admin writes remain synchronous and durable. The gateway flushes pending counters before admin mutations. SIGTERM and SIGINT stop acceptance, wait for active workers and flush remaining usage and logs. A crash or forced termination can lose updates since the last successful flush, including budget consumption. A slow or unavailable filesystem can extend this interval.
+Admin writes remain synchronous and durable. The gateway flushes pending counters before admin mutations. SIGTERM and SIGINT stop acceptance and keep flushing usage and logs while active requests finish. After eight seconds, or on a second signal, the gateway flushes once more and closes any connections still open. A crash or forced termination can lose updates since the last successful flush, including budget consumption. A slow or unavailable filesystem can extend this interval.
 
 Each admission checks state file metadata. Atomic replacements by a cooperating writer such as `import-bifrost` refresh authorization data while preserving pending counter deltas. When another gateway joins the directory, it waits for the first gateway to drain. Both then use synchronous file transactions to enforce one shared budget. Stop all gateways using that directory and restart one to resume buffered operation.
 

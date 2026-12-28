@@ -1078,6 +1078,53 @@ def test_hot_store(binary: Path) -> None:
         assert [json.loads(line)["id"] for line in journal.read_text().splitlines()] == list(range(1, 48))
 
 
+def test_drain_and_recovery(binary: Path) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        args = ["--upstream", "127.0.0.1:1", "--models", "chat", "--state", td]
+        state = Path(td) / "state.json"
+        journal = Path(td) / "request_logs.jsonl"
+
+        def stored():
+            return json.loads(state.read_text())["keys"][0]["requests"], len(journal.read_text().splitlines())
+
+        with start_gateway(binary, args) as (port, proc):
+            creds = {"email": "owner@test", "password": "owner-password"}
+            http_json(port, "POST", "/api/auth/bootstrap", creds)
+            ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+            team = http_json(port, "POST", "/api/teams", {"name": "hot", "allowed_models": ["chat"]}, ah)[2]
+            key = http_json(port, "POST", "/api/virtual-keys", {"name": "test", "team_id": team["id"]}, ah)[2]
+            kh = {"Authorization": "Bearer " + key["key"]}
+
+            def infer(listen):
+                return http_json(listen, "POST", "/v1/chat/completions", {"model": "chat"}, kh)[0]
+
+            # Removing the journal clears history without stopping later writes.
+            assert infer(port) == 502
+            wait_for(lambda: stored() == (1, 1))
+            journal.unlink()
+            assert infer(port) == 502
+            wait_for(lambda: journal.exists() and stored() == (2, 1))
+
+            # An idle client may hold a worker for the whole grace period. Usage
+            # must be durable before a supervisor escalates to SIGKILL. Leaving
+            # this block sends a second SIGTERM, which must end the drain early.
+            idle = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+            time.sleep(0.1)
+            assert infer(port) == 502
+            proc.terminate()
+            wait_for(lambda: stored() == (3, 2))
+        idle.close()
+
+        # A readable file that this account cannot open for writing or chmod is
+        # replaced with an owner-only copy, as after a restore by another user.
+        for path in (state, journal):
+            path.chmod(0o444)
+        with start_gateway(binary, args) as (port, _):
+            assert [path.stat().st_mode & 0o777 for path in (state, journal)] == [0o600, 0o600]
+            assert infer(port) == 502
+        assert stored() == (4, 3)
+
+
 def wait_for(predicate):
     deadline = time.monotonic() + TIMEOUT
     while not predicate():
@@ -1151,6 +1198,7 @@ def test_retention(binary: Path) -> None:
 TESTS = (
     ("hardening", test_hardening),
     ("hot_store", test_hot_store),
+    ("drain_and_recovery", test_drain_and_recovery),
     ("retention", test_retention),
     ("console_v2", test_console_v2),
     ("health_models_and_routing", test_health_models_and_routing),

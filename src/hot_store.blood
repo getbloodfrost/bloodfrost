@@ -12,6 +12,7 @@ priv struct HotStore {
     stopping: bool = false,
     shared_files: bool = false,
     draining: bool = false,
+    workers: u64 = 0,
     pending: std.VecDeque<RequestLog>,
     queued: u64 = 0,
     limit: u64,
@@ -95,6 +96,25 @@ priv fn flush_usage(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStor
         })
         if result is .Err(err) { fail err }
     })?
+}
+
+priv fn flush_all(dir: str, history: view std.sync.Shared<std.sync.Mutex<History>>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>, limit: u64) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = true
+    flush_usage(dir, store) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("warning: usage flush failed, will retry")
+            saved = false
+        }
+    }
+    flush_history(dir, history, store, limit) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("warning: journal flush failed, will retry")
+            saved = false
+        }
+    }
+    saved
 }
 
 priv fn enqueue(mut hot: HotStore, move log: RequestLog) needs { std.sys.Clock } {

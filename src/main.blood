@@ -147,8 +147,11 @@ priv fn serve(cfg: GatewayConfig)
     }
 }
 
+// Docker escalates to SIGKILL after ten seconds by default.
+priv const DRAIN_MS: u64 = 8000
+
 priv fn serve_stateful(cfg: GatewayConfig)
-    needs { std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
@@ -162,6 +165,7 @@ priv fn serve_stateful(cfg: GatewayConfig)
     let shared = claim_directory(cfg.state_dir, lease)?
     let (initial, records) = prepare_journal(cfg.state_dir, cfg.max_logs)?
     initial.shared_files = shared
+    initial.workers = 16
     let store = std.sync.Shared.new_mutex(move initial)
     defer std.sync.Shared.release_mutex(move store)
     let history = std.sync.Shared.new_mutex(move records)
@@ -199,10 +203,26 @@ priv fn serve_stateful(cfg: GatewayConfig)
                 share_directory(lease, cfg, store, history) ?? continue
                 shared = true
             }
-            flush_usage(cfg.state_dir, store) ?? std.sys.Stdio.eprintln("warning: usage flush failed, will retry")
-            flush_history(cfg.state_dir, history, store, cfg.max_logs) ?? std.sys.Stdio.eprintln("warning: journal flush failed, will retry")
+            let _ = flush_all(cfg.state_dir, history, store, cfg.max_logs)
         }
         std.sync.Shared.with_mutex(store, { mut hot => hot.stopping = true })
+        // An idle client or a long stream can hold a worker indefinitely. Keep
+        // publishing while draining, then leave before a supervisor sends SIGKILL.
+        let timer = std.time.Timer.start()
+        loop {
+            let _ = flush_all(cfg.state_dir, history, store, cfg.max_logs)
+            if std.sync.Shared.with_mutex(store, { mut hot => hot.workers == 0 }) { break }
+            let again = std.sys.Signals.wait(watcher, .Some(50000000)) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    .None
+                }
+            }
+            if again.is_some() || timer.elapsed_ms() >= DRAIN_MS {
+                let saved = flush_all(cfg.state_dir, history, store, cfg.max_logs)
+                std.sys.Process.exit(if saved { 0u8 } else { 1u8 })
+            }
+        }
         std.tasks.Task.join_ok(move workers)
     }
     let counters = try flush_usage(cfg.state_dir, store)
@@ -236,6 +256,7 @@ priv fn accept_loop_stateful(
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
+    defer std.sync.Shared.with_mutex(store, { mut hot => hot.workers -= 1 })
     provide { std.sys.Poll.Live } {
         let poller = std.sys.Poll.open() ?? return
         defer std.sys.Poll.close(mut poller) ?? ()
@@ -706,7 +727,7 @@ priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.
 }
 
 pub fn run_with_plugins(cfg: GatewayConfig) -> u8
-    needs { std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
+    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
     try {
         if cfg.state_dir.is_empty() {
             serve(cfg)?
