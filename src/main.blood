@@ -38,8 +38,9 @@ priv fn request_body_limit(request_line: str) -> u64 {
 
 // Read one request without letting the body count toward the header limit.
 priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
-    needs { std.sys.Net } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
+    let header_timer = std.time.Timer.start()
     let header_end = loop {
         let raw = bytes.view_of()
         let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
@@ -54,7 +55,20 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
             send_header_too_large(client)?
             return .None
         }
-        if std.sys.Net.recv_upto(client, mut bytes, 4096)? == 0 { return .None }
+        let elapsed = header_timer.elapsed_ms()
+        if elapsed >= REQUEST_HEADER_TIMEOUT_MS {
+            reply(client, "408 Request Timeout")?
+            return .None
+        }
+        let remaining = REQUEST_HEADER_TIMEOUT_MS - elapsed
+        match recv_plain_deadline(client, mut bytes, 4096, remaining) {
+            .Data { .. } => {},
+            .Eof | .Error => return .None,
+            .Timeout => {
+                reply(client, "408 Request Timeout")?
+                return .None
+            }
+        }
     }
     let raw = bytes.view_of()
     let .Ok(header) = try std.text.from_utf8_slice(raw[0..header_end]) else {
@@ -92,7 +106,14 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
         return .None
     }
     while has_length && bytes.len() - body_start < length {
-        if std.sys.Net.recv_upto(client, mut bytes, 4096)? == 0 { return .None }
+        match recv_plain_deadline(client, mut bytes, 4096, REQUEST_BODY_IDLE_TIMEOUT_MS) {
+            .Data { .. } => {},
+            .Eof | .Error => return .None,
+            .Timeout => {
+                reply(client, "408 Request Timeout")?
+                return .None
+            }
+        }
         if bytes.len() - body_start > body_limit {
             send_payload_too_large(client)?
             return .None
@@ -118,7 +139,7 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
 // The fixture accepts one HTTP/1.1 request with canonical Content-Length.
 // The parsed configuration supplies listener, upstream, and public model aliases.
 priv fn serve(cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
@@ -235,7 +256,7 @@ priv fn accept_loop(
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let client = std.sys.Net.accept(listener) catch {
@@ -458,7 +479,7 @@ priv fn handle_client_stateful(
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, PluginHost } fails { std.sys.IoError } {
     metrics_inc_active(metrics)
     defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
@@ -600,7 +621,7 @@ priv fn handle_client(
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError } {
     metrics_inc_active(metrics)
     defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
@@ -722,7 +743,7 @@ priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.
 }
 
 pub fn run_with_plugins(cfg: GatewayConfig) -> u8
-    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
+    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, PluginHost } {
     try {
         if cfg.state_dir.is_empty() {
             serve(cfg)?
