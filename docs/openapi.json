@@ -410,6 +410,10 @@
         "summary": "Create the initial administrator",
         "operationId": "bootstrapAuth",
         "security": [],
+        "parameters": [{
+          "name": "X-Bootstrap-Token", "in": "header", "required": false, "schema": {"type": "string"},
+          "description": "Required when the gateway runs with BLOODFROST_BOOTSTRAP_TOKEN set"
+        }],
         "requestBody": {
           "required": true,
           "content": {
@@ -428,6 +432,7 @@
             }
           },
           "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
           "409": {"$ref": "#/components/responses/Conflict"}
         }
       }
@@ -457,7 +462,8 @@
           },
           "400": {"$ref": "#/components/responses/BadRequest"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
-          "403": {"$ref": "#/components/responses/Forbidden"}
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "429": {"$ref": "#/components/responses/RateLimit"}
         }
       }
     },
