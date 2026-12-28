@@ -1,5 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 500" fill="none" stroke-linejoin="round" stroke-linecap="round">
   <title>Bloodfrost gateway</title>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .signal { animation: transmit 2s ease-in-out both; }
+      .outgoing { animation-delay: 1.6s; }
+    }
+    @keyframes transmit {
+      from { stroke-dashoffset: 12; }
+      to { stroke-dashoffset: -100; }
+    }
+  </style>
   <defs>
     <!-- The drawing uses a 2:1 projection, with the origin at each plate's centre. -->
     <pattern id="grid" width="56" height="28" patternUnits="userSpaceOnUse" x="12" y="12">
@@ -72,6 +82,10 @@
   <g transform="translate(320 250)">
     <use href="#traces" color="#f0565b"/>
     <use href="#traces" transform="rotate(180)" color="#6baef2"/>
+    <g stroke-width="4" stroke-dasharray="12 120" stroke-dashoffset="12">
+      <path class="signal" pathLength="100" d="M-226 131-24 30" stroke="#cf3036"/>
+      <path class="signal outgoing" pathLength="100" d="M24-30 226-131" stroke="#38bdf8"/>
+    </g>
     <g color="#4a5d7a" stroke="currentColor" stroke-width="1.25">
       <path d="M-12 36-214-65H-258M-12 20-180-64V-90L-225-112.5M12 32 220 136M0 12 180 102H228L275 125.5"/>
       <use href="#via" x="-258" y="-65"/>

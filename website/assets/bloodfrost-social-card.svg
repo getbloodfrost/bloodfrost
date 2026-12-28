@@ -1,69 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="Bloodfrost — Native single-binary LLM gateway in Blood · Apache-2.0 Open-Core">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-labelledby="title">
+  <title id="title">Bloodfrost — Single-Binary AI Gateway. Request inspector showing failover and live latency.</title>
+  <style>
+    text { font-family: Inter, Arial, sans-serif; fill: #f5f8ff; }
+    .mono { font-family: "Liberation Mono", monospace; }
+    .label { font-size: 16px; font-weight: 700; letter-spacing: 1.8px; fill: #a4b7ce; }
+    .blue { fill: #72d6ff; }
+  </style>
   <defs>
-    <radialGradient id="glow-crimson" cx="14%" cy="10%" r="58%">
-      <stop offset="0%" stop-color="#ef4444" stop-opacity="0.24"/>
-      <stop offset="48%" stop-color="#cf3036" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#090b10" stop-opacity="0"/>
+    <radialGradient id="depth">
+      <stop stop-color="#12669e" stop-opacity=".85"/>
+      <stop offset=".58" stop-color="#0e3557" stop-opacity=".65"/>
+      <stop offset="1" stop-color="#0e131c" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glow-frost" cx="88%" cy="18%" r="54%">
-      <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.22"/>
-      <stop offset="50%" stop-color="#93c5fd" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#090b10" stop-opacity="0"/>
+    <radialGradient id="blood">
+      <stop stop-color="#cf3036" stop-opacity=".24"/>
+      <stop offset="1" stop-color="#cf3036" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glow-bottom" cx="76%" cy="92%" r="48%">
-      <stop offset="0%" stop-color="#ef4444" stop-opacity="0.11"/>
-      <stop offset="100%" stop-color="#090b10" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="frame-stroke" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ef4444" stop-opacity="0.45"/>
-      <stop offset="38%" stop-color="#222b3e" stop-opacity="0.95"/>
-      <stop offset="72%" stop-color="#222b3e" stop-opacity="0.95"/>
-      <stop offset="100%" stop-color="#93c5fd" stop-opacity="0.50"/>
+    <linearGradient id="ice" x2="0" y2="1">
+      <stop stop-color="#d4f4ff"/>
+      <stop offset="1" stop-color="#62caff"/>
     </linearGradient>
-    <linearGradient id="top-accent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#ef4444" stop-opacity="0.9"/>
-      <stop offset="45%" stop-color="#cf3036" stop-opacity="0.5"/>
-      <stop offset="100%" stop-color="#93c5fd" stop-opacity="0.85"/>
+    <linearGradient id="field">
+      <stop stop-color="#cf3036"/>
+      <stop offset=".26" stop-color="#763a59"/>
+      <stop offset=".51" stop-color="#14608c"/>
+      <stop offset="1" stop-color="#38bdf8"/>
     </linearGradient>
-    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
-      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#222b3e" stroke-width="1" stroke-opacity="0.34"/>
+    <linearGradient id="metal" x2=".6" y2="1">
+      <stop stop-color="#263449"/>
+      <stop offset=".4" stop-color="#161d2a"/>
+      <stop offset="1" stop-color="#0e131c"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="1" y2=".6">
+      <stop stop-color="#7699bf"/>
+      <stop offset=".3" stop-color="#34445a"/>
+      <stop offset=".68" stop-color="#3c516f"/>
+      <stop offset="1" stop-color="#6399bf"/>
+    </linearGradient>
+    <linearGradient id="area" x2="0" y2="94" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#38bdf8" stop-opacity=".52"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity=".01"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.15" fill="#6996b9" opacity=".36"/>
     </pattern>
-    <clipPath id="frame-clip">
-      <rect x="36" y="36" width="1208" height="568" rx="22"/>
+    <pattern id="ticks" width="10" height="12" patternUnits="userSpaceOnUse">
+      <path d="M1 0v5" stroke="#718aa8"/>
+    </pattern>
+    <filter id="glow" x="-60%" y="-100%" width="220%" height="300%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+    <!-- Curved signal lines passing behind the inspector. -->
+    <path id="wave" d="M-50 508C285 830 538 412 820 505S1070 172 1300 95"/>
+    <g id="band">
+      <use href="#wave"/>
+      <use href="#wave" transform="translate(0 10) skewY(-.8)"/>
+      <use href="#wave" transform="translate(0 20) skewY(-1.6)"/>
+      <use href="#wave" transform="translate(0 30) skewY(-2.4)"/>
+      <use href="#wave" transform="translate(0 40) skewY(-3.2)"/>
+      <use href="#wave" transform="translate(0 50) skewY(-4)"/>
+    </g>
+    <clipPath id="window">
+      <rect y="-4" width="452" height="100"/>
     </clipPath>
+    <polyline id="signal" points="0 41 15 53 28 72 37 74 47 76 57 60 66 66 77 63 89 71 99 68 111 74 119 69 132 72 142 44 150 56 160 21 170 46 178 42 188 63 201 70 215 66 227 72 238 67 246 68 256 49 267 59 275 55 285 64 294 60 303 66 315 59 327 63 336 52 343 54 355 16 364 34 373 29 383 50 395 56 407 49 419 55 431 48 442 50 452 41"/>
+    <g id="sample">
+      <path id="fill" fill="url(#area)"/>
+      <use href="#signal" fill="none" stroke="#13aaf8" stroke-width="6" opacity=".58" filter="url(#glow)"/>
+      <use href="#signal" fill="none" stroke="#50caff" stroke-width="3.5" stroke-linejoin="round"/>
+    </g>
   </defs>
 
-  <!-- Base canvas & atmospheric glows -->
-  <rect width="1280" height="640" fill="#090b10"/>
-  <rect width="1280" height="640" fill="url(#grid)"/>
-  <rect width="1280" height="640" fill="url(#glow-crimson)"/>
-  <rect width="1280" height="640" fill="url(#glow-frost)"/>
-  <rect width="1280" height="640" fill="url(#glow-bottom)"/>
-
-  <!-- Inner card surface -->
-  <g clip-path="url(#frame-clip)">
-    <rect x="36" y="36" width="1208" height="568" rx="22" fill="#10141e" fill-opacity="0.72"/>
-    <rect x="36" y="36" width="1208" height="3" fill="url(#top-accent)"/>
-
-    <!-- Subtle oversized geometric Bloodfrost facet watermark on right -->
-    <g transform="translate(888 52) scale(7.6)" opacity="0.11">
-      <path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/>
-      <path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/>
-      <path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/>
-      <path fill="#eef2f8" fill-opacity=".6" d="M39 26H51.2L47 36Z"/>
-    </g>
-  </g>
-  <rect x="36" y="36" width="1208" height="568" rx="22" fill="none" stroke="url(#frame-stroke)" stroke-width="1.5"/>
-
-  <!-- Eyebrow badge -->
-  <g transform="translate(96 92)">
-    <rect width="424" height="36" rx="18" fill="#ef4444" fill-opacity="0.14" stroke="#ef4444" stroke-opacity="0.38" stroke-width="1.2"/>
-    <circle cx="22" cy="18" r="5" fill="#ef4444"/>
-    <text x="38" y="23" fill="#fca5a5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="600" letter-spacing="0.06em">BLOOD 0.0.25 · ZERO-DEPENDENCY GATEWAY</text>
+  <rect width="1200" height="630" fill="#07090d"/>
+  <ellipse cx="966" cy="286" rx="620" ry="516" fill="url(#depth)"/>
+  <ellipse cx="32" cy="618" rx="412" ry="186" fill="url(#blood)"/>
+  <path d="M430 0H1200V630H430Z" fill="url(#grid)" opacity=".55"/>
+  <g stroke="url(#field)" fill="none" stroke-width="1.3">
+    <use href="#band" opacity=".68"/>
+    <use href="#band" transform="translate(0 60) skewY(-4.8)" opacity=".52"/>
+    <use href="#band" transform="translate(0 120) skewY(-9.5)" opacity=".36"/>
+    <use href="#band" transform="translate(0 180) skewY(-14.1)" opacity=".2"/>
   </g>
 
-  <!-- Faceted Bloodfrost mark + custom path wordmark from bloodfrost-logo-dark.svg -->
-  <g transform="translate(76 164) scale(2.35)">
+  <!-- Bloodfrost wordmark -->
+  <g transform="translate(55 98) scale(1.09)">
     <path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z"/>
     <path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z"/>
     <path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z"/>
@@ -81,36 +104,62 @@
       <path d="M308.5 18H315V25H322V30.5H315V42.7C315 45.4 316.1 46.4 318.9 46.4H322V52H317.5C311.5 52 308.5 49.2 308.5 43.4V30.5H304V25H308.5Z"/>
     </g>
   </g>
-
-  <!-- Subtitle -->
-  <text x="96" y="366" fill="#dbe5f5" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="500" letter-spacing="-0.015em">
-    Native single-binary LLM gateway in Blood <tspan fill="#93c5fd">·</tspan> Apache-2.0 Open-Core
-  </text>
-
-  <!-- 3 crisp stat pills -->
-  <g transform="translate(96 414)">
-    <!-- Pill 1 -->
-    <g>
-      <rect width="268" height="54" rx="27" fill="#151b28" stroke="#ef4444" stroke-opacity="0.45" stroke-width="1.2"/>
-      <circle cx="26" cy="27" r="5.5" fill="#ef4444"/>
-      <text x="44" y="33" fill="#eef2f8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="600">Zero-DB Single Binary</text>
-    </g>
-    <!-- Pill 2 -->
-    <g transform="translate(288 0)">
-      <rect width="266" height="54" rx="27" fill="#151b28" stroke="#93c5fd" stroke-opacity="0.45" stroke-width="1.2"/>
-      <circle cx="26" cy="27" r="5.5" fill="#93c5fd"/>
-      <text x="44" y="33" fill="#eef2f8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="600">Free Multi-User RBAC</text>
-    </g>
-    <!-- Pill 3 -->
-    <g transform="translate(574 0)">
-      <rect width="272" height="54" rx="27" fill="#151b28" stroke="#22c55e" stroke-opacity="0.45" stroke-width="1.2"/>
-      <circle cx="26" cy="27" r="5.5" fill="#22c55e"/>
-      <text x="44" y="33" fill="#eef2f8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="600">OpenAI SSE · EU Cloud</text>
+  <g font-size="84" font-weight="750" letter-spacing="-3.6">
+    <text x="60" y="286">Single-Binary</text>
+    <text x="60" y="380" style="fill:url(#ice)">AI Gateway<tspan fill="#ef4444">.</tspan></text>
+  </g>
+  <g transform="translate(66 444)" fill="none" stroke="#79ccf6" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M12 0 23 6v12l-11 6-11-6V6Z M1 6l11 6 11-6M12 12v12M6.5 3l11 6"/>
+    <path transform="translate(280 0)" d="M0 12h5l4-10 6 20 4-10h5"/>
+    <path transform="translate(0 52)" d="M14 10a7 7 0 1 0-5 5l8 8h6v-5h-4v-4h-1Z M6 7h1"/>
+    <path transform="translate(280 52)" d="M12 1 22 5v6q0 8-10 13Q2 19 2 11V5Z M7 12l4 4 6-8"/>
+    <g stroke="none" font-size="24" font-weight="500" letter-spacing="-.65">
+      <text x="38" y="21">Zero dependencies</text>
+      <text x="318" y="21">Streaming SSE</text>
+      <text x="38" y="73">Passkeys &amp; RBAC</text>
+      <text x="318" y="73">Apache-2.0</text>
     </g>
   </g>
 
-  <!-- Subtle bottom divider & metadata bar -->
-  <line x1="96" y1="518" x2="1184" y2="518" stroke="#222b3e" stroke-width="1"/>
-  <text x="96" y="558" fill="#8b98b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="500">github.com/getbloodfrost/bloodfrost</text>
-  <text x="1184" y="558" text-anchor="end" fill="#8b98b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="500">bfrost_ · Argon2id · Budgets · Embedded /admin</text>
+  <g transform="translate(628 95)">
+    <rect y="20" width="512" height="440" rx="26" fill="#02060b" filter="url(#shadow)"/>
+    <rect width="512" height="440" rx="24" fill="url(#metal)" stroke="url(#edge)" stroke-width="1.6"/>
+    <path d="M1 72H511" stroke="#415166"/>
+    <path d="M32 30v-6h7m12 0h7v6m0 12v6h-7m-12 0h-7v-6m0-6h26" fill="none" stroke="#7ad7ff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="74" y="45" font-size="26" font-weight="600" letter-spacing="-.8">Request inspector</text>
+    <circle cx="419" cy="36" r="8" fill="#38bdf8" filter="url(#glow)" opacity=".65"/>
+    <circle cx="419" cy="36" r="4.5" fill="#71dcff"/>
+    <text class="mono label blue" x="434" y="42">LIVE</text>
+    <text class="mono" x="30" y="116" font-size="22"><tspan class="blue" font-weight="700">POST</tspan> /v1/chat/completions</text>
+
+    <rect x="22" y="140" width="468" height="113" rx="12" fill="#0b1019" stroke="#303f53"/>
+    <text class="mono label" x="44" y="173">FAILOVER ROUTE</text>
+    <g font-size="21" font-weight="550" letter-spacing="-.35">
+      <text x="44" y="222">Primary</text>
+      <text x="302" y="222">Fallback</text>
+    </g>
+    <rect x="134" y="195" width="58" height="38" rx="7" stroke="#79373f" fill="#351c26"/>
+    <rect x="401" y="195" width="65" height="38" rx="7" stroke="#245f7f" fill="#0e2e41"/>
+    <text x="163" y="222" class="mono" text-anchor="middle" font-weight="700" font-size="22" style="fill:#ff9398">503</text>
+    <text x="433" y="222" class="mono blue" text-anchor="middle" font-weight="700" font-size="22">200</text>
+    <path d="M207 214H284m-8-8 8 8-8 8" fill="none" stroke="#409ac4" stroke-width="2.5" stroke-linecap="round"/>
+    <path id="packet" d="M207 214H282" pathLength="100" stroke="#acf0ff" stroke-width="4" stroke-linecap="round" stroke-dasharray="14 106" stroke-dashoffset="-28"/>
+
+    <text class="mono label" x="30" y="299">LATENCY</text>
+    <text class="mono blue" id="latency" x="482" y="300" font-size="28" font-weight="700" text-anchor="end">124 ms</text>
+    <g transform="translate(30 313)">
+      <path d="M0 16H452M0 52H452M0 88H452" stroke="#344157" fill="none" stroke-dasharray="4 5"/>
+      <g clip-path="url(#window)">
+        <g id="history">
+          <use href="#sample"/>
+          <use href="#sample" x="452"/>
+        </g>
+      </g>
+      <rect y="96" width="452" height="6" fill="url(#ticks)" opacity=".7"/>
+      <g id="cursor" transform="translate(452 41)">
+        <circle id="halo" r="12" fill="#38bdf8" opacity=".28"/>
+        <circle r="5" stroke="#ceefff" fill="#38bdf8" stroke-width="2"/>
+      </g>
+    </g>
+  </g>
 </svg>
