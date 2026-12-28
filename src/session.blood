@@ -20,7 +20,11 @@ priv fn secure_request(headers: str) -> bool {
 priv fn request_origin(headers: str) -> str {
     let host = std.text.ascii_lower_str(request_header(headers, "host"))
     if host.is_empty() || host == "<invalid>" { return "" }
-    if secure_request(headers) { "https://$host" } else { "http://$host" }
+    // Some proxies append the default port. Browsers omit it from Origin.
+    let secure = secure_request(headers)
+    let port = if secure { ":443" } else { ":80" }
+    let authority = if host.ends_with(port) { host[0..host.len() - port.len()].clone() } else { host }
+    if secure { "https://$authority" } else { "http://$authority" }
 }
 
 priv fn cookie_session(headers: str) -> Option<str> {
@@ -79,4 +83,15 @@ test "cookie CSRF requires independent origin and non-simple request evidence" {
     assert csrf_allowed("DELETE", "${headers}Sec-Fetch-Site: same-origin\r\nX-Bloodfrost-CSRF: 1")
     assert csrf_allowed("POST", "${headers}Authorization: Bearer cli")
     assert session_credential("${headers}Authorization: Bearer cli") == "cli"
+}
+
+test "request origins omit the default port that browsers never send" {
+    let proxy = "Host: Auth.example.test:443\r\nX-Forwarded-Proto: https\r\n"
+    assert request_origin(proxy) == "https://auth.example.test"
+    assert csrf_allowed("POST", "${proxy}Cookie: bf_session=test\r\nOrigin: https://auth.example.test\r\nX-Bloodfrost-CSRF: 1")
+    assert request_origin("Host: localhost:80") == "http://localhost"
+    // A default port of the other scheme and any other port stay significant.
+    assert request_origin("Host: auth.example.test:80\r\nX-Forwarded-Proto: https") == "https://auth.example.test:80"
+    assert request_origin("Host: localhost:443") == "http://localhost:443"
+    assert request_origin("Host: auth.example.test:8443\r\nX-Forwarded-Proto: https") == "https://auth.example.test:8443"
 }

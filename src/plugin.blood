@@ -427,8 +427,12 @@ pub fn run_custom_routes(pipeline: PluginPipeline, req: CustomRouteRequest) -> O
     if pipeline.plugins.is_empty() || is_reserved_oss_route(req.path) {
         return .None
     }
+    // `management_authorized` accepts the browser cookie, so plugin mutations need the
+    // same check as core routes. Requests without the cookie, such as SAML posts, pass.
+    let cross_site = cookie_session(req.header_block).is_some() && !csrf_allowed(req.method, req.header_block)
     for i in 0..pipeline.plugins.len() {
         if pipeline.plugins[i].custom_routes is .Some(handler) {
+            if cross_site { return .Some(CustomRouteResponse { http_response: csrf_rejected() }) }
             let outcome = handler(req)
             if outcome is .Some(response) {
                 return .Some(response.clone())
@@ -1070,6 +1074,34 @@ test "on_audit collects exports and custom_routes protects reserved OSS paths" {
         body: "",
     })
     assert blocked_hijack.is_none()
+}
+
+priv fn hook_custom_mutation(req: CustomRouteRequest) -> Option<CustomRouteResponse> {
+    if req.path != "/api/enterprise/policy" { return .None }
+    .Some(CustomRouteResponse { http_response: json_response("200 OK", "{}") })
+}
+
+test "custom routes reject cookie mutations without same-origin evidence" {
+    let pipeline = plugin_pipeline_with_entitlements(oss_entitlements())
+    assert register_plugin(mut pipeline, Plugin {
+        name: "policy",
+        custom_routes: .Some(hook_custom_mutation),
+    }) == .Registered
+    let request = CustomRouteRequest {
+        method: "POST",
+        path: "/api/enterprise/policy",
+        header_block: "Host: example.test\r\nCookie: bf_session=admin\r\nOrigin: https://other.test",
+        body: "{}",
+    }
+    let .Some(blocked) = run_custom_routes(pipeline, request) else { assert false; return }
+    assert blocked.http_response.contains("csrf_rejected")
+    request.header_block = "Host: example.test\r\nCookie: bf_session=admin\r\nOrigin: http://example.test\r\nX-Bloodfrost-CSRF: 1"
+    let .Some(allowed) = run_custom_routes(pipeline, request) else { assert false; return }
+    assert allowed.http_response.starts_with("HTTP/1.1 200")
+    // Identity providers post SAML responses across sites, without the session cookie.
+    request.header_block = "Host: example.test\r\nOrigin: https://idp.test"
+    let .Some(callback) = run_custom_routes(pipeline, request) else { assert false; return }
+    assert callback.http_response.starts_with("HTTP/1.1 200")
 }
 
 test "signed ed25519 license envelope verifies active, grace, expired, and tampered tokens" {

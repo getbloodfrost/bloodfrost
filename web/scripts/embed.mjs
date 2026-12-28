@@ -90,14 +90,16 @@ for (const marker of required) {
 const bloodSource = `// AUTO-GENERATED from web/ via \`bun --cwd web run build\`. Do not edit directly.
 namespace mini_proxy
 
+// The session cookie also reaches frames on sibling subdomains, so refuse all framing.
 pub fn admin_html_response() -> str {
     let body = r##"${html}"##
-    "HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=utf-8\\r\\nContent-Length: \${body.len()}\\r\\nConnection: close\\r\\n\\r\\n$body"
+    "HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=utf-8\\r\\nContent-Length: \${body.len()}\\r\\nX-Frame-Options: DENY\\r\\nContent-Security-Policy: frame-ancestors 'none'\\r\\nConnection: close\\r\\n\\r\\n$body"
 }
 
 test "admin response has status content type and close framing" {
     let response = admin_html_response()
     assert response.starts_with("HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=utf-8\\r\\n")
+    assert response.contains("\\r\\nX-Frame-Options: DENY\\r\\nContent-Security-Policy: frame-ancestors 'none'\\r\\n")
     assert response.contains("\\r\\nConnection: close\\r\\n\\r\\n")
 }
 
