@@ -1,6 +1,7 @@
 namespace mini_proxy
 
 pub struct GatewayConfig {
+    pub max_logs: u64 = LOG_RETENTION,
     pub listen: str,
     pub upstream: str,
     pub models: str,
@@ -39,6 +40,7 @@ Options:
   --upstream ADDR            Upstream host:port
   --models SPEC              Comma-separated aliases, e.g. public=org/model
   --state DIR                Persistent state directory
+  --max-logs COUNT           Retain this many recent requests (default 5000)
   --allow-signup             Enable self-serve sign-up
   --config FILE              Load gateway JSON configuration
   --validate-config FILE     Validate JSON configuration without starting the server
@@ -83,6 +85,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     let listen = "127.0.0.1:0"
     let upstream: Option<str> = .None
     let models: Option<str> = .None
+    let max_logs = LOG_RETENTION
     let state_dir = ""
     let config_path = ""
     let listen_override = false
@@ -98,7 +101,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             zero_log = true
         } else if arg == "--allow-signup" {
             allow_signup = true
-        } else if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--state" || arg == "--config" {
+        } else if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--max-logs" || arg == "--state" || arg == "--config" {
             i += 1
             if i >= args.len() { return .None }
             let value = args[i].clone()
@@ -110,6 +113,9 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
                 upstream = .Some(value)
             } else if arg == "--models" {
                 models = .Some(value)
+            } else if arg == "--max-logs" {
+                max_logs = std.num.parse_u64(value) ?? 0
+                if max_logs == 0 { return .None }
             } else if arg == "--state" {
                 state_dir = value
                 state_override = true
@@ -134,6 +140,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         }
         if !valid_endpoint(listen, true) { return .None }
         return .Some(GatewayConfig {
+            max_logs: max_logs,
             listen: listen.clone(),
             upstream: "",
             models: "",
@@ -168,6 +175,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     if final_upstream.is_empty() || final_models.is_empty() { return .None }
     if !valid_endpoint(listen, true) || parse_endpoint(final_upstream, false).is_none() { return .None }
     .Some(GatewayConfig {
+        max_logs: max_logs,
         listen: listen.clone(),
         upstream: final_upstream,
         models: final_models,

@@ -114,6 +114,8 @@ test "console admission logs model and quota rejections without charging" {
             assert admit_request(dir, header, request).status == 429
             let loaded = load_state(dir)?
             assert loaded.keys[0].requests == 1 && loaded.keys[0].last_used_at > 0
+            assert loaded.request_logs.is_empty()
+            load_request_logs(dir, mut loaded, LOG_RETENTION)?
             assert loaded.request_logs.len() == 3
             assert loaded.request_logs[0].outcome == "forbidden"
             assert loaded.request_logs[0].error_code == "model_not_allowed"
@@ -228,14 +230,14 @@ test "console timeseries buckets and nearest rank percentiles ignore missing sam
         })
         rows.push(LogRow { index: i, timestamp: stamp, id: i + 1 })
     }
-    let response = timeseries(logs, rows, "1h", 9000, 10000)
+    let response = timeseries(logs, rows, "1h", 9000, 10000, LOG_RETENTION)
     let series: TimeSeries = std.json.decode(response.split("\r\n\r\n")[1])?
     assert series.partial && series.buckets.len() == 60
     assert series.buckets[59].requests == 20 && series.buckets[59].latency_samples == 20
     assert series.summary.latency_p50_ms == 10 && series.summary.latency_p95_ms == 19
     assert series.summary.requests == 21 && series.summary.errors == 1 && series.summary.total_tokens == 210
     assert series.by_model[0].requests == 21 && series.by_model[0].errors == 1
-    assert timeseries(logs, rows, "5m", 9000, 10000).contains("400 Bad Request")
+    assert timeseries(logs, rows, "5m", 9000, 10000, LOG_RETENTION).contains("400 Bad Request")
 }
 
 test "console provider views hide topology and unresolved credentials" {
@@ -326,6 +328,29 @@ test "impersonation never confers a newly promoted role or restores another sess
             let result = stop_impersonation(dir, "Cookie: bf_session=child; bf_admin_session=other")?
             assert result.contains("401 Unauthorized") && !result.contains("bf_session=other")
             assert !principal(load_state(dir)?, "child").is_some()
+        })?
+    }
+}
+
+test "journal migration retries without duplicates and repairs a partial tail" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("journal_restart", { dir =>
+            let state = console_fixture()
+            let log = RequestLog { id: 100, key_id: 4, team_id: 3, model: "chat", status: 200 }
+            state.request_logs.push(log.clone())
+            save_state(dir, state)?
+            prepare_journal(dir, 10)?
+            assert load_state(dir)?.request_logs.is_empty()
+            save_state(dir, state)?
+            prepare_journal(dir, 10)?
+            let path = journal_path(dir)
+            let text = std.sys.Fs.read_text(path)?
+            text.push("{\"id\":101")
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            append_log(dir, log, 10)?
+            let stored = journal_records(path)?
+            assert stored.len() == 2 && stored[0].id == 100 && stored[1].id == 101
+            assert !std.sys.Fs.read_text(state_file(dir))?.contains("req_101")
         })?
     }
 }

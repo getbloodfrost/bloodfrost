@@ -1,0 +1,149 @@
+namespace mini_proxy
+
+priv const LOG_RETENTION: u64 = 5000
+
+priv fn journal_path(dir: str) -> str {
+    std.path.join(dir, "request_logs.jsonl")
+}
+
+priv fn journal_lock(dir: str) -> str {
+    std.path.join(dir, "request_logs.lock")
+}
+
+// A newline commits a record. Ignore an interrupted tail, but never silently
+// drop malformed records in the middle of the file.
+priv fn journal_records(path: str) -> Vec<RequestLog>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let records: Vec<RequestLog> = []
+    if !std.sys.Fs.exists(path)? { return records }
+    let bytes = std.sys.Fs.read(path)?
+    let start = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] != 10u8 { continue }
+        if i > start {
+            let item: RequestLog = std.json.decode_bytes(bytes[start..i])?
+            records.push(item)
+        }
+        start = i + 1
+    }
+    records
+}
+
+priv fn retain_latest(mut records: Vec<RequestLog>, limit: u64) {
+    if records.len() > limit { records.drop_front(records.len() - limit) }
+}
+
+priv fn replace_journal(path: str, records: Vec<RequestLog>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = ""
+    for item in records {
+        data.push(std.json.encode(item))
+        data.push("\n")
+    }
+    std.sys.Fs.write_durable(path, std.bytes.of_str(data), .Stable)?
+}
+
+// Publish the journal before clearing legacy state. Deduplicate IDs so a
+// restart between the two durable writes can repeat the migration safely.
+priv fn prepare_journal(dir: str, limit: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+        let state = read_state_file(dir)?
+        let path = journal_path(dir)
+        std.sys.Fs.with_lock(journal_lock(dir), .Exclusive, { =>
+            let records = journal_records(path)?
+            merge_journal(dir, mut state, mut records, limit)?
+        })?
+    })?
+}
+
+priv fn merge_journal(dir: str, mut state: GatewayState, mut records: Vec<RequestLog>, limit: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = journal_path(dir)
+    if !state.request_logs.is_empty() {
+        let ids: Vec<u64> = []
+        for item in records { ids.push(item.id) }
+        for item in state.request_logs {
+            if !ids.contains(item.id) { records.push(item.clone()) }
+        }
+        records.sort_by({ a, b =>
+            if a.id < b.id { Ordering.Less } else if a.id == b.id { Ordering.Equal } else { Ordering.Greater }
+        })
+    }
+    if !state.request_logs.is_empty() || records.len() > limit || !std.sys.Fs.exists(path)? {
+        retain_latest(mut records, limit)
+        replace_journal(path, records)?
+    }
+    if !state.request_logs.is_empty() {
+        state.request_logs = []
+        write_state_file(dir, state)?
+    }
+}
+
+priv fn load_request_logs(dir: str, mut state: GatewayState, limit: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let records = std.sys.Fs.with_lock(journal_lock(dir), .Shared, { =>
+        journal_records(journal_path(dir))?
+    })?
+    if state.request_logs.is_empty() {
+        state.request_logs = records
+    } else {
+        for item in records { state.request_logs.push(item.clone()) }
+    }
+    retain_latest(mut state.request_logs, limit)
+}
+
+// Read only the last complete line in the common case. The exclusive lock
+// serializes ID allocation across workers and processes, independently of
+// the account and usage counters in state.json.
+priv fn next_log_id(fd: std.os.Fd) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let end = std.sys.Fs.size(fd)?
+    let width = 4096u64
+    while end > 0 {
+        let start = if end > width { end - width } else { 0u64 }
+        let tail = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, start, end - start, mut tail)?
+        let i = n
+        while i > 0 && tail.byte(i - 1) != 10u8 { i -= 1 }
+        if i == 0 && start > 0 { width *= 2; continue }
+        if i < n {
+            end = start + i
+            std.sys.Fs.truncate(fd, end)?
+            continue
+        }
+        let last = i - 1
+        while last > 0 && tail.byte(last - 1) != 10u8 { last -= 1 }
+        if last == 0 && start > 0 { width *= 2; continue }
+        let item: RequestLog = std.json.decode_bytes(tail.view_of()[last..i])?
+        return item.id + 1
+    }
+    1
+}
+
+priv fn append_log(dir: str, entry: RequestLog, limit: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let path = journal_path(dir)
+    std.sys.Fs.with_lock(journal_lock(dir), .Exclusive, { =>
+        if !std.sys.Fs.exists(path)? { replace_journal(path, [])? }
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let log = entry.clone()
+        log.id = next_log_id(fd)?
+        log.timestamp = now_epoch_secs()
+        log.metadata_version = 1
+        log.request_id = "req_${log.id}"
+        let line = std.json.encode(log)
+        line.push("\n")
+        let _ = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, line)?
+        std.sys.Fs.sync(fd, .Stable)?
+        if log.id % 500 == 0 {
+            let records = journal_records(path)?
+            if records.len() > limit {
+                retain_latest(mut records, limit)
+                replace_journal(path, records)?
+            }
+        }
+    })?
+}

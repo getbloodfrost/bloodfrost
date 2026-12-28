@@ -1119,40 +1119,25 @@ priv fn sanitize_zero_log_text(value: str, zero_log: bool) -> str {
     if zero_log { "redacted" } else { value.clone() }
 }
 
-priv const LOG_RETENTION: u64 = 500
-
-// Closed metadata schema in both logging modes. Never pass request/response
-// bodies, headers, raw provider errors or arbitrary RPC method names here.
-priv fn append_log(mut state: GatewayState, move entry: RequestLog) needs { std.sys.Clock } {
-    entry.id = allocate_id(mut state)
-    entry.timestamp = now_epoch_secs()
-    entry.metadata_version = 1
-    entry.request_id = "req_"
-    entry.request_id.push_u64(entry.id)
-    state.request_logs.push(entry)
-    if state.request_logs.len() > LOG_RETENTION {
-        state.request_logs.drop_front(state.request_logs.len() - LOG_RETENTION)
-    }
-}
-
-priv fn persist_log(dir: str, entry: RequestLog, usage: Option<TokenUsage>) -> bool
+// Closed metadata schema only. Never log request bodies, headers or provider errors.
+priv fn persist_log(dir: str, entry: RequestLog, usage: Option<TokenUsage>, limit: u64) -> bool
     needs { std.sys.Fs, std.sys.Clock } {
     try {
-        update_state(dir, { mut state =>
-            let log = entry.clone()
-            if usage is .Some(tokens) {
-                log.usage_known = true
-                log.prompt_tokens = tokens.prompt_tokens
-                log.completion_tokens = tokens.completion_tokens
-                log.total_tokens = tokens.total_tokens
+        let log = entry.clone()
+        if usage is .Some(tokens) {
+            log.usage_known = true
+            log.prompt_tokens = tokens.prompt_tokens
+            log.completion_tokens = tokens.completion_tokens
+            log.total_tokens = tokens.total_tokens
+            update_state(dir, { mut state =>
                 if key_index(state, log.key_id) is .Some(at) {
                     state.keys[at].prompt_tokens += tokens.prompt_tokens
                     state.keys[at].completion_tokens += tokens.completion_tokens
                     state.keys[at].total_tokens += tokens.total_tokens
                 }
-            }
-            append_log(mut state, move log)
-        })?
+            })?
+        }
+        append_log(dir, log, limit)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -1171,7 +1156,7 @@ priv fn record_request_with_policy(dir: str, key_id: u64, team_id: u64, model: s
     persist_log(dir, RequestLog {
         id: 0, key_id: key_id, team_id: team_id, model: model.clone(), status: status,
         outcome: if status >= 400 { "upstream_error" } else { "ok" },
-    }, usage)
+    }, usage, LOG_RETENTION)
 }
 
 priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
@@ -1502,6 +1487,7 @@ priv fn member_delete_ids(path: str) -> Option<(u64, u64)> {
 }
 
 pub struct ManagementRequest {
+    pub max_logs: u64 = LOG_RETENTION,
     pub request_line: str,
     pub header_block: str,
     pub body: str,
@@ -1513,6 +1499,7 @@ pub struct ManagementRequest {
 pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let ManagementRequest {
+        max_logs,
         request_line,
         header_block,
         body,
@@ -1629,7 +1616,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
         } else if method == "GET" && path == "/api/governance/usage" {
             .Some(list_usage(dir, header_block)?)
         } else if method == "GET" && path.starts_with("/api/governance/") {
-            .Some(governance_response(dir, header_block, GovernancePath { path: path.clone(), query: query.clone() })?)
+            .Some(governance_response(dir, header_block, GovernancePath { max_logs: max_logs, path: path.clone(), query: query.clone() })?)
         } else {
             .None
         }
@@ -1654,6 +1641,7 @@ priv fn management_actor(dir: str, header: str) -> Option<User>
 }
 
 priv struct AdmissionRequest {
+    max_logs: u64 = LOG_RETENTION,
     endpoint: str,
     model: str,
     stream: bool = false,
@@ -1662,6 +1650,7 @@ priv struct AdmissionRequest {
 }
 
 priv struct Admission {
+    rejection: Option<RequestLog> = .None,
     status: u64 = 401,
     error: str = "unauthorized",
     key_id: u64 = 0,
@@ -1686,8 +1675,7 @@ priv fn owner_active(state: GatewayState, team: Team, owner: u64) -> bool {
     false
 }
 
-priv fn reject_known(mut state: GatewayState, request: AdmissionRequest, at: u64, status: u64, code: str) -> Admission
-    needs { std.sys.Clock } {
+priv fn reject_known(state: GatewayState, request: AdmissionRequest, at: u64, status: u64, code: str) -> Admission {
     let log = RequestLog {
         id: 0, key_id: state.keys[at].id, team_id: state.keys[at].team_id,
         model: request.model.clone(), endpoint: request.endpoint.clone(), stream: request.stream,
@@ -1695,8 +1683,7 @@ priv fn reject_known(mut state: GatewayState, request: AdmissionRequest, at: u64
         outcome: if status == 429 { "rate_limited" } else { "forbidden" },
         provider: if request.endpoint == "/mcp" { "mcp" } else { "" },
     }
-    append_log(mut state, move log)
-    Admission { status: status, error: code.clone() }
+    Admission { status: status, error: code.clone(), rejection: .Some(log) }
 }
 
 priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -> Admission
@@ -1714,20 +1701,20 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
     }
     if request.endpoint == "/mcp" {
         if request.mcp_server is .Some(server) && !mcp_server_allowed_for_team(server, ctx) {
-            return reject_known(mut state, request, at, 403, "mcp_forbidden")
+            return reject_known(state, request, at, 403, "mcp_forbidden")
         }
     } else if !team_allows_model(team.allowed_models, request.model) ||
         (!key.allowed_models.is_empty() && !key.allowed_models.contains(request.model)) {
-        return reject_known(mut state, request, at, 403, "model_not_allowed")
+        return reject_known(state, request, at, 403, "model_not_allowed")
     }
     let (ok, start, count) = rpm_allows(key.rpm_limit, key.window_start, key.window_count, now)
     if key.max_requests > 0 && key.requests >= key.max_requests {
-        return reject_known(mut state, request, at, 429, "request_budget_exceeded")
+        return reject_known(state, request, at, 429, "request_budget_exceeded")
     }
     if key.max_tokens > 0 && key.total_tokens >= key.max_tokens {
-        return reject_known(mut state, request, at, 429, "token_budget_exceeded")
+        return reject_known(state, request, at, 429, "token_budget_exceeded")
     }
-    if !ok { return reject_known(mut state, request, at, 429, "rpm_exceeded") }
+    if !ok { return reject_known(state, request, at, 429, "rpm_exceeded") }
     state.keys[at].requests += 1
     state.keys[at].last_used_at = now
     state.keys[at].window_start = start
@@ -1756,14 +1743,14 @@ priv fn admit_request(dir: str, header: str, request: AdmissionRequest) -> Admis
     needs { std.sys.Fs, std.sys.Clock } {
     try {
         std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+        let access = std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
             let state = read_state_file(dir)?
             let result = authenticate_request(mut state, header, request)
-            if result.status == 200 || result.status == 429 || (result.status == 403 && result.error != "key_forbidden") {
-                write_state_file(dir, state)?
-            }
+            if result.status == 200 { write_state_file(dir, state)? }
             result
         })?
+        if access.rejection is .Some(log) { append_log(dir, log, request.max_logs)? }
+        access
     } catch {
         std.sys.IoError { .. } => Admission { status: 500 },
         std.Malformed { .. } => Admission { status: 500 },
@@ -1796,7 +1783,8 @@ test "zero-log mode persists metadata only and redacts freeform log text" {
                 true,
             )
             assert ok
-            let raw = std.sys.Fs.read_text(state_file(dir))?
+            assert !std.sys.Fs.read_text(state_file(dir))?.contains("claude-sonnet-4")
+            let raw = std.sys.Fs.read_text(journal_path(dir))?
             assert raw.contains("\"model\":\"claude-sonnet-4\"")
             assert raw.contains("\"total_tokens\":20")
             assert !raw.contains("prompt_content")

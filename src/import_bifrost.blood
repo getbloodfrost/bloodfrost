@@ -830,8 +830,8 @@ priv fn import_request_logs(
         report.imported.request_logs += 1
     }
 
-    if state.request_logs.len() > 500 {
-        let trimmed = state.request_logs.len() - 500
+    if state.request_logs.len() > LOG_RETENTION {
+        let trimmed = state.request_logs.len() - LOG_RETENTION
         state.request_logs.drop_front(trimmed)
         if report.imported.request_logs > trimmed {
             report.imported.request_logs -= trimmed
@@ -842,7 +842,7 @@ priv fn import_request_logs(
         push_skip(mut report, ImportSkipItem {
             kind: "request_log_cap",
             name: "state.request_logs",
-            reason: "trimmed $trimmed_text oldest log entries to honor Bloodfrost 500-entry retention cap",
+            reason: "trimmed $trimmed_text oldest log entries to honor Bloodfrost 5000-entry retention cap",
         })
     }
 }
@@ -972,17 +972,28 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
         upstreams: [],
         routes: [],
     }
-    let _ = transact(cli.state_dir, { mut state =>
-        let first = state.audit_logs.len()
-        let applied = apply_bifrost_json(payload.clone(), cli.state_dir.clone(), false, mut state) catch {
-            std.json.Bad { .. } => return "bad",
-        }
-        for i in first..state.audit_logs.len() {
-            if state.audit_logs[i].timestamp == 0 { state.audit_logs[i].timestamp = now_epoch_secs() }
-        }
-        out_report = applied.report
-        out_cfg = applied.gateway_config
-        "ok"
+    // Imports still use the legacy state allocator. Advance it beyond the
+    // journal while holding both locks so imported records cannot reuse IDs.
+    let dir = cli.state_dir
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+        let state = read_state_file(dir)?
+        std.sys.Fs.with_lock(journal_lock(dir), .Exclusive, { =>
+            let records = journal_records(journal_path(dir))?
+            for record in records {
+                if record.id >= state.next_id { state.next_id = record.id + 1 }
+            }
+            let first = state.audit_logs.len()
+            let applied = apply_bifrost_json(payload.clone(), dir.clone(), false, mut state)?
+            for i in first..state.audit_logs.len() {
+                if state.audit_logs[i].timestamp == 0 { state.audit_logs[i].timestamp = now_epoch_secs() }
+            }
+            // Stage the import atomically for startup recovery before moving its logs.
+            write_state_file(dir, state)?
+            if !state.request_logs.is_empty() { merge_journal(dir, mut state, mut records, LOG_RETENTION)? }
+            out_report = applied.report
+            out_cfg = applied.gateway_config
+        })?
     })?
 
     if !cli.out_config.is_empty() && !out_cfg.upstreams.is_empty() {
@@ -1199,7 +1210,8 @@ test "import-bifrost persists state, writes gateway config, and is idempotent on
                         "team_id": "t1",
                         "allowed_models": ["alpha"]
                     }]
-                }
+                },
+                "request_logs": [{"virtual_key_id": "vk1", "model": "alpha", "status": 200}]
             }"##
             std.sys.Fs.write(in_path, std.bytes.of_str(payload))?
 
@@ -1226,6 +1238,9 @@ test "import-bifrost persists state, writes gateway config, and is idempotent on
             assert first.config_written
             assert first.imported.teams == 1
             assert first.imported.virtual_keys == 1
+            assert first.imported.request_logs == 1
+            assert load_state(state_dir)?.request_logs.is_empty()
+            assert journal_records(journal_path(state_dir))?.len() == 1
             assert std.sys.Fs.exists(out_cfg)?
 
             // Imported sk-bf-* key authenticates via both x-bf-vk and Authorization: Bearer
@@ -1249,7 +1264,7 @@ test "import-bifrost persists state, writes gateway config, and is idempotent on
     }
 }
 
-test "import-bifrost rejects malformed JSON without touching state and caps logs at 500" {
+test "import-bifrost rejects malformed JSON without touching state and caps logs at 5000" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("mini_proxy_import_edge", { dir =>
             let bad_path = std.path.join(dir, "bad.json")
@@ -1274,7 +1289,7 @@ test "import-bifrost rejects malformed JSON without touching state and caps logs
     }
 
     let payload = "{\"governance\":{\"teams\":[{\"id\":\"t1\",\"name\":\"logs-team\"}],\"virtual_keys\":[{\"id\":\"vk1\",\"name\":\"k1\",\"value\":\"sk-bf-cap\",\"team_id\":\"t1\",\"allowed_models\":[\"m1\"]}]},\"request_logs\":["
-    for i in 0..505u64 {
+    for i in 0..5005u64 {
         if i > 0 { payload.push(",") }
         payload.push("{\"virtual_key_id\":\"vk1\",\"model\":\"m1\",\"status\":200,\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3,\"timestamp\":100}")
     }
@@ -1288,10 +1303,10 @@ test "import-bifrost rejects malformed JSON without touching state and caps logs
         next_id: 1,
     }
     let result = apply_bifrost_json(payload, "/tmp/state", false, mut state)?
-    assert state.request_logs.len() == 500
-    assert result.report.imported.request_logs == 500
-    assert state.keys[0].requests == 505
-    assert state.keys[0].total_tokens == 1515
+    assert state.request_logs.len() == 5000
+    assert result.report.imported.request_logs == 5000
+    assert state.keys[0].requests == 5005
+    assert state.keys[0].total_tokens == 15015
     let saw_cap = false
     for i in 0..result.report.skipped.len() {
         if result.report.skipped[i].kind == "request_log_cap" { saw_cap = true }

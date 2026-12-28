@@ -274,7 +274,7 @@ priv fn forward_admitted(
         entry.upstream_model = target.model.clone()
         entry.provider = target.provider.clone()
     }
-    let _ = persist_log(cfg.state_dir, entry, result.usage)
+    let _ = persist_log(cfg.state_dir, entry, result.usage, cfg.max_logs)
     result
 }
 
@@ -463,7 +463,7 @@ priv fn handle_client_stateful(
         }
         let model = model_name(payload) ?? ""
         let admission = AdmissionRequest {
-            endpoint: path.clone(), model: model.clone(), stream: request_wants_stream(payload), playground_key: key,
+            max_logs: cfg.max_logs, endpoint: path.clone(), model: model.clone(), stream: request_wants_stream(payload), playground_key: key,
         }
         let upstream_path = if playground { "/v1/chat/completions" } else { path }
         if PluginHost.is_active() {
@@ -497,6 +497,7 @@ priv fn handle_client_stateful(
             return
         }
         if management_response(cfg.state_dir, ManagementRequest {
+            max_logs: cfg.max_logs,
             request_line: request_line.clone(),
             header_block: header.clone(),
             body: body.clone(),
@@ -650,11 +651,13 @@ pub fn run_with_plugins(cfg: GatewayConfig) -> u8
         if cfg.state_dir.is_empty() {
             serve(cfg)?
         } else {
+            prepare_journal(cfg.state_dir, cfg.max_logs)?
             serve_stateful(cfg)?
         }
         0u8
     } catch {
         std.sys.IoError { .. } => 1u8,
+        std.json.Bad { .. } => 2u8,
         std.Malformed { .. } => 2u8
     }
 }

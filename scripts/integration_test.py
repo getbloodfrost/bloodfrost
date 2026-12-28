@@ -820,7 +820,7 @@ def test_console_v2(binary: Path) -> None:
             api("POST", patch + "/rotate", {}, ah, 409)
             state = (Path(td) / "state.json").read_text()
             for secret in ("private-prompt", "private-reply", "private-error", key["key"]):
-                expect(secret not in state, "sensitive data in state")
+                expect(secret not in state and secret not in (Path(td) / "request_logs.jsonl").read_text(), "sensitive data in storage")
 
 
 def test_hardening(binary: Path) -> None:
@@ -963,8 +963,63 @@ def test_hardening(binary: Path) -> None:
         assert registration["authenticatorSelection"]["userVerification"] == "required"
 
 
+def test_retention(binary: Path) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        args = ["--upstream", "127.0.0.1:1", "--models", "chat,blocked", "--state", td]
+        state = Path(td) / "state.json"
+        journal = Path(td) / "request_logs.jsonl"
+        logs = "/api/governance/logs"
+        series = "/api/governance/timeseries"
+        with start_gateway(binary, args) as (port, _):
+            creds = {"email": "owner@test", "password": "owner-password"}
+            http_json(port, "POST", "/api/auth/bootstrap", creds)
+            ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+            team = http_json(port, "POST", "/api/teams", {"name": "old", "allowed_models": ["chat"]}, ah)[2]
+            key = http_json(port, "POST", "/api/virtual-keys", {"name": "mine", "team_id": team["id"]}, ah)[2]
+            kh = {"Authorization": "Bearer " + key["key"]}
+        old = json.loads(state.read_text())
+        for session in old["sessions"]:
+            session.pop("impersonated_by_user_id", None)
+            session.pop("impersonator_session_token_hash", None)
+        old["teams"] = [{k: team[k] for k in ("id", "name", "allowed_models", "members")}]
+        old["request_logs"] = [dict(id=old["next_id"], key_id=key["id"], team_id=team["id"], model="legacy", status=200)]
+        old["next_id"] += 1
+        state.write_text(json.dumps(old))
+        with start_gateway(binary, args) as (port, _):
+            assert http_json(port, "GET", "/api/teams", headers=ah)[2]["teams"][0]["members_can_create_keys"]
+            for _ in range(510):
+                assert http_json(port, "POST", "/v1/chat/completions", {"model": "blocked"}, kh)[0] == 403
+            assert len(journal.read_text().splitlines()) >= 510
+            assert "blocked" not in state.read_text()
+            page = http_json(port, "GET", logs + "?limit=1", headers=ah)[2]
+            assert page["retention_limit"] == 5000 and page["total_retained"] == 511
+            assert http_json(port, "GET", f"{logs}/{old['next_id'] - 1}", headers=ah)[2]["model"] == "legacy"
+            assert http_json(port, "GET", series, headers=ah)[2]["retention_limit"] == 5000
+            before = state.stat().st_mtime_ns
+
+            def denied(_):
+                return http_json(port, "POST", "/v1/chat/completions", {"model": "blocked"}, kh)[0]
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                assert all(status == 403 for status in pool.map(denied, range(5000)))
+            assert state.stat().st_mtime_ns == before
+            ids = [json.loads(line)["id"] for line in journal.read_text().splitlines()]
+            assert 5000 <= len(ids) < 5500 and ids == list(range(ids[0], ids[0] + len(ids)))
+            page = http_json(port, "GET", logs + "?limit=1", headers=ah)[2]
+            assert page["total_retained"] == 5000 and page["logs"][0]["id"] == ids[-1]
+            assert http_json(port, "GET", f"{logs}/{old['next_id'] - 1}", headers=ah)[0] == 404
+        with start_gateway(binary, args + ["--max-logs", "8"]) as (port, _):
+            assert http_json(port, "POST", "/v1/chat/completions", {"model": "blocked"}, kh)[0] == 403
+            page = http_json(port, "GET", logs + "?limit=10", headers=ah)[2]
+            assert page["retention_limit"] == page["total_retained"] == len(page["logs"]) == 8
+            assert len({item["id"] for item in page["logs"]}) == 8
+            assert len(journal.read_text().splitlines()) <= 508
+            assert http_json(port, "GET", series, headers=ah)[2]["retention_limit"] == 8
+
+
 TESTS = (
     ("hardening", test_hardening),
+    ("retention", test_retention),
     ("console_v2", test_console_v2),
     ("health_models_and_routing", test_health_models_and_routing),
     ("streaming_framing_and_rst", test_streaming_framing_and_rst),

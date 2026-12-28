@@ -416,7 +416,7 @@ def extract_bifrost_bundle(
     config_db: pathlib.Path | None = None,
     logs_db: pathlib.Path | None = None,
     config_json: pathlib.Path | None = None,
-    max_logs: int = 500,
+    max_logs: int = 5000,
 ) -> dict[str, Any]:
     bundle: dict[str, Any] = {
         "providers": {},
@@ -448,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config-db", type=pathlib.Path, help="Path to Bifrost SQLite config.db")
     parser.add_argument("--logs-db", type=pathlib.Path, help="Path to Bifrost SQLite logs.db")
     parser.add_argument("--config-json", type=pathlib.Path, help="Path to Bifrost declarative config.json")
-    parser.add_argument("--max-logs", type=int, default=500, help="Maximum recent request logs to include (default: 500)")
+    parser.add_argument("--max-logs", type=int, default=5000, help="Maximum recent request logs to include (default: 5000)")
     parser.add_argument("--out", type=pathlib.Path, help="Output JSON path (defaults to stdout)")
     args = parser.parse_args(argv)
 
