@@ -354,3 +354,34 @@ test "journal migration retries without duplicates and repairs a partial tail" {
         })?
     }
 }
+
+test "journal skips a corrupt middle line and keeps neighboring entries" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("journal_corruption", { dir =>
+            let path = journal_path(dir)
+            let item = RequestLog { id: 1, key_id: 2, team_id: 3, model: "chat", status: 200 }
+            let data = std.json.encode(item)
+            data.push("\n{broken\n")
+            item.id = 3
+            data.push(std.json.encode(item))
+            data.push("\n{\"id\":4")
+            std.sys.Fs.write(path, std.bytes.of_str(data))?
+            prepare_journal(dir, 10)?
+            let records = journal_records(path)?
+            assert records.len() == 2 && records[0].id == 1 && records[1].id == 3
+            assert std.sys.Fs.read_text(path)?.split("\n").len() == 3
+        })?
+    }
+}
+
+test "state and journal and their locks are owner only" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("private_files", { dir =>
+            save_state(dir, console_fixture())?
+            prepare_journal(dir, 10)?
+            for path in [state_file(dir), journal_path(dir), lock_file(dir), journal_lock(dir)] {
+                assert (std.sys.Fs.stat(path)?.mode & 63u16) == 0u16
+            }
+        })?
+    }
+}

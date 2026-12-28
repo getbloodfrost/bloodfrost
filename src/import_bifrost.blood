@@ -984,9 +984,9 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
     // journal while holding both locks so imported records cannot reuse IDs.
     let dir = cli.state_dir
     std.sys.Fs.make_dir_all(dir)?
-    std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+    with_private_lock(lock_file(dir), .Exclusive, { =>
         let state = read_state_file(dir)?
-        std.sys.Fs.with_lock(journal_lock(dir), .Exclusive, { =>
+        with_private_lock(journal_lock(dir), .Exclusive, { =>
             let records = journal_records(journal_path(dir))?
             for record in records {
                 if record.id >= state.next_id { state.next_id = record.id + 1 }

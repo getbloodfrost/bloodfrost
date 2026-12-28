@@ -1,0 +1,37 @@
+namespace mini_proxy
+
+// 0600 from the initial open. A chmod after publishing would leave a window
+// in which a different account could open the file and retain its descriptor.
+priv const PRIVATE_MODE: u32 = 384u32
+
+priv fn private_open(path: str, how: std.sys.OpenHow) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, PRIVATE_MODE)?
+}
+
+priv fn secure_existing(fd: std.os.Fd)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (std.sys.Fs.stat_fd(fd)?.mode & 511u16) == 384u16 { return }
+    std.sys.set_file_mode(fd, PRIVATE_MODE)?
+}
+
+priv fn with_private_lock<R>(path: str, mode: std.os.FlockMode, f: () -> R from { f } fails E) -> R
+    needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let fd = private_open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    secure_existing(fd)?
+    std.sys.Fs.lock(fd, mode)?
+    f()?
+}
+
+priv fn private_replace(path: str, data: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, PRIVATE_MODE)?
+    file.write_all(data) catch {
+        std.sys.IoError { kind, path: failed } => {
+            std.sys.AtomicFile.abort(move file)
+            fail std.sys.io(kind, failed)
+        }
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}

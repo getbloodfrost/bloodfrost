@@ -1743,7 +1743,7 @@ priv fn admit_request(dir: str, header: str, request: AdmissionRequest) -> Admis
     needs { std.sys.Fs, std.sys.Clock } {
     try {
         std.sys.Fs.make_dir_all(dir)?
-        let access = std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
+        let access = with_private_lock(lock_file(dir), .Exclusive, { =>
             let state = read_state_file(dir)?
             let result = authenticate_request(mut state, header, request)
             if result.status == 200 { write_state_file(dir, state)? }
