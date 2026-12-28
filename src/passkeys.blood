@@ -78,6 +78,20 @@ priv fn credential_list(state: GatewayState, user_id: u64, rp: str) -> str {
     items
 }
 
+priv fn pending_register_challenges(state: GatewayState, user_id: u64) -> u64 {
+    let pending = 0u64
+    for challenge in state.webauthn_challenges {
+        if challenge.kind == "register" && challenge.user_id == user_id {
+            pending = sat_add_u64(pending, 1)
+        }
+    }
+    pending
+}
+
+priv fn register_challenge_allowed(state: GatewayState, user_id: u64) -> bool {
+    pending_register_challenges(state, user_id) < 8
+}
+
 priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let .Some(rp) = web_rp(headers) else {
@@ -87,6 +101,11 @@ priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> st
     if !register && !body.trim().is_empty() {
         let doc = std.json.Doc.parse(body)?
         email = web_field(doc.root(), "email").trim()
+    }
+    // Reject an unauthenticated registration before transact can rewrite state.
+    if register {
+        let state = load_state(dir)?
+        if principal(state, session_credential(headers)).is_none() { return unauthorized() }
     }
     let nonce = b64url(std.sys.Random.bytes(32)?)
     let id = random_hex(16)?
@@ -100,6 +119,9 @@ priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> st
         if register {
             let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
             user_id = actor.id
+            if !register_challenge_allowed(state, user_id) {
+                return json_error("429 Too Many Requests", "challenge_limit", "Too many pending registration requests. Try again later.")
+            }
             let user_handle = actor.webauthn_handle.clone()
             if user_handle.is_empty() {
                 user_handle = handle.clone()
@@ -246,6 +268,11 @@ priv fn authenticate_passkey(mut state: GatewayState, challenge: WebAuthnChallen
 priv fn verify_passkey(dir: str, headers: str, body: str, register: bool) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let doc = std.json.Doc.parse(body)?
+    // Registration proofs also require authentication before consuming a challenge.
+    if register {
+        let state = load_state(dir)?
+        if principal(state, session_credential(headers)).is_none() { return unauthorized() }
+    }
     let id = web_field(doc.root(), "challenge_id")
     let token = if register { "" } else { random_hex(24)? }
     transact(dir, { mut state =>
@@ -278,4 +305,41 @@ priv fn allow_login_options(window: view std.sync.Shared<std.sync.Mutex<LoginWin
         recent.timestamps.push(now)
         true
     })
+}
+
+test "unauthenticated registration options do not rewrite state" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("passkey_auth_before_transact", { dir =>
+            save_state(dir, empty_state())?
+            let before = std.sys.Fs.read_text(state_file(dir))?
+            let response = passkey_options(dir, "Host: localhost\r\n", "{}", true)?
+            assert response.starts_with("HTTP/1.1 401 Unauthorized")
+            assert std.sys.Fs.read_text(state_file(dir))? == before
+        })?
+    }
+}
+
+test "registration challenges have a per-user pending limit" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("passkey_user_challenge_limit", { dir =>
+            let future = now_epoch_secs() + 3600
+            let state = GatewayState {
+                users: [User { id: 1, email: "member@example.test", password_salt: "", password_hash: "", role: "member" }],
+                sessions: [Session { token: "session", user_id: 1, expires_at: future }],
+                teams: [], keys: [], audit_logs: [], next_id: 2,
+            }
+            for i in 0..8u64 {
+                state.webauthn_challenges.push(WebAuthnChallenge {
+                    id: decimal(i), challenge: "nonce", kind: "register", user_id: 1,
+                    rp_id: "localhost", origin: "http://localhost", expires_at: future,
+                })
+            }
+            assert !register_challenge_allowed(state, 1)
+            assert register_challenge_allowed(state, 2)
+            save_state(dir, state)?
+            let response = passkey_options(dir, "Host: localhost\r\nCookie: bf_session=session\r\n", "{}", true)?
+            assert response.starts_with("HTTP/1.1 429 Too Many Requests")
+            assert response.contains("challenge_limit")
+        })?
+    }
 }

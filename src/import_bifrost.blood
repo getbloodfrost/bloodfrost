@@ -445,13 +445,24 @@ priv fn find_key_index_by_id(state: GatewayState, id: u64) -> Option<u64> {
     .None
 }
 
+priv fn key_matches_secret(key: VirtualKey, secret: str) -> bool {
+    let candidate = hash_secret(secret, decimal_u64(key.id))
+    std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(key.secret_hash))
+}
+
 priv fn key_already_imported(state: GatewayState, team_id: u64, secret: str) -> Option<u64> {
     for i in 0..state.keys.len() {
-        if state.keys[i].team_id == team_id {
-            let candidate = hash_secret(secret, decimal_u64(state.keys[i].id))
-            if std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(state.keys[i].secret_hash)) {
-                return .Some(state.keys[i].id)
-            }
+        if state.keys[i].team_id == team_id && key_matches_secret(state.keys[i].clone(), secret) {
+            return .Some(state.keys[i].id)
+        }
+    }
+    .None
+}
+
+priv fn key_in_other_team(state: GatewayState, team_id: u64, secret: str) -> Option<u64> {
+    for i in 0..state.keys.len() {
+        if state.keys[i].team_id != team_id && !state.keys[i].revoked && key_matches_secret(state.keys[i].clone(), secret) {
+            return .Some(state.keys[i].id)
         }
     }
     .None
@@ -691,6 +702,15 @@ priv fn import_governance(
                     }
                 }
 
+                if key_in_other_team(state, bf_team_id, secret) is .Some(_) {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "virtual_key",
+                        name: name.clone(),
+                        reason: "duplicate active credential in another team; skipped to prevent revocation ambiguity",
+                    })
+                    continue
+                }
+
                 if key_already_imported(state, bf_team_id, secret) is .Some(existing_key_id) {
                     push_skip(mut report, ImportSkipItem {
                         kind: "virtual_key",
@@ -809,16 +829,16 @@ priv fn import_request_logs(
         let completion_tokens = u64_field(entry, "completion_tokens")
         let total_tokens = u64_field(entry, "total_tokens")
         if total_tokens == 0 && (prompt_tokens > 0 || completion_tokens > 0) {
-            total_tokens = prompt_tokens + completion_tokens
+            total_tokens = sat_add_u64(prompt_tokens, completion_tokens)
         }
         let timestamp = u64_field(entry, "timestamp")
 
         if !link.had_explicit_usage {
             if find_key_index_by_id(state, link.bloodfrost_id) is .Some(key_at) {
-                state.keys[key_at].requests += 1
-                state.keys[key_at].prompt_tokens += prompt_tokens
-                state.keys[key_at].completion_tokens += completion_tokens
-                state.keys[key_at].total_tokens += total_tokens
+                state.keys[key_at].requests = sat_add_u64(state.keys[key_at].requests, 1)
+                state.keys[key_at].prompt_tokens = sat_add_u64(state.keys[key_at].prompt_tokens, prompt_tokens)
+                state.keys[key_at].completion_tokens = sat_add_u64(state.keys[key_at].completion_tokens, completion_tokens)
+                state.keys[key_at].total_tokens = sat_add_u64(state.keys[key_at].total_tokens, total_tokens)
             }
         }
 
@@ -1328,4 +1348,27 @@ test "import-bifrost rejects malformed JSON without touching state and caps logs
 test "import accepts an explicit retention above the default" {
     let args: Vec<str> = ["import-bifrost", "--input", "input.json", "--state", "out", "--max-logs", "6000"]
     assert parse_import_cli(args).is_some()
+}
+
+test "import skips duplicate active credentials across teams" {
+    let payload = r##"{
+        "governance": {
+            "teams": [{"id":"t1","name":"one"}, {"id":"t2","name":"two"}],
+            "virtual_keys": [
+                {"id":"vk1","name":"first","value":"sk-bf-shared","is_active":true,"team_id":"t1"},
+                {"id":"vk2","name":"second","value":"sk-bf-shared","is_active":true,"team_id":"t2"}
+            ]
+        }
+    }"##
+    let state = empty_state()
+    let result = apply_bifrost_json(payload, "/tmp/state", false, LOG_RETENTION, mut state)?
+    assert state.keys.len() == 1
+    assert result.report.imported.virtual_keys == 1
+    let saw_duplicate = false
+    for item in result.report.skipped {
+        if item.kind == "virtual_key" && item.name == "second" && item.reason.contains("duplicate") {
+            saw_duplicate = true
+        }
+    }
+    assert saw_duplicate
 }

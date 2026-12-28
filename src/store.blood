@@ -21,6 +21,12 @@ pub struct Session {
 }
 
 @derive(std.Json)
+pub struct LoginFailure {
+    pub email: str,
+    pub timestamps: Vec<u64> = [],
+}
+
+@derive(std.Json)
 pub struct Invitation {
     pub id: u64,
     pub email: str,
@@ -155,6 +161,7 @@ pub struct GatewayState {
     pub audit_logs: Vec<AuditEntry>,
     pub request_logs: Vec<RequestLog> = [],
     pub invitations: Vec<Invitation> = [],
+    pub login_failures: Vec<LoginFailure> = [],
     pub next_id: u64 = 1,
 }
 
@@ -206,8 +213,12 @@ pub fn random_hex(byte_count: u64) -> str
     std.enc.hex_str(bytes)
 }
 
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
 priv fn session_active(session: Session, now_secs: u64) -> bool {
-    session.expires_at == 0 || now_secs < session.expires_at
+    session.expires_at > 0 && now_secs < session.expires_at
 }
 
 pub fn make_virtual_key(id: u64, team_id: u64, name: str, secret: str) -> VirtualKey {
@@ -376,7 +387,8 @@ test "argon2id prefix and session expiration" {
     let session = Session { token: "token", user_id: 1, expires_at: 100 }
     assert session_active(session, 99)
     assert !session_active(session, 100)
-    assert session_active(Session { token: "legacy", user_id: 1 }, 100)
+    assert !session_active(Session { token: "legacy", user_id: 1, expires_at: 0 }, 100)
+    assert !session_active(Session { token: "zero", user_id: 1 }, 100)
 }
 
 test "gateway state JSON round trip preserves records" {

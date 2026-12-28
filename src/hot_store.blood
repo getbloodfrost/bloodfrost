@@ -1,5 +1,11 @@
 namespace mini_proxy
 
+@derive(Copy)
+priv struct TokenReservation {
+    key_id: u64,
+    amount: u64,
+}
+
 // One mutex per listener. Never hold it across upstream I/O, journal encoding,
 // fsync, or waiting for a file lock. Only the publisher owns state.lock.
 // The baseline is the last published set of counters, not an auth snapshot.
@@ -14,6 +20,7 @@ priv struct HotStore {
     draining: bool = false,
     workers: u64 = 0,
     pending: std.VecDeque<RequestLog>,
+    reservations: Vec<TokenReservation> = [],
     queued: u64 = 0,
     limit: u64,
 }
@@ -21,6 +28,10 @@ priv struct HotStore {
 priv fn changed(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     a.inode != b.inode || a.dev != b.dev || a.len != b.len ||
         a.modified.ns != b.modified.ns || a.changed.ns != b.changed.ns
+}
+
+priv fn counter_delta(current: u64, previous: u64) -> u64 {
+    if current > previous { current - previous } else { 0 }
 }
 
 // Rebase only locally earned usage. Disk owns every policy field, including
@@ -34,17 +45,17 @@ priv fn merge_usage(mut state: GatewayState, local: GatewayState, base: Vec<Virt
         } else {
             key_index(state, key.id) ?? continue
         }
-        state.keys[at].requests += key.requests - prev.requests
-        state.keys[at].prompt_tokens += key.prompt_tokens - prev.prompt_tokens
-        state.keys[at].completion_tokens += key.completion_tokens - prev.completion_tokens
-        state.keys[at].total_tokens += key.total_tokens - prev.total_tokens
+        state.keys[at].requests = sat_add_u64(state.keys[at].requests, counter_delta(key.requests, prev.requests))
+        state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, counter_delta(key.prompt_tokens, prev.prompt_tokens))
+        state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, counter_delta(key.completion_tokens, prev.completion_tokens))
+        state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, counter_delta(key.total_tokens, prev.total_tokens))
         if key.last_used_at > state.keys[at].last_used_at { state.keys[at].last_used_at = key.last_used_at }
         if key.window_start > state.keys[at].window_start {
             state.keys[at].window_start = key.window_start
             state.keys[at].window_count = key.window_count
         } else if key.window_start == state.keys[at].window_start {
             let prior = if key.window_start == prev.window_start { prev.window_count } else { 0u64 }
-            state.keys[at].window_count += key.window_count - prior
+            state.keys[at].window_count = sat_add_u64(state.keys[at].window_count, counter_delta(key.window_count, prior))
         }
     }
 }
@@ -125,19 +136,75 @@ priv fn enqueue(mut hot: HotStore, move log: RequestLog) needs { std.sys.Clock }
     hot.pending.push_back(move log)
 }
 
+priv fn reservation_amount(hot: HotStore, key_id: u64) -> u64 {
+    for reservation in hot.reservations {
+        if reservation.key_id == key_id { return reservation.amount }
+    }
+    0
+}
+
+priv fn reservation_key_id(state: GatewayState, header: str, request: AdmissionRequest) -> u64 {
+    if request.endpoint == "/api/playground/chat" { return request.playground_key }
+    let .Some(token) = extract_gateway_key(header) else { return 0 }
+    for i in 0..state.keys.len() {
+        if verify_secret(state.keys[i], token) { return state.keys[i].id }
+    }
+    0
+}
+
+priv fn add_reservation(mut hot: HotStore, key_id: u64, amount: u64) {
+    if amount == 0 { return }
+    for reservation in hot.reservations {
+        if reservation.key_id == key_id { return }
+    }
+    hot.reservations.push(TokenReservation { key_id: key_id, amount: amount })
+}
+
+priv fn release_reservation(mut hot: HotStore, key_id: u64) -> u64 {
+    let amount = reservation_amount(hot, key_id)
+    hot.reservations.retain({ reservation => reservation.key_id != key_id })
+    amount
+}
+
+priv fn remaining_reservation(key: VirtualKey) -> u64 {
+    if key.max_tokens == 0 || key.total_tokens >= key.max_tokens { return 0 }
+    key.max_tokens - key.total_tokens
+}
+
 priv fn hot_admit(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, header: str, request: AdmissionRequest) -> Admission
     needs { std.sys.Fs, std.sys.Clock } {
     loop {
         let result: Option<Admission> = std.sync.Shared.with_mutex(store, { mut hot =>
             if hot.draining || hot.shared_files { return .None }
             refresh_store(dir, mut hot) ?? return .Some(Admission { status: 500 })
-            let access = authenticate_request(mut hot.state, header, request)
-            if access.status == 200 { hot.dirty = true }
+            let blocked = !hot.reservations.is_empty() &&
+                reservation_amount(hot, reservation_key_id(hot.state, header, request)) > 0
+            let admission = AdmissionRequest {
+                endpoint: request.endpoint.clone(), model: request.model.clone(), stream: request.stream,
+                playground_key: request.playground_key, mcp_server: request.mcp_server.clone(),
+                reservation_active: blocked,
+            }
+            let access = authenticate_request(mut hot.state, header, admission)
+            if access.status == 200 {
+                hot.dirty = true
+                if !blocked {
+                    if key_index(hot.state, access.key_id) is .Some(at) {
+                        add_reservation(mut hot, access.key_id, remaining_reservation(hot.state.keys[at]))
+                    }
+                }
+            }
             if access.rejection is .Some(log) { enqueue(mut hot, log.clone()) }
             .Some(access)
         })
         if result is .Some(access) { return access }
-        if shared_directory(store) { return admit_request(dir, header, request) }
+        if shared_directory(store) {
+            loop {
+                let pending = std.sync.Shared.with_mutex(store, { mut hot => !hot.reservations.is_empty() })
+                if !pending { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            return admit_request(dir, header, request)
+        }
     }
 }
 
@@ -146,6 +213,7 @@ priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
     loop {
         let done = std.sync.Shared.with_mutex(store, { mut hot =>
             if hot.draining || hot.shared_files { return false }
+            if release_reservation(mut hot, log.key_id) > 0 { hot.dirty = true }
             let entry = log.clone()
             if usage is .Some(tokens) {
                 apply_usage(mut hot.state, mut entry, tokens)
@@ -156,7 +224,13 @@ priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
         })
         if done { return }
         if shared_directory(store) {
-            let _ = persist_log(dir, log, usage)
+            let key_id = log.key_id
+            let saved = persist_log(dir, log, usage)
+            if saved {
+                std.sync.Shared.with_mutex(store, { mut hot =>
+                    if release_reservation(mut hot, key_id) > 0 { hot.dirty = true }
+                })
+            }
             return
         }
     }
@@ -247,4 +321,68 @@ priv fn share_directory(lease: std.os.Fd, cfg: GatewayConfig, store: view std.sy
     flush_history(cfg.state_dir, history, store, cfg.max_logs)?
     std.sys.Fs.lock(lease, .Shared)?
     std.sync.Shared.with_mutex(store, { mut hot => hot.shared_files = true })
+}
+
+test "capped keys cannot overspend while requests are in flight" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hot_token_reservations", { dir =>
+            let key = make_virtual_key(4, 3, "capped", "test-token")
+            key.max_tokens = 10
+            let state = GatewayState {
+                users: [], sessions: [],
+                teams: [Team { id: 3, name: "team", allowed_models: ["chat"], members: [] }],
+                keys: [key], audit_logs: [], next_id: 5,
+            }
+            save_state(dir, state)?
+            let base = state.keys.clone()
+            let hot = HotStore {
+                state: state, base: base, stamp: std.sys.Fs.stat(state_file(dir))?,
+                limit: 32, pending: std.VecDeque.new<RequestLog>(),
+            }
+            let store = std.sync.Shared.new_mutex(move hot)
+            defer std.sync.Shared.release_mutex(move store)
+            let header = "Authorization: Bearer test-token"
+            let request = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat" }
+            assert hot_admit(store, dir, header, request).status == 200
+            let concurrent = hot_admit(store, dir, header, request)
+            assert concurrent.status == 429 && concurrent.error == "token_budget_exceeded"
+            hot_complete(store, dir, RequestLog {
+                id: 0, key_id: 4, team_id: 3, model: "chat", status: 200,
+            }, .Some(TokenUsage { prompt_tokens: 1, completion_tokens: 3, total_tokens: 4 }))
+            assert hot_admit(store, dir, header, request).status == 200
+            hot_complete(store, dir, RequestLog {
+                id: 0, key_id: 4, team_id: 3, model: "chat", status: 200,
+            }, .Some(TokenUsage { prompt_tokens: 2, completion_tokens: 4, total_tokens: 6 }))
+            assert hot_admit(store, dir, header, request).status == 429
+            assert std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.is_empty() })
+        })?
+    }
+}
+
+test "uncapped keys keep reservation tracking at zero" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hot_uncapped_reservations", { dir =>
+            let key = make_virtual_key(4, 3, "uncapped", "test-token")
+            let state = GatewayState {
+                users: [], sessions: [],
+                teams: [Team { id: 3, name: "team", allowed_models: ["chat"], members: [] }],
+                keys: [key], audit_logs: [], next_id: 5,
+            }
+            save_state(dir, state)?
+            let base = state.keys.clone()
+            let hot = HotStore {
+                state: state, base: base, stamp: std.sys.Fs.stat(state_file(dir))?,
+                limit: 32, pending: std.VecDeque.new<RequestLog>(),
+            }
+            let store = std.sync.Shared.new_mutex(move hot)
+            defer std.sync.Shared.release_mutex(move store)
+            let request = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat" }
+            assert hot_admit(store, dir, "Authorization: Bearer test-token", request).status == 200
+            assert std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.is_empty() })
+            hot_complete(store, dir, RequestLog {
+                id: 0, key_id: 4, team_id: 3, model: "chat", status: 200,
+            }, .None)
+            assert std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.is_empty() })
+        })?
+    }
 }
