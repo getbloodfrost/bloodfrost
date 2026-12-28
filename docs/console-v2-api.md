@@ -1,8 +1,28 @@
 # Console v2 API
 
-Use `Authorization: Bearer <session_token>` on these routes in a stateful deployment. Send JSON bodies and use Unix seconds for timestamps. [OpenAPI schemas](openapi.json) define the wire types. All examples below use synthetic data.
+CLI clients can send `Authorization: Bearer <session_token>` on these routes in a stateful deployment. Send JSON bodies and use Unix seconds for timestamps. [OpenAPI schemas](openapi.json) define the wire types. All examples below use synthetic data.
 
 Global admins see all keys, usage and request logs. Team admins see their teams' records, including legacy shared keys. Members see only keys they own in their current teams. The same scope applies to counts, detail lookups and time series.
+
+## Browser sessions and passkeys
+
+The console checks `GET /api/auth/me` at startup. Successful bootstrap, invite acceptance, signup, password login and passkey login set a host-only `bf_session` cookie with `Path=/`, `HttpOnly`, `SameSite=Lax` and a 24-hour lifetime. The JSON token remains available to CLI clients. An explicit bearer token takes precedence. Logout revokes the session and expires the cookie. Virtual keys still require an explicit request header.
+
+Terminate TLS at a trusted reverse proxy. Restrict access to the gateway listener, validate the public hostname, preserve the external `Host` including any nondefault port, and overwrite `X-Forwarded-Proto` with the actual scheme. Bloodfrost uses `https` to set `Secure`. Serve the console on a dedicated, trusted origin. For cookie mutations, send `X-Bloodfrost-CSRF: 1` or JSON content type. The browser must supply a matching Origin or same-origin Fetch Metadata (`same-origin` or `none`). Conflicting signals return `403 csrf_rejected`.
+
+Choose **Account menu → Passkeys** to register, rename or delete a passkey. The RP ID is the hostname without the port. Different subdomains need separate registrations. Each ceremony also checks the exact origin, including the scheme and nondefault port. Use HTTPS in production. Local development accepts HTTP on localhost or 127.0.0.1, subject to browser support.
+
+| Method and path | Request and result |
+| --- | --- |
+| `POST /api/auth/passkey/register/options` | Signed-in user. Returns creation options with a five-minute, single-use `challenge_id`. |
+| `POST /api/auth/passkey/register/verify` | Send `challenge_id`, `name` and `response` containing `clientDataJSON`, `attestationObject` and optional `transports`. Returns 201 with metadata. |
+| `POST /api/auth/passkey/login/options` | Leave empty for discoverable credentials or send `email` to restrict the list. Returns assertion options and `challenge_id`. |
+| `POST /api/auth/passkey/login/verify` | Send `challenge_id`, `credential_id` and `response` containing `clientDataJSON`, `authenticatorData`, `signature` and `userHandle`. Discoverable login requires the user handle. Returns a session. |
+| `GET /api/auth/passkeys` | Lists the current user's passkey metadata across domains. |
+| `PATCH /api/auth/passkeys/{id}` | Send a nonempty `name` for an owned passkey. |
+| `DELETE /api/auth/passkeys/{id}` | Delete an owned passkey. Global admins may delete any passkey by ID. |
+
+Encode binary fields as unpadded base64url. Request fresh options after any failed verification. Registration requests no attestation and supports ES256, Ed25519 and RS256. User presence is required and user verification is preferred. The gateway retains up to 512 outstanding challenges and prunes expired ones during subsequent ceremonies.
 
 ## Keys and usage
 

@@ -1,4 +1,9 @@
-const TOKEN_KEY = "bf_session_token";
+// Ignore late 401 responses from requests sent before an account switch.
+let generation = 0;
+
+export function advanceSession(): void {
+  generation++;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -18,23 +23,6 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
   unauthorizedHandler = fn;
 }
 
-export function getToken(): string {
-  try {
-    return sessionStorage.getItem(TOKEN_KEY) || "";
-  } catch {
-    return "";
-  }
-}
-
-export function setToken(token: string): void {
-  try {
-    if (token) sessionStorage.setItem(TOKEN_KEY, token);
-    else sessionStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Storage can be unavailable in hardened browser profiles.
-  }
-}
-
 export interface ApiOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
@@ -44,22 +32,24 @@ export interface ApiOptions {
 
 interface Sent {
   res: Response;
-  token: string;
+  session: number | null;
 }
 
 async function send(path: string, opts: ApiOptions): Promise<Sent> {
   const headers: Record<string, string> = {};
-  const token = opts.auth === false ? "" : getToken();
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const session = opts.auth === false ? null : generation;
+  if (opts.method && opts.method !== "GET") headers["X-Bloodfrost-CSRF"] = "1";
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   try {
     const res = await fetch(path, {
+      credentials: "same-origin",
+      cache: !opts.method || opts.method === "GET" ? "no-store" : "default",
       method: opts.method ?? "GET",
       headers,
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       signal: opts.signal,
     });
-    return { res, token };
+    return { res, session };
   } catch (err) {
     throw transportError(err);
   }
@@ -77,21 +67,21 @@ function transportError(err: unknown): ApiError {
 // wrong current password, or a revoked or expired virtual key.
 const AMBIGUOUS_401 = ["/api/auth/change-password", "/api/playground/chat"];
 
-async function sessionRejected(path: string, token: string): Promise<boolean> {
-  if (!token || getToken() !== token) return false;
+async function sessionRejected(path: string, session: number | null): Promise<boolean> {
+  if (generation !== session) return false;
   if (AMBIGUOUS_401.includes(path)) {
     try {
-      const probe = await fetch("/api/auth/me", { headers: { Authorization: `Bearer ${token}` } });
+      const probe = await fetch("/api/auth/me", { credentials: "same-origin", cache: "no-store" });
       if (probe.status !== 401) return false;
     } catch {
       return false;
     }
   }
   // A response can outlive the session that sent it. Only the live one counts.
-  return getToken() === token;
+  return generation === session;
 }
 
-async function failure(path: string, { res, token }: Sent): Promise<ApiError> {
+async function failure(path: string, { res, session }: Sent): Promise<ApiError> {
   let message = "";
   let code = "";
   try {
@@ -101,7 +91,7 @@ async function failure(path: string, { res, token }: Sent): Promise<ApiError> {
   } catch {
     // Error bodies may be empty or plain text. The status still carries the meaning.
   }
-  if (res.status === 401 && (await sessionRejected(path, token))) {
+  if (res.status === 401 && (await sessionRejected(path, session))) {
     unauthorizedHandler?.();
     return new ApiError("Your session has expired. Sign in again.", 401, "session_expired");
   }

@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient, type Query } from "@tanstack/react-query";
-import { ApiError, api, errorMessage, getToken, setToken, setUnauthorizedHandler } from "./api";
+import { ApiError, api, errorMessage, advanceSession, setUnauthorizedHandler } from "./api";
 import { queryKeys, useAuthStatus } from "./queries";
 import { readLocal, writeLocal } from "./utils";
 import type { AuthStatus, User } from "../types";
@@ -55,7 +55,7 @@ export interface AuthContextValue {
   isGlobalAdmin: () => boolean;
   toggleTheme: () => void;
   clearInvite: () => void;
-  completeSession: (token: string, user?: User) => Promise<void>;
+  completeSession: (user: User) => Promise<void>;
   resetSessionUI: () => void;
   signOut: () => Promise<void>;
 }
@@ -76,7 +76,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [inviteToken, setInviteToken] = useState<string>(() => detectInviteToken());
   const [theme, setTheme] = useState<Theme>(() => loadTheme());
   const authStatusQuery = useAuthStatus();
-  const authStatus: AuthStatus = authStatusQuery.data ?? { bootstrapped: true, signup_enabled: false };
+  const authStatus: AuthStatus = authStatusQuery.data ?? { bootstrapped: true, signup_enabled: false, passkeys_enabled: false };
 
   useEffect(() => {
     applyThemeClass(theme);
@@ -88,8 +88,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     queryClient.getMutationCache().clear();
   }, [queryClient]);
 
+  const bootRequest = useRef<{ attempt: number; request: Promise<User> } | null>(null);
   const resetSessionUI = useCallback(function resetSessionUI(): void {
-    setToken("");
+    advanceSession();
+    bootRequest.current = null;
+    setBootError("");
     setUser(null);
     clearSessionCache();
   }, [clearSessionCache]);
@@ -99,23 +102,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => setUnauthorizedHandler(null);
   }, [resetSessionUI]);
 
-  const startedWithInvite = useRef(Boolean(inviteToken));
+  // Cookies are shared by tabs. Discard the previous account's data as soon
+  // as another tab replaces or ends the session. No credentials cross tabs.
+  const changes = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const channel = new BroadcastChannel("bloodfrost-auth");
+    changes.current = channel;
+    channel.onmessage = ({ data }) => {
+      resetSessionUI();
+      if (data === "login") {
+        setBooting(true);
+        setBootAttempt((n) => n + 1);
+      }
+    };
+    return () => {
+      changes.current = null;
+      channel.close();
+    };
+  }, [resetSessionUI]);
+
   useEffect(() => {
     let active = true;
     async function boot() {
       setBootError("");
-      if (startedWithInvite.current) {
-        startedWithInvite.current = false;
-        setToken("");
-      }
-      if (!getToken()) {
-        setBooting(false);
-        return;
-      }
       setBooting(true);
       try {
-        const me = await api<User>("/api/auth/me");
-        if (active) setUser(me);
+        if (bootRequest.current?.attempt !== bootAttempt) {
+          bootRequest.current = { attempt: bootAttempt, request: api<User>("/api/auth/me") };
+        }
+        const current = bootRequest.current;
+        const me = await current.request;
+        if (active && current === bootRequest.current) setUser(me);
       } catch (err) {
         // An outage must not sign anyone out. The 401 path already reset the session.
         if (active && !(err instanceof ApiError && err.status === 401)) setBootError(errorMessage(err));
@@ -132,13 +150,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const retryBoot = useCallback(() => setBootAttempt((n) => n + 1), []);
 
   const completeSession = useCallback(
-    async (token: string, knownUser?: User) => {
+    async (next: User) => {
       clearSessionCache();
-      setToken(token);
-      const next = knownUser ?? (await api<User>("/api/auth/me"));
+      advanceSession();
+      bootRequest.current = null;
       setInviteToken("");
       clearInviteUrl();
       setUser(next);
+      changes.current?.postMessage("login");
       void queryClient.invalidateQueries({ queryKey: queryKeys.authStatus });
     },
     [queryClient, clearSessionCache],
@@ -153,10 +172,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     try {
       await api<unknown>("/api/auth/logout", { method: "POST" });
-    } finally {
-      resetSessionUI();
-      window.location.hash = "#/";
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) throw err;
     }
+    resetSessionUI();
+    changes.current?.postMessage("logout");
+    window.location.hash = "#/";
   }, [resetSessionUI]);
 
   // Only an explicit choice is saved. Until then each visit follows the system preference.
@@ -187,7 +208,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       resetSessionUI,
       signOut,
     }),
-    [user, pending, bootError, authStatus.bootstrapped, authStatus.signup_enabled, inviteToken, theme, isGlobalAdmin, retryBoot, toggleTheme, clearInvite, completeSession, resetSessionUI, signOut],
+    [user, pending, bootError, authStatus.bootstrapped, authStatus.signup_enabled, authStatus.passkeys_enabled, inviteToken, theme, isGlobalAdmin, retryBoot, toggleTheme, clearInvite, completeSession, resetSessionUI, signOut],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

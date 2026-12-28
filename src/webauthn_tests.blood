@@ -1,0 +1,166 @@
+namespace mini_proxy
+
+// Independently generated public COSE keys and signatures for the same assertion.
+// No private key material is required by these tests.
+priv fn web_fixture() -> WebAuthnChallenge {
+    WebAuthnChallenge {
+        id: "request", challenge: "nonce", kind: "authenticate", user_id: 0,
+        rp_id: "auth.example.test", origin: "https://auth.example.test", expires_at: 4102444800,
+    }
+}
+
+priv fn signed_client() -> str {
+    r#"{"type":"webauthn.get","challenge":"nonce","origin":"https://auth.example.test"}"#
+}
+
+priv fn signed_auth() -> Vec<u8> {
+    web_bytes("7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPesBAAAABQ")
+}
+
+priv fn attestation_7() -> str {
+    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViH7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPetBAAAAAQAAAAAAAAAAAAAAAAAAAAAAA2tleaUBAgMmIAEhWCApDOwmYtmVjGMZ0HhbfWiWHWN18XL1wxH6xCaumt2UuSJYIIaYt7oq1739XgAPlt7QVWg9jZYjU6OEk9vtzrRPOLhB"
+}
+
+priv fn signature_7() -> str {
+    "MEUCIQCyoZPj_vHaq4oPNPdkEjpHH-l54uQ8ZPbEqcdU-PDs_wIgPPZ6ZxeoAbH136Kbv9FBlkYphbr-xiH7QNI-4LkEoWk"
+}
+
+priv fn attestation_8() -> str {
+    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVhk7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPetBAAAAAQAAAAAAAAAAAAAAAAAAAAAAA2tleaQBAQMnIAYhWCDC15cuk3UfsAo0oiREPurphmkGumD0wBkxVRCoqJa7qg"
+}
+
+priv fn signature_8() -> str {
+    "FcvLvxC2VlCoxZgyk0PkQM9H1fmpEuJBUi37aSbMcO3jOTY06O5IkSuufQdCy47YSWESn5t14OFy0L6elEEQDw"
+}
+
+priv fn attestation_257() -> str {
+    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVkBSu4t3VEQVbPoG42lnp38FU4h2FSVPqZh6cg2oo0pqD3rQQAAAAEAAAAAAAAAAAAAAAAAAAAAAANrZXmkAQMDOQEAIFkBALDMWVHrfcNeepWPU4gAjDuwlUJ5DMK1UjJ3NwE_rwX7I6UePbECyWLbZ4AUTbMjs5nvoGPQklxEGJJ65oUA3lYPKKHjAhW7vq9TYmaE1q9i4gW2P56aedLoUVYW-jCyAfzB8Q9ezltpnqWPSEob2kzQMJ7CTxYyd82Ib75NISDRAuAPDtzw542abnxqYM28ZWNYL1n2p6TcdpezBFaMvbXnSw7yyf5KBBVS16k9_5AiuUOZEFLtbuQ-YufIWujeS_xMWsB2OMZwJxrm6ERy9Vno5-pwMMLQMI-pYG0gmAK0h3Uui541H2XxMC2nS6BO2f_8Yo_4n3dbvjrJUfkHKnchQwEAAQ"
+}
+
+priv fn signature_257() -> str {
+    "Ne_R1OteMgbpgcW-zQXsAMwY4OR4MexwULsZmr9d5PaOIS3RzJoKkD3hfB0195au5MuOyNEpCEinUCqN6JGg4RY7Jxh91ZRzTMwqpRbKZHUyAbCJxvlZG1wJAcnaK4Dt44F0bupAAhqF8OCHzA537CT01o6238Q51lWlSwIhsAUi2jSruAc6Ebs5vmYAY8cFN_u3TaiLhAuyUxg64byrgdLT1GpskgLikwbPXOX45C7kzWpwLLT5ZU6eF_RJFfOYBzjgyHL45UUZZWj1lSr6IFkignNgWAUiTFrhzCfK6dcNrgph_vSzSUQV6y3988JKXiFgx6oBCvX0zdbYglDsxQ"
+}
+
+priv fn check_proof(attestation: str, signed: str, alg: i64) {
+    let .Some(key) = attested_key(web_bytes(attestation), web_fixture()) ?? .None else { assert false; return }
+    assert key.alg == alg && key.credential_id == b64url("key") && key.sign_count == 1
+    let .Some(public) = cose_key(web_bytes(key.public_key_cose)) ?? .None else { assert false; return }
+    let signature = web_bytes(signed)
+    assert valid_signature(public, signed_auth(), signed_client(), signature)
+    signature[0] = signature[0] ^ 1u8
+    assert !valid_signature(public, signed_auth(), signed_client(), signature)
+}
+
+test "WebAuthn none attestation and signed assertions for ES256 EdDSA and RS256" {
+    check_proof(attestation_7(), signature_7(), -7)
+    check_proof(attestation_8(), signature_8(), -8)
+    check_proof(attestation_257(), signature_257(), -257)
+}
+
+test "WebAuthn RP and client data checks reject origin confusion and missing user presence" {
+    let challenge = web_fixture()
+    assert web_rp("Host: auth.example.test:8443\r\nX-Forwarded-Proto: https") == .Some("auth.example.test")
+    assert !web_rp("Host: auth.example.test").is_some()
+    assert web_rp("Host: localhost:8000") == .Some("localhost")
+    assert web_rp("Host: 127.0.0.1:8000") == .Some("127.0.0.1")
+    assert !web_rp("Host: localhost.evil").is_some()
+    assert verify_client(signed_client(), challenge, "webauthn.get")
+    assert !verify_client(signed_client(), challenge, "webauthn.create")
+    assert !verify_client(r#"{"type":"webauthn.get","challenge":"nonce","origin":"https://auth.example.test","crossOrigin":true}"#, challenge, "webauthn.get")
+    challenge.origin = "https://different.example.test"
+    assert !verify_client(signed_client(), challenge, "webauthn.get")
+    challenge = web_fixture()
+    challenge.challenge = "other"
+    assert !verify_client(signed_client(), challenge, "webauthn.get")
+    challenge.rp_id = "other.example.test"
+    assert !(attested_key(web_bytes(attestation_7()), challenge) ?? .None).is_some()
+    let auth = signed_auth()
+    assert !auth_flags(auth, challenge.rp_id, false).is_some()
+    auth[32] = 0u8
+    assert !auth_flags(auth, "auth.example.test", false).is_some()
+    auth[32] = 17u8
+    assert !auth_flags(auth, "auth.example.test", false).is_some()
+    assert !auth_flags(auth[0..36], "auth.example.test", false).is_some()
+    assert !valid_extensions(auth, false)
+}
+
+priv fn assertion_body(handle: str, signature: str) -> str {
+    let client = b64url(signed_client())
+    let auth = b64url(signed_auth())
+    let id = b64url("key")
+    "{\"challenge_id\":\"request\",\"credential_id\":\"$id\",\"response\":{\"userHandle\":\"$handle\",\"clientDataJSON\":\"$client\",\"authenticatorData\":\"$auth\",\"signature\":\"$signature\"}}"
+}
+
+test "WebAuthn consumes failed and successful challenges and audits counter rollback" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("passkey_flow", { dir =>
+            let state = console_fixture()
+            state.users[1].webauthn_handle = "handle"
+            let challenge = web_fixture()
+            challenge.kind = "register"
+            challenge.user_id = 2
+            state.webauthn_challenges.push(challenge.clone())
+            save_state(dir, state)?
+            let headers = "Host: auth.example.test\r\nX-Forwarded-Proto: https\r\n"
+            let member = "${headers}Cookie: bf_session=member"
+            let client = b64url(r#"{"type":"webauthn.create","challenge":"nonce","origin":"https://auth.example.test"}"#)
+            let attestation = attestation_7()
+            let create = "{\"challenge_id\":\"request\",\"name\":\"Laptop\",\"response\":{\"clientDataJSON\":\"$client\",\"attestationObject\":\"$attestation\",\"transports\":[\"internal\"]}}"
+            let result = verify_passkey(dir, member, create, true)?
+            assert result.starts_with("HTTP/1.1 201")
+            assert !result.contains("public_key_cose") && !result.contains("credential_id")
+            assert list_passkeys(dir, member)?.contains("Laptop")
+            assert !list_passkeys(dir, "Cookie: bf_session=admin")?.contains("Laptop")
+            state = load_state(dir)?
+            assert state.webauthn_challenges.is_empty() && state.passkeys.len() == 1
+            assert state.audit_logs[0].action == "passkey.register"
+            state.webauthn_challenges.push(challenge.clone())
+            save_state(dir, state)?
+            assert verify_passkey(dir, member, create, true)?.contains("409 Conflict")
+            let body = assertion_body("handle", signature_7())
+            assert verify_passkey(dir, headers, body, false)?.contains("400 Bad Request")
+            state.webauthn_challenges[0] = web_fixture()
+            save_state(dir, state)?
+            assert verify_passkey(dir, headers, assertion_body("wrong", signature_7()), false)?.contains("401 Unauthorized")
+            assert load_state(dir)?.webauthn_challenges.is_empty()
+            save_state(dir, state)?
+            assert verify_passkey(dir, headers, assertion_body("handle", "AA"), false)?.contains("401 Unauthorized")
+            assert load_state(dir)?.webauthn_challenges.is_empty()
+            state.users[1].disabled = true
+            save_state(dir, state)?
+            assert verify_passkey(dir, headers, body, false)?.contains("401 Unauthorized")
+            state.users[1].disabled = false
+            state.webauthn_challenges[0].scoped = true
+            state.webauthn_challenges[0].user_id = 1
+            save_state(dir, state)?
+            assert verify_passkey(dir, headers, body, false)?.contains("401 Unauthorized")
+            state.webauthn_challenges[0] = web_fixture()
+            save_state(dir, state)?
+            let ok = verify_passkey(dir, headers, body, false)?
+            assert ok.starts_with("HTTP/1.1 200") && ok.contains("Max-Age=86400; Secure")
+            assert verify_passkey(dir, headers, body, false)?.contains("400 Bad Request")
+            state = load_state(dir)?
+            assert state.sessions.len() == 3 && state.passkeys[0].sign_count == 5
+            assert state.passkeys[0].last_used_at > 0 && state.audit_logs[1].action == "auth.passkey_login"
+            state.passkeys[0].sign_count = 6
+            state.webauthn_challenges.push(web_fixture())
+            save_state(dir, state)?
+            assert verify_passkey(dir, headers, body, false)?.contains("401 Unauthorized")
+            state = load_state(dir)?
+            assert state.passkeys[0].sign_count == 6 && state.sessions.len() == 3
+            assert state.audit_logs[2].action == "passkey.counter_warning"
+            let expired = web_fixture()
+            expired.expires_at = 1
+            state.webauthn_challenges.push(expired)
+            save_state(dir, state)?
+            assert verify_passkey(dir, headers, body, false)?.contains("400 Bad Request")
+            assert load_state(dir)?.webauthn_challenges.is_empty()
+            let id = state.passkeys[0].id
+            let admin = "Cookie: bf_session=admin"
+            assert edit_passkey(dir, admin, id, false, r#"{"name":"Other"}"#)?.contains("403 Forbidden")
+            assert edit_passkey(dir, member, id, false, r#"{"name":"Other"}"#)?.contains("Other")
+            assert edit_passkey(dir, admin, id, true, "")?.contains("200 OK")
+            assert load_state(dir)?.passkeys.is_empty()
+        })?
+    }
+}

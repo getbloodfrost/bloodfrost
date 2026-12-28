@@ -411,6 +411,10 @@ priv fn handle_client_stateful(
         std.sys.Net.send(client, models_response(configured_model_aliases(cfg)))?
         return
     }
+    if (path == "/api/providers/health" || path == "/api/playground/chat") && !csrf_allowed(method, header) {
+        std.sys.Net.send(client, csrf_rejected())?
+        return
+    }
     if PluginHost.is_active() && !is_reserved_oss_route(path) {
         if PluginHost.custom_routes(CustomRouteRequest {
             method: method.clone(),

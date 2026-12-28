@@ -10,11 +10,11 @@ export interface User {
 export interface AuthStatus {
   bootstrapped: boolean;
   signup_enabled: boolean;
+  passkeys_enabled: boolean;
 }
 
 export interface LoginResponse {
-  token: string;
-  user?: User;
+  user: User;
 }
 
 export interface TeamMember {

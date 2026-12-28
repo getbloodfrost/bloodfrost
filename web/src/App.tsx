@@ -22,7 +22,7 @@ const queryClient = new QueryClient({
 });
 
 function AppGate() {
-  const { booting, bootError, retryBoot, resetSessionUI, user } = useAuth();
+  const { booting, bootError, retryBoot, resetSessionUI, user, inviteToken } = useAuth();
 
   if (booting) {
     return (
@@ -45,7 +45,7 @@ function AppGate() {
       </div>
     );
   }
-  if (!user) return <AuthPage />;
+  if (inviteToken || !user) return <AuthPage />;
   // The key remounts every page, so no form or filter state crosses accounts.
   return <RouterProvider key={user.id} router={router} />;
 }

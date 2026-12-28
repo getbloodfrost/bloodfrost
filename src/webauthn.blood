@@ -1,0 +1,171 @@
+namespace mini_proxy
+
+priv fn b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn web_bytes(value: str) -> Vec<u8> {
+    let bytes = std.enc.base64_decode_vec(value, .UrlNoPad) ?? return []
+    if b64url(bytes) != value { return [] }
+    bytes
+}
+
+priv fn web_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(field) = node.get(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn web_rp(headers: str) -> Option<str> {
+    let authority = std.text.ascii_lower_str(request_header(headers, "host"))
+    let .Some((host, _)) = parse_authority(authority, 443, false) else { return .None }
+    if host.len() > 253 || authority.starts_with("[") { return .None }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .None }
+    }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' { return .None }
+    }
+    if !secure_request(headers) && host != "localhost" && host != "127.0.0.1" { return .None }
+    .Some(host)
+}
+
+priv fn verify_client(raw: [u8], challenge: WebAuthnChallenge, expected: str) -> bool {
+    let doc = std.json.Doc.parse_bytes(raw) ?? return false
+    let node = doc.root()
+    if node.get("crossOrigin") is .Some(cross) {
+        if cross.as_bool() ?? true { return false }
+    }
+    web_field(node, "type") == expected && web_field(node, "origin") == challenge.origin
+        && std.crypto.ct_eq(web_field(node, "challenge"), challenge.challenge)
+}
+
+@derive(Copy)
+priv struct AuthFlags {
+    count: u64,
+    eligible: bool,
+    backed_up: bool,
+    extensions: bool,
+}
+
+priv fn auth_flags(data: [u8], rp: str, register: bool) -> Option<AuthFlags> {
+    if data.len() < 37 || !std.crypto.ct_eq(data[0..32], std.crypto.sha256(rp)) { return .None }
+    let flags = data[32]
+    if (flags & 1u8) == 0 || ((flags & 64u8) != 0) != register { return .None }
+    let eligible = (flags & 8u8) != 0
+    let backed_up = (flags & 16u8) != 0
+    if backed_up && !eligible { return .None }
+    .Some(AuthFlags {
+        count: std.bytes.load_u32_be(data, 33).to_u64(), eligible: eligible,
+        backed_up: backed_up, extensions: (flags & 128u8) != 0,
+    })
+}
+
+priv fn valid_extensions(data: [u8], present: bool) -> bool {
+    if !present { return data.len() == 0 }
+    let doc = cbor.Doc.parse(data) ?? return false
+    doc.kind(doc.root()) is .Map && doc.consumed_bytes() == data.len()
+}
+
+priv struct CoseKey {
+    alg: i64,
+    point: Vec<u8> = [],
+    exponent: Vec<u8> = [],
+}
+
+// COSE labels -1 and -2 have different types for RSA and EC keys.
+// Decode by label, independent of CBOR field order, and reject duplicates.
+priv fn cose_key(data: [u8]) -> Option<CoseKey> fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    let .Some(size) = d.map(data)? else { return .None }
+    if size < 4 || size > 5 { return .None }
+    let seen: Vec<i64> = []
+    let kty = 0i64
+    let alg = 0i64
+    let curve = 0i64
+    let n: Vec<u8> = []
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    for _ in 0..size {
+        let label = d.i64(data)?
+        if seen.contains(label) { return .None }
+        seen.push(label)
+        if label == 1 { kty = d.i64(data)? }
+        else if label == 3 { alg = d.i64(data)? }
+        else if label == -1 {
+            if d.peek_kind(data)? is .Bytes { n = d.bytes(data)? }
+            else { curve = d.i64(data)? }
+        } else if label == -2 { x = d.bytes(data)? }
+        else if label == -3 { y = d.bytes(data)? }
+        else { return .None }
+    }
+    d.expect_end()?
+    if kty == 2 && alg == -7 && curve == 1 && x.len() == 32 && y.len() == 32 {
+        let point = std.bytes.Bytes.new()
+        point.push_byte(4u8)
+        point.push_bytes(x)
+        point.push_bytes(y)
+        if !tls.ec_point_valid(.P256, point) { return .None }
+        return .Some(CoseKey { alg: alg, point: point.into_vec() })
+    }
+    if size == 4 && kty == 1 && alg == -8 && curve == 6 && x.len() == 32 {
+        return .Some(CoseKey { alg: alg, point: x })
+    }
+    if size == 4 && kty == 3 && alg == -257 && n.len() >= 256 && n.len() <= 512 && tls.rsa_key_ok(n, x) {
+        return .Some(CoseKey { alg: alg, point: n, exponent: x })
+    }
+    .None
+}
+
+priv fn valid_signature(key: CoseKey, auth: [u8], client: [u8], signature: [u8]) -> bool {
+    let message = std.bytes.Bytes.new()
+    message.push_bytes(auth)
+    message.push_bytes(std.crypto.sha256(client))
+    if key.alg == -8 && key.point.len() == 32 {
+        let public = [0u8; 32]
+        for i in 0..32 { public[i] = key.point[i] }
+        return std.crypto.ed25519_verify_bytes(public, message, signature) is .Valid
+    }
+    let digest = std.crypto.sha256(message)
+    if key.alg == -7 {
+        // Blood's TLS verifier takes the DER ECDSA-Sig-Value directly.
+        tls.ecdsa_verify(.P256, key.point, digest, signature) catch { tls.BadSignature { .. } => return false }
+    } else if key.alg == -257 {
+        tls.rsa_pkcs1_verify(key.point, key.exponent, .Sha256, digest, signature) catch { tls.BadSignature { .. } => return false }
+    } else { return false }
+    true
+}
+
+priv fn attested_key(raw: [u8], challenge: WebAuthnChallenge) -> Option<PasskeyCredential> fails { cbor.Error } {
+    let d = cbor.Decoder.standard(raw)?
+    let .Some(size) = d.map(raw)? else { return .None }
+    if size != 3 { return .None }
+    let fmt = ""
+    let data: Vec<u8> = []
+    let empty_statement = false
+    for _ in 0..size {
+        let label = d.text(raw)?
+        if label == "fmt" { fmt = d.text(raw)? }
+        else if label == "authData" { data = d.bytes(raw)? }
+        else if label == "attStmt" { empty_statement = d.map(raw)? == .Some(0) }
+        else { return .None }
+    }
+    d.expect_end()?
+    if fmt != "none" || !empty_statement || data.len() < 55 { return .None }
+    let .Some(flags) = auth_flags(data, challenge.rp_id, true) else { return .None }
+    // Skip the 16-byte AAGUID. The ID length is an unsigned big-endian word.
+    let length = std.bytes.load_u16_be(data, 53).to_u64()
+    let start = 55u64 + length
+    if length == 0 || length > 1023 || start >= data.len() { return .None }
+    let tail = data[start..]
+    let decoder = cbor.Decoder.standard(tail)?
+    decoder.skip(tail)?
+    let end = decoder.at()
+    if !valid_extensions(tail[end..], flags.extensions) { return .None }
+    let .Some(key) = cose_key(tail[0..end])? else { return .None }
+    .Some(PasskeyCredential {
+        id: 0, user_id: challenge.user_id, credential_id: b64url(data[55..start]),
+        public_key_cose: b64url(tail[0..end]), alg: key.alg, sign_count: flags.count,
+        rp_id: challenge.rp_id.clone(), backup_eligible: flags.eligible, backed_up: flags.backed_up,
+    })
+}

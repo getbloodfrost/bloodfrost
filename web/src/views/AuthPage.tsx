@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type JSX, type ReactNode } from "react";
-import { ArrowLeft, Loader2, Moon, Sun } from "lucide-react";
+import { ArrowLeft, Fingerprint, Loader2, Moon, Sun } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 import { RoleBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -9,11 +9,12 @@ import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { ApiError, api, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { signInWithPasskey } from "@/lib/passkeys";
 import { useInviteLookup } from "@/lib/queries";
 import { formatExpiry, passwordStrength } from "@/lib/utils";
 import type { LoginResponse, PublicInviteInfo, User } from "@/types";
 
-type CompleteSession = (token: string, user?: User) => Promise<void>;
+type CompleteSession = (user: User) => Promise<void>;
 type AuthMode = "signin" | "signup";
 
 const strengthColors = {
@@ -125,7 +126,7 @@ function useSessionForm(onComplete: CompleteSession, success = "") {
     setBusy(true);
     try {
       const response = await request();
-      await onComplete(response.token, response.user);
+      await onComplete(response.user);
       if (success) toast(success, "success");
     } catch (err) {
       setError(authErrorMessage(err));
@@ -195,8 +196,7 @@ function BootstrapCard({ onComplete }: { onComplete: CompleteSession }): JSX.Ele
         onSubmit={(event) =>
           void submit(event, newPasswordProblem(password, confirmation), async () => {
             const credentials = { email: email.trim(), password };
-            await post<unknown>("/api/auth/bootstrap", credentials);
-            return post<LoginResponse>("/api/auth/login", credentials);
+            return post<LoginResponse>("/api/auth/bootstrap", credentials);
           })
         }
       >
@@ -211,6 +211,7 @@ function BootstrapCard({ onComplete }: { onComplete: CompleteSession }): JSX.Ele
 }
 
 function StandardCard({ signupEnabled, onComplete }: { signupEnabled: boolean; onComplete: CompleteSession }): JSX.Element {
+  const { authStatus } = useAuth();
   const [mode, setMode] = useState<AuthMode>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -244,6 +245,12 @@ function StandardCard({ signupEnabled, onComplete }: { signupEnabled: boolean; o
         label={signup ? "Create account" : "Sign in"}
         busyLabel={signup ? "Creating account…" : "Signing in…"}
       />
+      {!signup && authStatus.passkeys_enabled ? (
+        <Button className="w-full" disabled={busy} onClick={(event) => void submit(event, "", () => signInWithPasskey(email.trim()))}>
+          <Fingerprint aria-hidden="true" />
+          Sign in with Passkey
+        </Button>
+      ) : null}
     </form>
   );
 

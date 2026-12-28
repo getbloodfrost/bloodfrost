@@ -2,8 +2,9 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { Dialog } from "@base-ui/react/dialog";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouterState } from "@tanstack/react-router";
-import { ChevronsLeft, ChevronsRight, Lock, LogOut, Menu, Moon, RefreshCw, Search, Sun, X } from "lucide-react";
+import { ChevronsLeft, ChevronsRight, Fingerprint, Lock, LogOut, Menu, Moon, RefreshCw, Search, Sun, X } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
+import { PasskeysDialog } from "@/components/PasskeysDialog";
 import { CommandPalette } from "@/components/CommandPalette";
 import { RoleBadge } from "@/components/ui/badge";
 import { Button, buttonClass } from "@/components/ui/button";
@@ -126,6 +127,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [rail, setRail] = useState(() => readLocal(SIDEBAR_KEY) === "rail");
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [passkeysOpen, setPasskeysOpen] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const main = useRef<HTMLElement>(null);
@@ -270,13 +272,14 @@ export function AppShell({ children }: { children: ReactNode }) {
               </div>
             }
             actions={[
+              { label: "Passkeys", icon: <Fingerprint aria-hidden="true" />, onSelect: () => setPasskeysOpen(true) },
               { label: "Change password", icon: <Lock aria-hidden="true" />, onSelect: () => setPasswordOpen(true) },
               {
                 label: "Sign out",
                 icon: <LogOut aria-hidden="true" />,
                 onSelect: () => {
                   signOut().catch(() =>
-                    toast("Signed out here, but the server could not be told. The session ends within 24 hours.", "error"),
+                    toast("Could not sign out. Check your connection and try again.", "error"),
                   );
                 },
               },
@@ -289,6 +292,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
 
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+      {passkeysOpen && <PasskeysDialog onOpenChange={setPasskeysOpen} />}
       <ChangePasswordDialog open={passwordOpen} onOpenChange={setPasswordOpen} />
     </div>
   );

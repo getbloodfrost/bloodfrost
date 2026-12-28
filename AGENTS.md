@@ -40,6 +40,8 @@ TERM=dumb blood build --release -o /tmp/bloodfrost
 2. **Auth, RBAC & Persistence:**
    - Hash passwords with salted Argon2id (`std.crypto.argon2id`) and verify secrets in constant time.
    - Enforce 24-hour session TTL (`expires_at`), strict team isolation, and admin-only access for user management and audit logs.
+   - Keep browser sessions in the host-only HttpOnly SameSite=Lax cookie. Set Secure for HTTPS and enforce same-origin CSRF checks on mutations, including Playground and provider health. Never persist session tokens in browser storage or accept virtual keys from cookies.
+   - Scope WebAuthn to the request host and exact origin. Consume five-minute challenges under the state lock even on failed proof verification. Use Blood's CBOR and built-in cryptographic verifiers.
    - Prefix newly issued virtual keys with `bfrost_` for proxy coexistence; verification remains prefix-agnostic so existing keys continue to authenticate.
    - Persist state atomically with file locks and `fsync` durability under `--state DIR`.
 3. **Embedded Admin Console (`web/` → `src/admin_ui.blood`):**

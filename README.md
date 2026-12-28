@@ -19,7 +19,7 @@
 
 - **OpenAI-Compatible Streaming Proxy** — `POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /v1/models`, `GET /health` with incremental SSE streaming, exact HTTP/1.1 framing, 16 MiB request body limit, and prompt disconnect cleanup.
 - **Multi-Upstream Failover & Alias Rewriting** — Configure ordered upstream targets via `--config config.json` (or `--upstream` + `--models local/mistral=mistral-5-nano`) with transparent failover on connect failure / `502`/`503`/`504`, plus `GET /api/providers`.
-- **Accounts, Teams & Strict RBAC** — Persistent file-locked state (`--state DIR`), salted Argon2id password hashing, constant-time secret verification, 24h session TTL, self-service password change, admin user disable/enable, team-scoped keys and logs, and admin-only audit logs.
+- **Accounts, Teams & Strict RBAC** — Persistent file-locked state (`--state DIR`), salted Argon2id password hashing, constant-time secret verification, 24h HttpOnly cookie sessions, passwordless WebAuthn passkeys, self-service password change, admin user disable/enable, team-scoped keys and logs, and admin-only audit logs.
 - **Virtual Keys, Token Accounting & Rate Limits** — `bfrost_`-prefixed keys with instant key rotation, revocation, per-team model allowlists, live JSON + SSE token accounting, and `max_requests` / `max_tokens` / `rpm_limit` (`429 Too Many Requests`) enforcement.
 - **Embedded Admin Console** — Self-contained dark-mode console at `GET /admin` covering Overview, Providers & Routing, Virtual Keys, Teams & Models, Users, Usage & Budgets, Request Logs, Audit Logs, and Account Password management with zero external CDN requests.
 - **Apache-2.0 Open-Core** — Independently engineered clean-room open-source gateway in Blood with zero external runtime dependencies.
@@ -91,6 +91,7 @@ See the [Console v2 API guide](docs/console-v2-api.md) for permissions, paginati
 |---|---|
 | Gateway | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /mcp`, `GET /api/providers`, `POST /api/providers/health` |
 | Auth | `GET /api/auth/status`, `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password` |
+| Passkeys | `POST /api/auth/passkey/{register,login}/{options,verify}`, `GET /api/auth/passkeys`, `PATCH/DELETE /api/auth/passkeys/{id}` |
 | Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `POST/GET /api/teams`, `PUT/PATCH /api/teams/{id}`, `POST /api/teams/{id}/members`, `DELETE /api/teams/{id}/members/{user_id}`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `PATCH/DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/logs/{id}`, `GET /api/governance/timeseries`, `GET /api/governance/audit-logs` |
 | Console | `GET /admin`, `GET /`, `POST /api/playground/chat` |
 

@@ -201,7 +201,7 @@
         "summary": "List configured upstreams and routes",
         "description": "Stateful deployments require an authenticated console session; the stateless endpoint is public.",
         "operationId": "getProviders",
-        "security": [{"sessionAuth": []}, {}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}, {}],
         "responses": {
           "200": {
             "description": "Configured providers and model routes",
@@ -212,6 +212,160 @@
             }
           },
           "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/auth/status": {
+      "get": {
+        "tags": ["Authentication"],
+        "summary": "Check account setup and available sign-in methods",
+        "operationId": "getAuthStatus",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public authentication settings",
+            "content": {"application/json": {"schema": {
+              "type": "object",
+              "required": ["bootstrapped", "signup_enabled", "passkeys_enabled"],
+              "properties": {
+                "bootstrapped": {"type": "boolean"},
+                "signup_enabled": {"type": "boolean"},
+                "passkeys_enabled": {"type": "boolean"}
+              }
+            }}}
+          }
+        }
+      }
+    },
+    "/api/auth/passkey/register/options": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Start registration for the current account",
+        "operationId": "startPasskeyRegistration",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "responses": {
+          "200": {
+            "description": "PublicKeyCredentialCreationOptions with a single-use challenge ID",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyOptions"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "429": {"$ref": "#/components/responses/RateLimit"}
+        }
+      }
+    },
+    "/api/auth/passkey/register/verify": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Complete passkey registration",
+        "operationId": "verifyPasskeyRegistration",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyRegistration"}}}
+        },
+        "responses": {
+          "201": {
+            "description": "Registered passkey metadata",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Passkey"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "409": {"$ref": "#/components/responses/Conflict"}
+        }
+      }
+    },
+    "/api/auth/passkey/login/options": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Start discoverable or email-scoped passkey sign-in",
+        "operationId": "startPasskeyLogin",
+        "security": [],
+        "requestBody": {
+          "content": {"application/json": {"schema": {"type": "object", "properties": {"email": {"type": "string"}}}}}
+        },
+        "responses": {
+          "200": {
+            "description": "PublicKeyCredentialRequestOptions with a single-use challenge ID",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyOptions"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "429": {"$ref": "#/components/responses/RateLimit"}
+        }
+      }
+    },
+    "/api/auth/passkey/login/verify": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Verify a passkey assertion and start a console session",
+        "operationId": "verifyPasskeyLogin",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasskeyAssertion"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Session started",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginResponse"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/auth/passkeys": {
+      "get": {
+        "tags": ["Authentication"],
+        "summary": "List the current account's passkeys",
+        "operationId": "listPasskeys",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "responses": {
+          "200": {
+            "description": "Passkey metadata",
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Passkey"}}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/auth/passkeys/{id}": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
+      "patch": {
+        "tags": ["Authentication"],
+        "summary": "Rename an owned passkey",
+        "operationId": "renamePasskey",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {
+            "type": "object", "required": ["name"], "properties": {"name": {"type": "string", "minLength": 1}}
+          }}}
+        },
+        "responses": {
+          "200": {
+            "description": "Updated passkey metadata",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Passkey"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "tags": ["Authentication"],
+        "summary": "Delete a passkey as owner or global administrator",
+        "operationId": "deletePasskey",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "responses": {
+          "200": {
+            "description": "Passkey deleted",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ok"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
         }
       }
     },
@@ -231,10 +385,10 @@
         },
         "responses": {
           "201": {
-            "description": "Administrator created",
+            "description": "Administrator created and session started",
             "content": {
               "application/json": {
-                "schema": {"$ref": "#/components/schemas/User"}
+                "schema": {"allOf": [{"$ref": "#/components/schemas/User"}, {"$ref": "#/components/schemas/LoginResponse"}]}
               }
             }
           },
@@ -277,7 +431,7 @@
         "tags": ["Authentication"],
         "summary": "End the current console session",
         "operationId": "logout",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
           "200": {
             "description": "Session ended",
@@ -296,7 +450,7 @@
         "tags": ["Authentication"],
         "summary": "Return the current console user",
         "operationId": "getCurrentUser",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
           "200": {
             "description": "Authenticated user",
@@ -315,7 +469,7 @@
         "tags": ["Authentication"],
         "summary": "Change the current user's password",
         "operationId": "changePassword",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "requestBody": {
           "required": true,
           "content": {
@@ -344,7 +498,7 @@
         "summary": "List users",
         "description": "Administrator only.",
         "operationId": "listUsers",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
           "200": {
             "description": "Users",
@@ -363,7 +517,7 @@
         "summary": "Create a user",
         "description": "Administrator only.",
         "operationId": "createUser",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "requestBody": {
           "required": true,
           "content": {
@@ -394,7 +548,7 @@
         "summary": "Enable or disable a user",
         "description": "Administrator only.",
         "operationId": "setUserStatus",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
         "requestBody": {
           "required": true,
@@ -419,7 +573,7 @@
         "summary": "List visible teams",
         "description": "Administrators see all teams; members see teams to which they belong.",
         "operationId": "listTeams",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
           "200": {
             "description": "Visible teams",
@@ -437,7 +591,7 @@
         "summary": "Create a team",
         "description": "Administrator only.",
         "operationId": "createTeam",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "requestBody": {
           "required": true,
           "content": {
@@ -467,7 +621,7 @@
         "summary": "Add or update a team member",
         "description": "Administrator only. An existing membership is updated; a new membership returns 201.",
         "operationId": "addTeamMember",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "parameters": [
           {
             "name": "id",
@@ -514,7 +668,7 @@
         "summary": "List visible virtual keys",
         "description": "Global administrators see all records. Team administrators see team records. Members see their own keys while on the team.",
         "operationId": "listVirtualKeys",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
           "200": {
             "description": "Visible virtual keys",
@@ -528,7 +682,7 @@
         "summary": "Create a virtual key",
         "description": "Administrators and members of the specified team may create a key. The secret is returned once.",
         "operationId": "createVirtualKey",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "requestBody": {
           "required": true,
           "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VirtualKeyInput"}}}
@@ -551,7 +705,7 @@
         "summary": "Rotate a virtual key secret",
         "description": "Owners and team or global administrators may rotate active keys. Revoked keys return 409 key_revoked.",
         "operationId": "rotateVirtualKey",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
         "responses": {
           "200": {
@@ -571,7 +725,7 @@
         "summary": "Revoke a virtual key",
         "description": "Owners and team or global administrators may revoke keys.",
         "operationId": "revokeVirtualKey",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
         "responses": {
           "200": {
@@ -587,7 +741,7 @@
         "tags": ["Virtual keys"],
         "summary": "Edit key name or policy",
         "operationId": "updateVirtualKey",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
         "requestBody": {
           "required": true,
@@ -612,7 +766,7 @@
         "summary": "List key usage and budgets",
         "description": "Global administrators see all records. Team administrators see team records. Members see their own keys while on the team.",
         "operationId": "listUsage",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
           "200": {
             "description": "Visible key usage records",
@@ -628,7 +782,7 @@
         "summary": "List request logs",
         "description": "Global administrators see all records. Team administrators see team records. Members see their own keys while on the team. Newest first by timestamp and id. Bare requests return the logs field. Any query selects a cursor page.",
         "operationId": "listRequestLogs",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
           "200": {
             "description": "Visible request logs",
@@ -662,7 +816,7 @@
         "summary": "List audit logs",
         "description": "Administrator only. Newest first by timestamp and id. Bare requests return the logs field. Any query selects a cursor page.",
         "operationId": "listAuditLogs",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
           "200": {
             "description": "Audit log entries",
@@ -694,7 +848,7 @@
         "tags": ["Management"],
         "summary": "Probe configured upstreams as a global administrator",
         "operationId": "checkProviders",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "requestBody": {
           "required": true,
           "content": {
@@ -724,7 +878,7 @@
         "tags": ["Console"],
         "summary": "Run chat with an owned key or an administrator-accessible ownerless key",
         "operationId": "playgroundChat",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "requestBody": {
           "required": true,
           "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlaygroundRequest"}}}
@@ -750,7 +904,7 @@
         "tags": ["Governance"],
         "summary": "Get a visible request log",
         "operationId": "getRequestLog",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
         "responses": {
           "200": {
@@ -767,7 +921,7 @@
         "tags": ["Governance"],
         "summary": "Aggregate visible retained requests",
         "operationId": "getUsageTimeSeries",
-        "security": [{"sessionAuth": []}],
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "parameters": [
           {
             "name": "window",
@@ -832,6 +986,12 @@
         "scheme": "bearer",
         "bearerFormat": "virtual key",
         "description": "Virtual key issued by Bloodfrost. Required for gateway and MCP requests when --state is configured."
+      },
+      "sessionCookie": {
+        "type": "apiKey",
+        "name": "bf_session",
+        "in": "cookie",
+        "description": "24-hour HttpOnly console session. Mutations require same-origin browser metadata and X-Bloodfrost-CSRF: 1 or application/json."
       },
       "sessionAuth": {
         "type": "http",
@@ -1096,10 +1256,70 @@
           "role": {"type": "string", "enum": ["admin", "member"]}
         }
       },
+      "Passkey": {
+        "type": "object",
+        "required": ["id", "name", "rp_id", "alg", "backed_up", "transports", "created_at", "last_used_at"],
+        "properties": {
+          "id": {"type": "integer"},
+          "name": {"type": "string"},
+          "rp_id": {"type": "string"},
+          "alg": {"type": "integer", "enum": [-7, -8, -257]},
+          "backed_up": {"type": "boolean"},
+          "transports": {"type": "array", "items": {"type": "string"}},
+          "created_at": {"type": "integer"},
+          "last_used_at": {"type": "integer"}
+        }
+      },
+      "PasskeyOptions": {
+        "type": "object",
+        "description": "WebAuthn options with unpadded base64url binary fields. Discard challenge_id before calling the browser API and submit it with the proof.",
+        "required": ["challenge_id", "challenge", "timeout"],
+        "properties": {
+          "challenge_id": {"type": "string"},
+          "challenge": {"type": "string"},
+          "timeout": {"type": "integer"}
+        }
+      },
+      "PasskeyRegistration": {
+        "type": "object",
+        "required": ["challenge_id", "response"],
+        "properties": {
+          "challenge_id": {"type": "string"},
+          "name": {"type": "string"},
+          "response": {
+            "type": "object",
+            "required": ["clientDataJSON", "attestationObject"],
+            "properties": {
+              "clientDataJSON": {"type": "string"},
+              "attestationObject": {"type": "string"},
+              "transports": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        }
+      },
+      "PasskeyAssertion": {
+        "type": "object",
+        "required": ["challenge_id", "credential_id", "response"],
+        "properties": {
+          "challenge_id": {"type": "string"},
+          "credential_id": {"type": "string"},
+          "response": {
+            "type": "object",
+            "required": ["clientDataJSON", "authenticatorData", "signature"],
+            "properties": {
+              "clientDataJSON": {"type": "string"},
+              "authenticatorData": {"type": "string"},
+              "signature": {"type": "string"},
+              "userHandle": {"type": ["string", "null"], "description": "Required for discoverable login"}
+            }
+          }
+        }
+      },
       "LoginResponse": {
         "type": "object",
-        "required": ["token"],
+        "required": ["token", "user"],
         "properties": {
+          "user": {"$ref": "#/components/schemas/User"},
           "token": {"type": "string", "description": "Console session token"}
         }
       },

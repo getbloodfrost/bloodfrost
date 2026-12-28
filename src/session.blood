@@ -1,0 +1,82 @@
+namespace mini_proxy
+
+// A repeated security header must never silently select a more permissive value.
+priv fn request_header(headers: str, name: str) -> str {
+    let value = ""
+    for line in headers.split("\n") {
+        let .Ok(pair) = try line.split_once(":") else { continue }
+        if !std.text.eq_ignore_ascii_case(pair.before.trim(), name) { continue }
+        if !value.is_empty() || pair.after.trim().is_empty() { return "<invalid>" }
+        value = pair.after.trim()
+    }
+    value
+}
+
+priv fn secure_request(headers: str) -> bool {
+    // The inbound listener speaks HTTP. TLS terminates at the reverse proxy.
+    std.text.eq_ignore_ascii_case(request_header(headers, "x-forwarded-proto"), "https")
+}
+
+priv fn request_origin(headers: str) -> str {
+    let host = std.text.ascii_lower_str(request_header(headers, "host"))
+    if host.is_empty() || host == "<invalid>" { return "" }
+    if secure_request(headers) { "https://$host" } else { "http://$host" }
+}
+
+priv fn cookie_session(headers: str) -> Option<str> {
+    for pair in request_header(headers, "cookie").split(";") {
+        let .Ok(field) = try pair.trim().split_once("=") else { continue }
+        if field.before == "bf_session" && !field.after.is_empty() && !field.after.starts_with("bfrost_") {
+            return .Some(field.after.clone())
+        }
+    }
+    .None
+}
+
+// Only human-session lookups use this. Proxy and plugin keys remain header-only.
+priv fn session_credential(headers: str) -> str {
+    if extract_bearer(headers) is .Some(token) { return token }
+    cookie_session(headers) ?? ""
+}
+
+priv fn csrf_allowed(method: str, headers: str) -> bool {
+    if method == "GET" || extract_bearer(headers).is_some() { return true }
+    let origin = request_header(headers, "origin")
+    let site = request_header(headers, "sec-fetch-site")
+    // Also protect browser login requests before the first cookie exists.
+    if origin.is_empty() && site.is_empty() && !cookie_session(headers).is_some() { return true }
+    if !site.is_empty() && site != "same-origin" && site != "none" { return false }
+    if origin.is_empty() && site.is_empty() { return false }
+    if !origin.is_empty() && origin != request_origin(headers) { return false }
+    let media = request_header(headers, "content-type").split(";")
+    request_header(headers, "x-bloodfrost-csrf") == "1"
+        || std.text.eq_ignore_ascii_case(media[0].trim(), "application/json")
+}
+
+priv fn csrf_rejected() -> str {
+    json_error("403 Forbidden", "csrf_rejected", "same-origin request required")
+}
+
+priv fn cookie_response(status: str, body: str, token: str, secure: bool) -> str {
+    let age = if token.is_empty() { "0" } else { "86400" }
+    let suffix = if secure { "; Secure" } else { "" }
+    let cookie = "bf_session=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=$age$suffix"
+    "HTTP/1.1 $status\r\nSet-Cookie: $cookie\r\nCache-Control: no-store\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+test "cookie CSRF requires independent origin and non-simple request evidence" {
+    let headers = "Host: example.test\r\nCookie: a=b; bf_session=test; c=d\r\nX-Forwarded-Proto: https\r\n"
+    assert session_credential(headers) == "test"
+    assert !extract_gateway_key(headers).is_some()
+    assert session_credential("Cookie: bf_session=bfrost_key") == ""
+    assert !csrf_allowed("POST", headers)
+    assert !csrf_allowed("PATCH", "${headers}Origin: https://example.test")
+    assert !csrf_allowed("POST", "${headers}X-Bloodfrost-CSRF: 1")
+    let browser = "${headers}Content-Type: application/json; charset=utf-8\r\nOrigin: https://example.test\r\n"
+    assert csrf_allowed("POST", browser)
+    assert !csrf_allowed("PUT", "${browser}Sec-Fetch-Site: cross-site")
+    assert !csrf_allowed("PATCH", "${headers}Sec-Fetch-Site: same-origin\r\nOrigin: http://example.test\r\nX-Bloodfrost-CSRF: 1")
+    assert csrf_allowed("DELETE", "${headers}Sec-Fetch-Site: same-origin\r\nX-Bloodfrost-CSRF: 1")
+    assert csrf_allowed("POST", "${headers}Authorization: Bearer cli")
+    assert session_credential("${headers}Authorization: Bearer cli") == "cli"
+}

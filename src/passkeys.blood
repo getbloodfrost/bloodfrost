@@ -1,0 +1,255 @@
+namespace mini_proxy
+
+@derive(std.Json)
+priv struct PasskeyInfo {
+    id: u64,
+    name: str,
+    rp_id: str,
+    alg: i64,
+    backed_up: bool,
+    transports: Vec<str>,
+    created_at: u64,
+    last_used_at: u64,
+}
+
+priv fn passkey_info(key: PasskeyCredential) -> PasskeyInfo {
+    PasskeyInfo {
+        id: key.id, name: key.name.clone(), rp_id: key.rp_id.clone(), alg: key.alg,
+        backed_up: key.backed_up, transports: key.transports.clone(),
+        created_at: key.created_at, last_used_at: key.last_used_at,
+    }
+}
+
+priv fn passkey_error() -> str {
+    json_error("400 Bad Request", "invalid_passkey", "Invalid or expired passkey request. Try again.")
+}
+
+priv fn list_passkeys(dir: str, headers: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
+    let items: Vec<PasskeyInfo> = []
+    for key in state.passkeys {
+        if actor.id == key.user_id { items.push(passkey_info(key)) }
+    }
+    json_response("200 OK", std.json.encode(items))
+}
+
+priv fn edit_passkey(dir: str, headers: str, id: u64, remove: bool, body: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let name = ""
+    if !remove {
+        let doc = std.json.Doc.parse(body)?
+        name = web_field(doc.root(), "name").trim()
+        if name.is_empty() || name.len() > 128 { return passkey_error() }
+    }
+    transact(dir, { mut state =>
+        let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
+        for i in 0..state.passkeys.len() {
+            if state.passkeys[i].id != id { continue }
+            if state.passkeys[i].user_id != actor.id && !(remove && is_admin(actor.role)) { return forbidden() }
+            let result = if remove {
+                state.passkeys.retain({ key => key.id != id })
+                "{\"ok\":true}"
+            } else {
+                state.passkeys[i].name = name.clone()
+                std.json.encode(passkey_info(state.passkeys[i]))
+            }
+            add_audit(mut state, AuditDetails {
+                actor: actor.email.clone(), action: if remove { "passkey.delete" } else { "passkey.rename" },
+                target: decimal(id), detail: "",
+            })
+            return json_response("200 OK", result)
+        }
+        json_error("404 Not Found", "not_found", "Passkey not found")
+    })?
+}
+
+priv fn credential_list(state: GatewayState, user_id: u64, rp: str) -> str {
+    let items = "["
+    for key in state.passkeys {
+        if key.user_id != user_id || key.rp_id != rp { continue }
+        if items.len() > 1 { items.push(",") }
+        let id = std.json.encode(key.credential_id)
+        let transports = std.json.encode(key.transports)
+        items.push("{\"type\":\"public-key\",\"id\":$id,\"transports\":$transports}")
+    }
+    items.push("]")
+    items
+}
+
+priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let .Some(rp) = web_rp(headers) else {
+        return json_error("400 Bad Request", "insecure_origin", "Passkeys require HTTPS or localhost.")
+    }
+    let email = ""
+    if !register && !body.trim().is_empty() {
+        let doc = std.json.Doc.parse(body)?
+        email = web_field(doc.root(), "email").trim()
+    }
+    let nonce = b64url(std.sys.Random.bytes(32)?)
+    let id = random_hex(16)?
+    let handle = if register { b64url(std.sys.Random.bytes(32)?) } else { "" }
+    transact(dir, { mut state =>
+        let now = now_epoch_secs()
+        state.webauthn_challenges.retain({ c => c.expires_at > now })
+        let user_id = 0u64
+        let result = "{\"challenge_id\":\"$id\",\"challenge\":\"$nonce\",\"timeout\":300000"
+        let domain = std.json.encode(rp)
+        if register {
+            let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
+            user_id = actor.id
+            let user_handle = actor.webauthn_handle.clone()
+            if user_handle.is_empty() {
+                user_handle = handle.clone()
+                for i in 0..state.users.len() {
+                    if state.users[i].id == actor.id { state.users[i].webauthn_handle = handle.clone() }
+                }
+            }
+            let label = std.json.encode(actor.email)
+            result.push(",\"rp\":{\"id\":$domain,\"name\":\"Bloodfrost\"}")
+            result.push(",\"user\":{\"id\":\"$user_handle\",\"name\":$label,\"displayName\":$label}")
+            result.push(",\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-257}]")
+            result.push(",\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"userVerification\":\"preferred\"},\"attestation\":\"none\"")
+            result.push(",\"excludeCredentials\":")
+            result.push(credential_list(state, actor.id, rp))
+        } else {
+            result.push(",\"rpId\":$domain,\"userVerification\":\"preferred\"")
+            if !email.is_empty() {
+                for user in state.users {
+                    if user.email == email && !user.disabled { user_id = user.id }
+                }
+                result.push(",\"allowCredentials\":")
+                result.push(credential_list(state, user_id, rp))
+            }
+        }
+        // Bound unauthenticated state growth without evicting live challenges.
+        if state.webauthn_challenges.len() >= 512 {
+            return json_error("429 Too Many Requests", "challenge_limit", "Too many pending requests. Try again later.")
+        }
+        state.webauthn_challenges.push(WebAuthnChallenge {
+            id: id.clone(), challenge: nonce.clone(), user_id: user_id, rp_id: rp.clone(),
+            kind: if register { "register" } else { "authenticate" }, origin: request_origin(headers),
+            expires_at: now + 300u64, scoped: !email.is_empty(),
+        })
+        result.push("}")
+        json_response("200 OK", result)
+    })?
+}
+
+priv fn take_challenge(mut state: GatewayState, id: str, now: u64) -> Option<WebAuthnChallenge> {
+    let found: Option<WebAuthnChallenge> = .None
+    for c in state.webauthn_challenges {
+        if c.expires_at > now && c.id == id { found = .Some(c.clone()) }
+    }
+    state.webauthn_challenges.retain({ c => c.expires_at > now && c.id != id })
+    found
+}
+
+priv fn register_passkey(mut state: GatewayState, challenge: WebAuthnChallenge, node: std.json.DocNode, actor: User) -> str
+    needs { std.sys.Clock } {
+    if challenge.kind != "register" || challenge.user_id != actor.id { return passkey_error() }
+    let .Some(response) = node.get("response") else { return passkey_error() }
+    let client = web_bytes(web_field(response, "clientDataJSON"))
+    if !verify_client(client, challenge, "webauthn.create") { return passkey_error() }
+    let attestation = web_bytes(web_field(response, "attestationObject"))
+    let .Some(key) = attested_key(attestation, challenge) ?? .None else { return passkey_error() }
+    for existing in state.passkeys {
+        if existing.credential_id == key.credential_id {
+            return json_error("409 Conflict", "duplicate_passkey", "This passkey is already registered.")
+        }
+    }
+    let name = web_field(node, "name").trim()
+    if name.len() > 128 { return passkey_error() }
+    key.name = if name.is_empty() { "Passkey" } else { name.clone() }
+    if response.get("transports") is .Some(items) {
+        if !items.is_array() || items.len() > 10 { return passkey_error() }
+        for i in 0..items.len() {
+            let .Some(item) = items.at(i) else { return passkey_error() }
+            let transport = item.as_str() ?? ""
+            if transport.is_empty() || transport.len() > 32 { return passkey_error() }
+            key.transports.push(transport)
+        }
+    }
+    key.created_at = now_epoch_secs()
+    key.id = allocate_id(mut state)
+    add_audit(mut state, AuditDetails {
+        actor: actor.email.clone(), action: "passkey.register", target: decimal(key.id), detail: key.rp_id.clone(),
+    })
+    let result = std.json.encode(passkey_info(key))
+    state.passkeys.push(key)
+    json_response("201 Created", result)
+}
+
+priv struct PasskeyLogin {
+    token: str,
+    secure: bool,
+}
+
+priv fn authenticate_passkey(mut state: GatewayState, challenge: WebAuthnChallenge, node: std.json.DocNode, login: PasskeyLogin) -> str
+    needs { std.sys.Clock } {
+    if challenge.kind != "authenticate" { return unauthorized() }
+    let id = web_field(node, "credential_id")
+    let .Some(response) = node.get("response") else { return unauthorized() }
+    let client = web_bytes(web_field(response, "clientDataJSON"))
+    if !verify_client(client, challenge, "webauthn.get") { return unauthorized() }
+    let auth = web_bytes(web_field(response, "authenticatorData"))
+    let .Some(flags) = auth_flags(auth, challenge.rp_id, false) else { return unauthorized() }
+    if !valid_extensions(auth[37..], flags.extensions) { return unauthorized() }
+    for i in 0..state.passkeys.len() {
+        if state.passkeys[i].credential_id != id { continue }
+        let key = state.passkeys[i].clone()
+        if key.rp_id != challenge.rp_id || flags.eligible != key.backup_eligible { return unauthorized() }
+        if challenge.scoped && challenge.user_id != key.user_id { return unauthorized() }
+        for j in 0..state.users.len() {
+            if state.users[j].id != key.user_id || state.users[j].disabled { continue }
+            let user = state.users[j].clone()
+            let handle = web_field(response, "userHandle")
+            if !challenge.scoped && handle.is_empty() { return unauthorized() }
+            if !handle.is_empty() && handle != user.webauthn_handle { return unauthorized() }
+            if response.get("userHandle") is .Some(value) {
+                if !value.is_null() && handle.is_empty() { return unauthorized() }
+            }
+            let .Some(public) = cose_key(web_bytes(key.public_key_cose)) ?? .None else { return unauthorized() }
+            let signature = web_bytes(web_field(response, "signature"))
+            if public.alg != key.alg || !valid_signature(public, auth, client, signature) { return unauthorized() }
+            if key.sign_count > 0 && flags.count <= key.sign_count {
+                add_audit(mut state, AuditDetails {
+                    actor: user.email.clone(), action: "passkey.counter_warning", target: decimal(key.id), detail: "non-increasing signature counter",
+                })
+                return unauthorized()
+            }
+            let now = now_epoch_secs()
+            state.passkeys[i].sign_count = flags.count
+            state.passkeys[i].backed_up = flags.backed_up
+            state.passkeys[i].last_used_at = now
+            state.sessions.push(Session { token: login.token.clone(), user_id: user.id, expires_at: now + 86400u64 })
+            add_audit(mut state, AuditDetails {
+                actor: user.email.clone(), action: "auth.passkey_login", target: decimal(key.id), detail: key.rp_id.clone(),
+            })
+            return cookie_response("200 OK", session_response_json(login.token, user), login.token, login.secure)
+        }
+    }
+    unauthorized()
+}
+
+priv fn verify_passkey(dir: str, headers: str, body: str, register: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let doc = std.json.Doc.parse(body)?
+    let id = web_field(doc.root(), "challenge_id")
+    let token = if register { "" } else { random_hex(24)? }
+    transact(dir, { mut state =>
+        // Errors returned below still commit consumption, including malformed proofs.
+        let .Some(challenge) = take_challenge(mut state, id, now_epoch_secs()) else { return passkey_error() }
+        if challenge.origin != request_origin(headers) || web_rp(headers) != .Some(challenge.rp_id.clone()) {
+            return passkey_error()
+        }
+        if register {
+            let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
+            register_passkey(mut state, challenge, doc.root(), actor)
+        } else {
+            authenticate_passkey(mut state, challenge, doc.root(), PasskeyLogin { token: token.clone(), secure: secure_request(headers) })
+        }
+    })?
+}

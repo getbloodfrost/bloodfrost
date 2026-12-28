@@ -563,12 +563,12 @@ def test_invitations_and_signup_flow(binary: Path) -> None:
 
                 # 2. Auth status before and after bootstrap; signup disabled by default
                 cs0, _, st0 = http_json(port, "GET", "/api/auth/status")
-                expect(cs0 == 200 and st0 == {"bootstrapped": False, "signup_enabled": False}, f"unexpected pre-bootstrap status: {cs0} {st0!r}")
+                expect(cs0 == 200 and st0 == {"bootstrapped": False, "signup_enabled": False, "passkeys_enabled": True}, f"unexpected pre-bootstrap status: {cs0} {st0!r}")
                 expect(http_json(port, "POST", "/api/auth/signup", {"email": "self@local", "password": "password123"})[0] == 403, "signup should be 403 when disabled")
 
                 expect(http_json(port, "POST", "/api/auth/bootstrap", {"email": "admin@local", "password": "admin-password-1"})[0] == 201, "bootstrap failed")
                 cs1, _, st1 = http_json(port, "GET", "/api/auth/status")
-                expect(cs1 == 200 and st1 == {"bootstrapped": True, "signup_enabled": False}, f"unexpected post-bootstrap status: {cs1} {st1!r}")
+                expect(cs1 == 200 and st1 == {"bootstrapped": True, "signup_enabled": False, "passkeys_enabled": True}, f"unexpected post-bootstrap status: {cs1} {st1!r}")
                 _, _, admin_login = http_json(port, "POST", "/api/auth/login", {"email": "admin@local", "password": "admin-password-1"})
                 ah = {"Authorization": f"Bearer {admin_login['token']}"}
 
@@ -676,7 +676,7 @@ def test_invitations_and_signup_flow(binary: Path) -> None:
                 http_json(port2, "POST", "/api/teams", {"name": "community", "allowed_models": ["chat-mini"]}, oh)
 
                 cs2, _, st2 = http_json(port2, "GET", "/api/auth/status")
-                expect(cs2 == 200 and st2 == {"bootstrapped": True, "signup_enabled": True}, f"signup status mismatch: {cs2} {st2!r}")
+                expect(cs2 == 200 and st2 == {"bootstrapped": True, "signup_enabled": True, "passkeys_enabled": True}, f"signup status mismatch: {cs2} {st2!r}")
 
                 csign, _, signed = http_json(port2, "POST", "/api/auth/signup", {"email": "newcomer@local", "password": "newcomer-pass-1"})
                 expect(csign == 201 and signed.get("token") and signed.get("user", {}).get("role") == "member", f"signup failed: {csign} {signed!r}")
@@ -708,7 +708,14 @@ def test_console_v2(binary: Path) -> None:
                 return result
 
             creds = {"email": "owner@local", "password": "test-password-1"}
-            admin = api("POST", "/api/auth/bootstrap", creds, status=201)
+            code, headers, admin = http_json(port, "POST", "/api/auth/bootstrap", creds)
+            expect(code == 201 and "HttpOnly; SameSite=Lax; Max-Age=86400" in headers.get("set-cookie", ""), "missing bootstrap cookie")
+            cookie = {"Cookie": headers["set-cookie"].split(";")[0]}
+            expect(api("GET", "/api/auth/me", headers=cookie)["id"] == admin["id"], "wrong cookie identity")
+            for path in ("/api/providers/health", "/api/playground/chat", "/api/auth/logout"):
+                api("POST", path, {}, dict(cookie, Origin="https://other.invalid"), 403)
+            api("POST", "/api/auth/passkey/register/options", {}, dict(cookie, Origin=f"http://127.0.0.1:{port}"))
+            api("POST", "/api/auth/passkey/login/options")
             ah = {"Authorization": "Bearer " + api("POST", "/api/auth/login", creds)["token"]}
             err = api("PUT", f"/api/users/{admin['id']}/status", {"disabled": True}, ah, 409)
             expect(err["error"]["type"] == "last_admin", "missing lockout error")

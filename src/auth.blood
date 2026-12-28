@@ -408,7 +408,7 @@ priv fn principal(state: GatewayState, token: str) -> Option<User>
     needs { std.sys.Clock } {
     let now_secs = now_epoch_secs()
     for i in 0..state.sessions.len() {
-        if state.sessions[i].token == token && session_active(state.sessions[i], now_secs) {
+        if std.crypto.ct_eq(state.sessions[i].token, token) && session_active(state.sessions[i], now_secs) {
             for j in 0..state.users.len() {
                 if state.users[j].id == state.sessions[i].user_id {
                     if state.users[j].disabled { return .None }
@@ -465,7 +465,7 @@ priv fn forbidden() -> str {
 priv fn auth_status(dir: str, allow_signup: bool) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
-    let body = "{\"bootstrapped\":"
+    let body = "{\"passkeys_enabled\":true,\"bootstrapped\":"
     body.push(if !state.users.is_empty() { "true" } else { "false" })
     body.push(",\"signup_enabled\":")
     body.push(if allow_signup { "true" } else { "false" })
@@ -473,10 +473,11 @@ priv fn auth_status(dir: str, allow_signup: bool) -> str
     json_response("200 OK", body)
 }
 
-priv fn bootstrap(dir: str, body: str) -> str
+priv fn bootstrap(dir: str, body: str, secure: bool) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: CredentialsRequest = std.json.decode(body)?
     let salt = random_hex(16)?
+    let token = random_hex(24)?
     transact(dir, { mut state =>
         if !state.users.is_empty() {
             json_error("409 Conflict", "conflict", "bootstrap already completed")
@@ -487,7 +488,11 @@ priv fn bootstrap(dir: str, body: str) -> str
                 password: request.password.clone(),
                 role: "admin",
             }, salt)
-            let response = user_json(user)
+            // Keep the original top-level fields for existing bootstrap clients.
+            let fields = user_json(user)
+            let response = fields[0..fields.len() - 1].clone()
+            response.push(",\"token\":\"$token\",\"user\":$fields}")
+            state.sessions.push(Session { token: token.clone(), user_id: id, expires_at: now_epoch_secs() + 86400u64 })
             state.users.push(user)
             add_audit(mut state, AuditDetails {
                 actor: request.email.clone(),
@@ -495,41 +500,31 @@ priv fn bootstrap(dir: str, body: str) -> str
                 target: request.email.clone(),
                 detail: "admin",
             })
-            json_response("201 Created", response)
+            cookie_response("201 Created", response, token, secure)
         }
     })?
 }
 
-priv fn login(dir: str, body: str) -> str
+priv fn login(dir: str, body: str, secure: bool) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: CredentialsRequest = std.json.decode(body)?
     let token = random_hex(24)?
     let expires_at = now_epoch_secs() + 86400u64
     transact(dir, { mut state =>
-        let found: Option<u64> = .None
-        let found_user: Option<User> = .None
         let disabled_user = false
-        for i in 0..state.users.len() {
-            if state.users[i].email == request.email && verify_password(state.users[i], request.password) {
-                if state.users[i].disabled {
+        for user in state.users {
+            if user.email == request.email && verify_password(user, request.password) {
+                if user.disabled {
                     disabled_user = true
                 } else {
-                    found = .Some(state.users[i].id)
-                    found_user = .Some(state.users[i].clone())
+                    let reply = cookie_response("200 OK", session_response_json(token, user), token, secure)
+                    let id = user.id
+                    state.sessions.push(Session { token: token.clone(), user_id: id, expires_at: expires_at })
+                    return reply
                 }
             }
         }
-        if found is .Some(user_id) {
-            state.sessions.push(Session { token: token.clone(), user_id: user_id, expires_at: expires_at })
-            let response = "{\"token\":"
-            response.push(std.json.encode(token.clone()))
-            if found_user is .Some(u) {
-                response.push(",\"user\":")
-                response.push(user_json(u))
-            }
-            response.push("}")
-            json_response("200 OK", response)
-        } else if disabled_user {
+        if disabled_user {
             json_error("403 Forbidden", "forbidden", "user is disabled")
         } else {
             unauthorized()
@@ -540,7 +535,7 @@ priv fn login(dir: str, body: str) -> str
 priv fn change_password(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: PasswordRequest = std.json.decode(body)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     let salt = random_hex(16)?
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
@@ -574,19 +569,14 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
 
 priv fn logout(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     transact(dir, { mut state =>
-        if principal(state, token) is .Some(_) {
-            let kept: Vec<Session> = []
-            for i in 0..state.sessions.len() {
-                if state.sessions[i].token != token {
-                    kept.push(state.sessions[i].clone())
-                }
-            }
-            state.sessions = kept
-            json_response("200 OK", "{\"ok\":true}")
+        let active = principal(state, token).is_some()
+        state.sessions.retain({ session => !std.crypto.ct_eq(session.token, token) })
+        if active {
+            cookie_response("200 OK", "{\"ok\":true}", "", secure_request(header_block))
         } else {
-            unauthorized()
+            cookie_response("401 Unauthorized", "{\"error\":{\"type\":\"unauthorized\"}}", "", secure_request(header_block))
         }
     })?
 }
@@ -594,7 +584,7 @@ priv fn logout(dir: str, header_block: str) -> str
 priv fn me(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     if principal(state, token) is .Some(user) {
         json_response("200 OK", user_json(user))
     } else {
@@ -605,7 +595,7 @@ priv fn me(dir: str, header_block: str) -> str
 priv fn create_user(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: UserRequest = std.json.decode(body)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     let salt = random_hex(16)?
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
@@ -647,7 +637,7 @@ priv fn create_user(dir: str, header_block: str, body: str) -> str
 priv fn list_users(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         if !is_admin(actor.role) { return forbidden() }
         let body = "{\"users\":["
@@ -673,7 +663,7 @@ priv fn last_enabled_admin(state: GatewayState, at: u64) -> bool {
 priv fn set_user_status(dir: str, header_block: str, body: str, user_id: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: UserStatusRequest = std.json.decode(body)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
@@ -707,7 +697,7 @@ priv fn set_user_status(dir: str, header_block: str, body: str, user_id: u64) ->
 priv fn create_team(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: TeamRequest = std.json.decode(body)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
@@ -739,7 +729,7 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
 priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: TeamUpdateRequest = std.json.decode(body)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
@@ -769,7 +759,7 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
 priv fn list_teams(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         let admin = is_admin(actor.role)
         let body = "{\"teams\":["
@@ -799,7 +789,7 @@ priv fn decimal(id: u64) -> str {
 priv fn add_member(dir: str, header_block: str, body: str, team_id: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: MemberRequest = std.json.decode(body)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
@@ -853,7 +843,7 @@ priv fn add_member(dir: str, header_block: str, body: str, team_id: u64) -> str
 
 priv fn remove_member(dir: str, header_block: str, team_id: u64, user_id: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
@@ -897,7 +887,7 @@ priv fn remove_member(dir: str, header_block: str, team_id: u64, user_id: u64) -
 priv fn create_key(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: VirtualKeyRequest = std.json.decode(body)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     let secret = "bfrost_"
     secret.push(random_hex(24)?)
     transact(dir, { mut state =>
@@ -985,7 +975,7 @@ priv fn apply_patch_key(mut state: GatewayState, actor: User, id: u64, patch: Ke
 priv fn patch_key(dir: str, header: str, body: str, id: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let patch: KeyPatch = std.json.decode(body)?
-    let token = extract_bearer(header) ?? ""
+    let token = session_credential(header)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             apply_patch_key(mut state, actor, id, patch)
@@ -997,7 +987,7 @@ priv fn patch_key(dir: str, header: str, body: str, id: u64) -> str
 
 priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     let secret = "bfrost_"
     secret.push(random_hex(24)?)
     transact(dir, { mut state =>
@@ -1041,7 +1031,7 @@ priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
 priv fn list_keys(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         let body = "{\"keys\":["
         let first = true
@@ -1062,7 +1052,7 @@ priv fn list_keys(dir: str, header_block: str) -> str
 priv fn list_usage(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         let body = "{\"usage\":["
         let first = true
@@ -1141,7 +1131,7 @@ priv fn record_request_with_policy(dir: str, key_id: u64, team_id: u64, model: s
 
 priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if key_index(state, key_id) is .Some(key_at) {
@@ -1170,7 +1160,7 @@ priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
 priv fn create_invitation(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: InvitationCreateRequest = std.json.decode(body)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     let raw_token = "bfinv_"
     raw_token.push(random_hex(24)?)
     let email = request.email.trim()
@@ -1233,7 +1223,7 @@ priv fn create_invitation(dir: str, header_block: str, body: str) -> str
 priv fn list_invitations(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         if !is_admin(actor.role) { return forbidden() }
         let now_secs = now_epoch_secs()
@@ -1251,7 +1241,7 @@ priv fn list_invitations(dir: str, header_block: str) -> str
 
 priv fn revoke_invitation(dir: str, header_block: str, invitation_id: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let token = extract_bearer(header_block) ?? ""
+    let token = session_credential(header_block)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
@@ -1311,7 +1301,7 @@ priv fn get_invitation(dir: str, path: str) -> str
     }
 }
 
-priv fn accept_invitation(dir: str, body: str) -> str
+priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: AcceptInviteRequest = std.json.decode(body)?
     if request.token.is_empty() || request.password.len() < 8 {
@@ -1357,7 +1347,7 @@ priv fn accept_invitation(dir: str, body: str) -> str
                         target: invitation.email.clone(),
                         detail: "accepted",
                     })
-                    json_response("201 Created", session_response_json(session_token.clone(), user))
+                    cookie_response("201 Created", session_response_json(session_token, user), session_token, secure)
                 }
             }
         } else {
@@ -1369,6 +1359,7 @@ priv fn accept_invitation(dir: str, body: str) -> str
 priv fn signup(
     dir: str,
     body: str,
+    secure: bool,
     allow_signup: bool,
     default_signup_team_ids: Vec<u64>,
     default_signup_team: str,
@@ -1416,7 +1407,7 @@ priv fn signup(
                     target: email.clone(),
                     detail: "member",
                 })
-                json_response("201 Created", session_response_json(session_token.clone(), user))
+                cookie_response("201 Created", session_response_json(session_token, user), session_token, secure)
             }
         }
     })?
@@ -1485,16 +1476,27 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
         default_signup_team,
     } = request
     let .Some((method, raw_path)) = request_method_and_path(request_line) else { return .None }
+    if !csrf_allowed(method, header_block) { return .Some(csrf_rejected()) }
+    let secure = secure_request(header_block)
     let (path, query) = split_path_query(raw_path)
     let response: Option<str> = try {
-        if method == "GET" && path == "/api/auth/status" {
+        if method == "POST" && (path == "/api/auth/passkey/register/options" || path == "/api/auth/passkey/login/options") {
+            .Some(passkey_options(dir, header_block, body, path.ends_with("/register/options"))?)
+        } else if method == "POST" && (path == "/api/auth/passkey/register/verify" || path == "/api/auth/passkey/login/verify") {
+            .Some(verify_passkey(dir, header_block, body, path.ends_with("/register/verify"))?)
+        } else if method == "GET" && path == "/api/auth/passkeys" {
+            .Some(list_passkeys(dir, header_block)?)
+        } else if (method == "PATCH" || method == "DELETE") && path.starts_with("/api/auth/passkeys/") {
+            let id = id_after(path, "/api/auth/passkeys/") ?? 0
+            .Some(edit_passkey(dir, header_block, id, method == "DELETE", body)?)
+        } else if method == "GET" && path == "/api/auth/status" {
             .Some(auth_status(dir, allow_signup)?)
         } else if method == "GET" && path == "/api/auth/invite" {
             .Some(get_invitation(dir, raw_path)?)
         } else if method == "POST" && path == "/api/auth/accept-invite" {
-            .Some(accept_invitation(dir, body)?)
+            .Some(accept_invitation(dir, body, secure)?)
         } else if method == "POST" && path == "/api/auth/signup" {
-            .Some(signup(dir, body, allow_signup, default_signup_team_ids, default_signup_team)?)
+            .Some(signup(dir, body, secure, allow_signup, default_signup_team_ids, default_signup_team)?)
         } else if method == "POST" && path == "/api/invitations" {
             .Some(create_invitation(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/invitations" {
@@ -1506,9 +1508,9 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
                 .Some(json_error("404 Not Found", "not_found", "invitation not found"))
             }
         } else if method == "POST" && path == "/api/auth/bootstrap" {
-            .Some(bootstrap(dir, body)?)
+            .Some(bootstrap(dir, body, secure)?)
         } else if method == "POST" && path == "/api/auth/login" {
-            .Some(login(dir, body)?)
+            .Some(login(dir, body, secure)?)
         } else if method == "POST" && path == "/api/auth/logout" {
             .Some(logout(dir, header_block)?)
         } else if method == "GET" && path == "/api/auth/me" {
@@ -1593,7 +1595,7 @@ pub fn management_authorized(dir: str, header_block: str) -> bool
 priv fn management_actor(dir: str, header: str) -> Option<User>
     needs { std.sys.Fs, std.sys.Clock } {
     let state = load_state(dir) ?? return .None
-    principal(state, extract_bearer(header) ?? "")
+    principal(state, session_credential(header))
 }
 
 priv struct AdmissionRequest {
@@ -1681,7 +1683,7 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
 priv fn authenticate_request(mut state: GatewayState, header: str, request: AdmissionRequest) -> Admission
     needs { std.sys.Clock } {
     if request.endpoint == "/api/playground/chat" {
-        let .Some(actor) = principal(state, extract_bearer(header) ?? "") else { return Admission {} }
+        let .Some(actor) = principal(state, session_credential(header)) else { return Admission {} }
         let denied = Admission { status: 403, error: "key_forbidden" }
         let .Some(at) = key_index(state, request.playground_key) else { return denied }
         let owner = state.keys[at].owner_user_id
@@ -1925,6 +1927,8 @@ test "team model updates member removal and auth status work end to end" {
                 body: "{\"email\":\"admin@example.test\",\"password\":\"supersecure123\"}",
             }) ?? ""
             assert boot.starts_with("HTTP/1.1 201 Created")
+            assert boot.contains("Set-Cookie: bf_session=")
+            assert boot.contains("; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400\r\n")
 
             let post_status = management_response(dir, ManagementRequest {
                 request_line: "GET /api/auth/status HTTP/1.1",
@@ -1936,7 +1940,7 @@ test "team model updates member removal and auth status work end to end" {
             // Login returns user object with role
             let logged = management_response(dir, ManagementRequest {
                 request_line: "POST /api/auth/login HTTP/1.1",
-                header_block: "",
+                header_block: "X-Forwarded-Proto: https",
                 body: "{\"email\":\"admin@example.test\",\"password\":\"supersecure123\"}",
             }) ?? ""
             assert logged.starts_with("HTTP/1.1 200 OK")
@@ -1945,6 +1949,25 @@ test "team model updates member removal and auth status work end to end" {
             let .Some(tok_v) = login_doc.root().get("token") else { assert false; return }
             let .Some(admin_tok) = tok_v.as_str() else { assert false; return }
             let admin_hdr = "Authorization: Bearer $admin_tok\r\n"
+
+            assert logged.contains("Set-Cookie: bf_session=$admin_tok; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400; Secure\r\n")
+            let cookie = "Cookie: bf_session=$admin_tok\r\n"
+            assert me(dir, cookie)?.starts_with("HTTP/1.1 200")
+            assert list_users(dir, cookie)?.starts_with("HTTP/1.1 200")
+            let blocked = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/logout HTTP/1.1", header_block: cookie.clone(), body: "",
+            }) ?? ""
+            assert blocked.contains("csrf_rejected")
+            let second = login(dir, "{\"email\":\"admin@example.test\",\"password\":\"supersecure123\"}", false)?
+            let saved = load_state(dir)?
+            let other = saved.sessions[saved.sessions.len() - 1].token.clone()
+            assert second.contains("bf_session=$other;")
+            let browser = "Cookie: bf_session=$other\r\nSec-Fetch-Site: same-origin\r\nX-Bloodfrost-CSRF: 1\r\nX-Forwarded-Proto: https"
+            let ended = management_response(dir, ManagementRequest {
+                request_line: "POST /api/auth/logout HTTP/1.1", header_block: browser.clone(), body: "",
+            }) ?? ""
+            assert ended.contains("bf_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure")
+            assert me(dir, browser)?.starts_with("HTTP/1.1 401")
 
             // Create member user and team
             let mk_user = management_response(dir, ManagementRequest {
@@ -2057,8 +2080,10 @@ test "invitation lifecycle hides secrets accepts users and isolates keys" {
             assert lookup.contains("\"role\":\"member\"")
             assert lookup.contains("\"team_names\":[\"alpha\",\"beta\"]")
 
-            let accepted = accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"invitedpass123\"}")?
+            let accepted = accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"invitedpass123\"}", false)?
             assert accepted.starts_with("HTTP/1.1 201 Created")
+            assert accepted.contains("Set-Cookie: bf_session=")
+            assert accepted.contains("; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400\r\n")
             let accepted_doc = std.json.Doc.parse(accepted.split("\r\n\r\n")[1].clone())?
             let .Some(session_value) = accepted_doc.root().get("token") else { assert false; return }
             let .Some(session_token) = session_value.as_str() else { assert false; return }
@@ -2085,7 +2110,7 @@ test "invitation lifecycle hides secrets accepts users and isolates keys" {
             let reused_lookup = get_invitation(dir, "/api/auth/invite?token=$invite_token")?
             assert reused_lookup.starts_with("HTTP/1.1 410 Gone")
             assert reused_lookup.contains("invite_used")
-            let reused_accept = accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"invitedpass123\"}")?
+            let reused_accept = accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"invitedpass123\"}", false)?
             assert reused_accept.starts_with("HTTP/1.1 410 Gone")
             assert revoke_invitation(dir, admin_header, invite_id)?.starts_with("HTTP/1.1 409 Conflict")
         })?
@@ -2154,7 +2179,7 @@ test "invitation validation revocation expiration and admin authorization" {
             let revoked_lookup = get_invitation(dir, "/api/auth/invite?token=$invite_token")?
             assert revoked_lookup.starts_with("HTTP/1.1 410 Gone")
             assert revoked_lookup.contains("invite_revoked")
-            assert accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"newpass123\"}")?.starts_with("HTTP/1.1 410 Gone")
+            assert accept_invitation(dir, "{\"token\":\"$invite_token\",\"password\":\"newpass123\"}", false)?.starts_with("HTTP/1.1 410 Gone")
 
             let expired_created = create_invitation(dir, admin_header, "{\"email\":\"expired@example.test\"}")?
             let expired_doc = std.json.Doc.parse(expired_created.split("\r\n\r\n")[1].clone())?
@@ -2166,10 +2191,10 @@ test "invitation validation revocation expiration and admin authorization" {
             let expired_lookup = get_invitation(dir, "/api/auth/invite?token=$expired_token")?
             assert expired_lookup.starts_with("HTTP/1.1 410 Gone")
             assert expired_lookup.contains("invite_expired")
-            assert accept_invitation(dir, "{\"token\":\"$expired_token\",\"password\":\"newpass123\"}")?.starts_with("HTTP/1.1 410 Gone")
+            assert accept_invitation(dir, "{\"token\":\"$expired_token\",\"password\":\"newpass123\"}", false)?.starts_with("HTTP/1.1 410 Gone")
 
             assert get_invitation(dir, "/api/auth/invite?token=unknown")?.starts_with("HTTP/1.1 404 Not Found")
-            assert accept_invitation(dir, "{\"token\":\"unknown\",\"password\":\"newpass123\"}")?.starts_with("HTTP/1.1 404 Not Found")
+            assert accept_invitation(dir, "{\"token\":\"unknown\",\"password\":\"newpass123\"}", false)?.starts_with("HTTP/1.1 404 Not Found")
             assert get_invitation(dir, "/api/auth/invite")?.starts_with("HTTP/1.1 400 Bad Request")
         })?
     }
@@ -2241,6 +2266,8 @@ test "auth status and optional self serve signup join configured teams" {
                 default_signup_team: "named",
             }) ?? ""
             assert registered.starts_with("HTTP/1.1 201 Created")
+            assert registered.contains("Set-Cookie: bf_session=")
+            assert registered.contains("; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400\r\n")
             assert registered.contains("\"role\":\"member\"")
             let registered_doc = std.json.Doc.parse(registered.split("\r\n\r\n")[1].clone())?
             let .Some(session_value) = registered_doc.root().get("token") else { assert false; return }

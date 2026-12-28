@@ -8,6 +8,7 @@ pub struct User {
     pub password_hash: str,
     pub role: str,
     pub disabled: bool = false,
+    pub webauthn_handle: str = "",
 }
 
 @derive(std.Json)
@@ -108,7 +109,38 @@ pub struct RequestLog {
 }
 
 @derive(std.Json)
+pub struct PasskeyCredential {
+    pub id: u64,
+    pub user_id: u64,
+    pub credential_id: str,
+    pub public_key_cose: str,
+    pub alg: i64,
+    pub sign_count: u64 = 0,
+    pub name: str = "",
+    pub rp_id: str = "",
+    pub transports: Vec<str> = [],
+    pub backup_eligible: bool = false,
+    pub backed_up: bool = false,
+    pub created_at: u64 = 0,
+    pub last_used_at: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct WebAuthnChallenge {
+    pub id: str,
+    pub challenge: str,
+    pub kind: str,
+    pub user_id: u64,
+    pub rp_id: str,
+    pub origin: str,
+    pub expires_at: u64,
+    pub scoped: bool = false,
+}
+
+@derive(std.Json)
 pub struct GatewayState {
+    pub passkeys: Vec<PasskeyCredential> = [],
+    pub webauthn_challenges: Vec<WebAuthnChallenge> = [],
     pub users: Vec<User>,
     pub sessions: Vec<Session>,
     pub teams: Vec<Team>,
@@ -486,5 +518,7 @@ test "invitation JSON round trip verifies tokens and legacy state defaults" {
     let legacy = "{\"users\":[],\"sessions\":[],\"teams\":[],\"keys\":[],\"audit_logs\":[]}"
     let state: GatewayState = std.json.decode(legacy)?
     assert state.invitations.is_empty()
+    assert state.passkeys.is_empty()
+    assert state.webauthn_challenges.is_empty()
 }
 
