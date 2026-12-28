@@ -13,12 +13,12 @@ import { toast } from "@/components/ui/toast";
 import { errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { callableModels } from "@/lib/metrics";
-import { useCreateKeyMutation, useModels, useTeams, useUpdateKeyMutation } from "@/lib/queries";
+import { useCreateKeyMutation, useKeys, useModels, useTeams, useUpdateKeyMutation } from "@/lib/queries";
 import { chatSnippets } from "@/lib/snippets";
-import { formatAgo, formatFull, nowSecs, plural, toDatetimeLocal } from "@/lib/utils";
+import { formatAgo, formatFull, formatNumber, nowSecs, plural, toDatetimeLocal } from "@/lib/utils";
 import type { KeyPatch, KeyPolicy, KeySecretResponse, Team, VirtualKey } from "@/types";
 
-/** Editable text for a policy. Blank limits mean unlimited and a blank expiry means never. */
+/** Editable text for a policy. Blank limits inherit any member ceilings. A blank expiry means never. */
 interface PolicyDraft {
   maxRequests: string;
   maxTokens: string;
@@ -89,11 +89,13 @@ function PolicyFields({
   draft,
   onChange,
   team,
+  ceilings,
   disabled = false,
 }: {
   draft: PolicyDraft;
   onChange: (draft: PolicyDraft) => void;
   team: Team | undefined;
+  ceilings?: Record<(typeof LIMITS)[number]["field"], number>;
   disabled?: boolean;
 }): JSX.Element {
   const set = (patch: Partial<PolicyDraft>) => onChange({ ...draft, ...patch });
@@ -122,7 +124,7 @@ function PolicyFields({
               <Input
                 {...props}
                 inputMode="numeric"
-                placeholder="Unlimited"
+                placeholder={ceilings?.[field] ? formatNumber(ceilings[field]) : "Unlimited"}
                 disabled={disabled}
                 value={draft[field]}
                 onChange={(event) => set({ [field]: event.target.value.trim() })}
@@ -169,8 +171,13 @@ export function CreateKeyDialog({
   );
 }
 
+export function memberPolicy(team: Team, admin: boolean, userId?: number) {
+  return !admin && !team.members.some((member) => member.user_id === userId && member.role === "admin");
+}
+
 function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated: (result: KeySecretResponse) => void }): JSX.Element {
-  const { isGlobalAdmin } = useAuth();
+  const { isGlobalAdmin, user } = useAuth();
+  const keys = useKeys();
   const teamsQuery = useTeams();
   const createKey = useCreateKeyMutation();
   const teams = teamsQuery.data ?? [];
@@ -180,6 +187,26 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
   const [error, setError] = useState("");
   const teamId = picked || (teams.length === 1 ? String(teams[0].id) : "");
   const team = teams.find((item) => String(item.id) === teamId);
+
+  const member = team && memberPolicy(team, isGlobalAdmin(), user?.id) ? team : undefined;
+  const disabled = member && !member.members_can_create_keys;
+  const count = keys.data?.filter((key) => key.team_id === team?.id && key.owner_user_id === user?.id && !key.revoked).length ?? 0;
+  const cap = member?.max_keys_per_member ?? 0;
+  const full = cap > 0 && count >= cap;
+  const ceilings = member && {
+    maxRequests: member.default_key_max_requests,
+    maxTokens: member.default_key_max_tokens,
+    rpm: member.default_key_rpm_limit,
+  };
+  const hints = ceilings ? LIMITS.filter(({ field }) => ceilings[field] > 0) : [];
+  const exceeds = ceilings && hints.some(({ field }) => Number(draft[field]) > ceilings[field]);
+  const blocked = disabled || full || exceeds || (cap > 0 && !keys.data);
+  const effective = policyOf(draft);
+  if (ceilings) {
+    effective.max_requests ||= ceilings.maxRequests;
+    effective.max_tokens ||= ceilings.maxTokens;
+    effective.rpm_limit ||= ceilings.rpm;
+  }
 
   if (teamsQuery.isPending) return <p className="py-6 text-center text-muted">Loading teams…</p>;
   if (teamsQuery.isError) return <FormError message={errorMessage(teamsQuery.error)} />;
@@ -206,7 +233,7 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!team || !name.trim() || !draftValid(draft)) return;
+    if (blocked || !team || !name.trim() || !draftValid(draft)) return;
     setError("");
     try {
       const result = await createKey.mutateAsync({ team_id: team.id, name: name.trim(), ...policyOf(draft) });
@@ -233,6 +260,7 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
             value={teamId}
             onChange={(value) => {
               setPicked(value);
+              setError("");
               setDraft((prev) => ({ ...prev, models: [] }));
             }}
             placeholder="Select a team"
@@ -240,16 +268,27 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
           />
         )}
       </Field>
+      {disabled ? (
+        <Alert tone="warn">Member key creation is disabled for this team.</Alert>
+      ) : member && (cap > 0 || hints.length > 0) ? (
+        <Alert tone={full || exceeds ? "warn" : "info"}>
+          {cap > 0 && <p>{count} of {formatNumber(cap)} active keys. {full && "Revoke a key before creating another."}</p>}
+          {ceilings && hints.length > 0 && (
+            <p>Team limits apply unless you choose lower values. {hints.map(({ label, field }) => `${label} ${formatNumber(ceilings[field])}`).join(" · ")}</p>
+          )}
+          {exceeds && <p>Reduce the limits to match your team policy.</p>}
+        </Alert>
+      ) : null}
       <details className="group rounded-md border border-border">
         <summary className="cursor-pointer rounded-md px-3 py-1.5 text-table font-medium">Limits and models</summary>
         <div className="space-y-3 border-t border-border p-3">
-          <PolicyFields draft={draft} onChange={setDraft} team={team} />
+          <PolicyFields draft={draft} onChange={setDraft} team={team} ceilings={ceilings} disabled={disabled || full} />
         </div>
       </details>
-      {team && draftValid(draft) ? <p className="text-table text-muted">{describePolicy(policyOf(draft), team)}</p> : null}
+      {team && !blocked && draftValid(draft) ? <p className="text-table text-muted">{describePolicy(effective, team)}</p> : null}
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
-        <Button type="submit" variant="primary" disabled={createKey.isPending || !team || !name.trim() || !draftValid(draft)}>
+        <Button type="submit" variant="primary" disabled={blocked || createKey.isPending || !team || !name.trim() || !draftValid(draft)}>
           {createKey.isPending ? "Creating…" : "Create key"}
         </Button>
       </DialogActions>

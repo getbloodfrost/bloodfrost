@@ -115,8 +115,7 @@ export function useInvitations(enabled: boolean) {
   });
 }
 
-// Every retained record the viewer can see. Retention caps this at 500 rows, which
-// is what makes exact outcome breakdowns and percentiles possible in the browser.
+// Fetch the visible retention window for exact outcome breakdowns and percentiles.
 export function useLogSnapshot(enabled = true) {
   return useQuery({
     queryKey: [...queryKeys.logs, "snapshot"],
@@ -154,7 +153,7 @@ async function logRows(filters: LogFilters, cursor: number | null, signal: Abort
     const page = await logPage(filters, classed ? 100 : PAGE_ROWS, next, signal);
     rows.push(...page.logs.filter((log) => matchesClass(log, filters)));
     next = page.next_before_id;
-    if (next === null || rows.length >= PAGE_ROWS) return { rows, next, retained: page.total_retained };
+    if (next === null || rows.length >= PAGE_ROWS) return { rows, next, retained: page.total_retained, limit: page.retention_limit };
   }
 }
 
@@ -318,16 +317,32 @@ export function useRevokeKeyMutation() {
 
 export function useCreateTeamMutation() {
   return useWrite(
-    (body: { name: string; allowed_models: string[] }) => api<Team>("/api/teams", { method: "POST", body }),
+    (body: Omit<Team, "id" | "members">) => api<Team>("/api/teams", { method: "POST", body }),
     queryKeys.teams,
   );
 }
 
 export function useUpdateTeamMutation() {
   return useWrite(
-    ({ id, ...body }: { id: number; name: string; allowed_models: string[] }) =>
+    ({ id, ...body }: Omit<Team, "members">) =>
       api<Team>(`/api/teams/${id}`, { method: "PUT", body }),
     queryKeys.teams,
+  );
+}
+
+export function useDeleteTeamMutation() {
+  return useWrite(
+    (id: number) => api<unknown>(`/api/teams/${id}`, { method: "DELETE" }),
+    queryKeys.teams,
+    queryKeys.invitations,
+    queryKeys.keys,
+  );
+}
+
+export function useSetUserRoleMutation() {
+  return useWrite(
+    ({ id, role }: Pick<User, "id" | "role">) => api<User>(`/api/users/${id}/role`, { method: "PUT", body: { role } }),
+    queryKeys.users,
   );
 }
 

@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Pause, Play, X } from "lucide-react";
 import { LogInspector } from "@/components/LogInspector";
 import { OutcomeChart } from "@/components/Metrics";
-import { Mono, OutcomeBadge } from "@/components/ui/badge";
+import { Badge, Mono, OutcomeBadge } from "@/components/ui/badge";
 import { Button, buttonClass } from "@/components/ui/button";
 import { DataTable, type Column } from "@/components/ui/data-table";
 import { InspectorDrawer, overlays } from "@/components/ui/drawer";
@@ -297,6 +297,7 @@ export function LogsPage(): JSX.Element {
             </div>
           ))}
         </dl>
+        {tableQuery.data?.pages[0] && <Badge>Last {formatNumber(tableQuery.data.pages[0].limit)} retained requests</Badge>}
         <div className="min-w-40 flex-1">
           <OutcomeChart buckets={bucketRange(matched, filters)} filters={filters} height={40} compact />
         </div>

@@ -53,7 +53,7 @@ export function PasskeysDialog({ onOpenChange }: { onOpenChange: (open: boolean)
   });
   const error = change.error ?? keys.error;
   return (
-    <ModalDialog open onOpenChange={onOpenChange} title="Passkeys" description="Use a device or password manager to sign in without a password.">
+    <ModalDialog open onOpenChange={onOpenChange} title="Passkeys" description="Use a device or password manager that can save a passkey and verify your identity.">
       <form className="space-y-3" onSubmit={(event) => {
         event.preventDefault();
         change.mutate("save");

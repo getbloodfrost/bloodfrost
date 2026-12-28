@@ -87,9 +87,9 @@ function PasswordField({
   );
 }
 
-function SubmitButton({ busy, label, busyLabel }: { busy: boolean; label: string; busyLabel: string }): JSX.Element {
+function SubmitButton({ busy, disabled, label, busyLabel }: { busy: boolean; disabled?: boolean; label: string; busyLabel: string }): JSX.Element {
   return (
-    <Button type="submit" variant="primary" className="w-full" disabled={busy}>
+    <Button type="submit" variant="primary" className="w-full" disabled={busy || disabled}>
       {busy ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
       {busy ? busyLabel : label}
     </Button>
@@ -114,26 +114,29 @@ function EmailField({ value, onChange }: { value: string; onChange: (value: stri
   );
 }
 
-// Shared by every form that ends in a session: one busy flag, one error, one completion path.
+// Only the action that started the request shows progress.
 function useSessionForm(onComplete: CompleteSession, success = "") {
-  const [busy, setBusy] = useState(false);
+  const [passwordPending, setPasswordPending] = useState(false);
+  const [passkeyPending, setPasskeyPending] = useState(false);
+  const busy = passwordPending || passkeyPending;
   const [error, setError] = useState("");
-  const submit = async (event: FormEvent, invalid: string, request: () => Promise<LoginResponse>) => {
+  const submit = async (event: FormEvent, invalid: string, request: () => Promise<LoginResponse>, passkey = false) => {
     event.preventDefault();
     if (busy) return;
     setError(invalid);
     if (invalid) return;
-    setBusy(true);
+    const setPending = passkey ? setPasskeyPending : setPasswordPending;
+    setPending(true);
     try {
       const response = await request();
       await onComplete(response.user);
       if (success) toast(success, "success");
     } catch (err) {
       setError(authErrorMessage(err));
-      setBusy(false);
+      setPending(false);
     }
   };
-  return { busy, error, setError, submit };
+  return { busy, passwordPending, passkeyPending, error, setError, submit };
 }
 
 function newPasswordProblem(password: string, confirmation: string): string {
@@ -217,7 +220,7 @@ function StandardCard({ signupEnabled, onComplete }: { signupEnabled: boolean; o
   const [password, setPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const signup = mode === "signup" && signupEnabled;
-  const { busy, error, setError, submit } = useSessionForm(onComplete, signup ? "Account created" : "");
+  const { busy, passwordPending, passkeyPending, error, setError, submit } = useSessionForm(onComplete, signup ? "Account created" : "");
 
   const form = (
     <form
@@ -241,13 +244,14 @@ function StandardCard({ signupEnabled, onComplete }: { signupEnabled: boolean; o
         <PasswordField label="Confirm password" value={confirmation} onChange={setConfirmation} autoComplete="new-password" />
       ) : null}
       <SubmitButton
-        busy={busy}
+        busy={passwordPending}
+        disabled={passkeyPending}
         label={signup ? "Create account" : "Sign in"}
         busyLabel={signup ? "Creating account…" : "Signing in…"}
       />
       {!signup && authStatus.passkeys_enabled ? (
-        <Button className="w-full" disabled={busy} onClick={(event) => void submit(event, "", () => signInWithPasskey(email.trim()))}>
-          <Fingerprint aria-hidden="true" />
+        <Button className="w-full" disabled={busy} onClick={(event) => void submit(event, "", () => signInWithPasskey(email.trim()), true)}>
+          {passkeyPending ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Fingerprint aria-hidden="true" />}
           Sign in with Passkey
         </Button>
       ) : null}

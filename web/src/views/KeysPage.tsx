@@ -1,7 +1,7 @@
 import { useState, type JSX } from "react";
 import { getRouteApi, useNavigate } from "@tanstack/react-router";
 import { Ban, Copy, FileText, Pencil, Plus, RotateCw } from "lucide-react";
-import { CreateKeyDialog, EditKeyDrawer, SecretRevealDialog } from "@/components/KeyForms";
+import { CreateKeyDialog, EditKeyDrawer, memberPolicy, SecretRevealDialog } from "@/components/KeyForms";
 import { ConfirmDialog } from "@/components/ui/alert-dialog";
 import { KeyStatusBadge, Mono } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,6 +27,8 @@ export function KeysPage(): JSX.Element {
   const navigate = useNavigate();
   const keysQuery = useKeys({ live: true });
   const teams = useTeams().data ?? [];
+  const creationDisabled = teams.length > 0 && teams.every((team) =>
+    memberPolicy(team, admin, user?.id) && !team.members_can_create_keys);
   const users = useUsers(admin).data ?? [];
   const rotateKey = useRotateKeyMutation();
   const revokeKey = useRevokeKeyMutation();
@@ -175,11 +177,13 @@ export function KeysPage(): JSX.Element {
           </Select>
         ) : null}
         <span className="flex-1" />
-        <Button variant="primary" onClick={() => update({ create: true })}>
+        <Button variant="primary" disabled={creationDisabled} onClick={() => update({ create: true })}>
           <Plus aria-hidden="true" />
           Create key
         </Button>
       </div>
+
+      {creationDisabled && <p className="text-table text-muted">Your teams have disabled member key creation. Ask a team admin for help.</p>}
 
       <DataTable
         label="Virtual keys"
@@ -212,7 +216,7 @@ export function KeysPage(): JSX.Element {
             <EmptyState
               title="No virtual keys yet"
               description="A key lets an application call the models its team allows, within limits you set."
-              action={<Button onClick={() => update({ create: true })}>Create your first key</Button>}
+              action={creationDisabled ? undefined : <Button onClick={() => update({ create: true })}>Create your first key</Button>}
             />
           )
         }

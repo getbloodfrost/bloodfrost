@@ -27,10 +27,10 @@ def test_browser(binary: Path) -> None:
         context.on("weberror", lambda err: errors.append(str(err.error)))
         cdp = context.new_cdp_session(page)
         cdp.send("WebAuthn.enable")
-        cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {
+        authenticator = cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {
             "protocol": "ctap2", "transport": "internal", "hasResidentKey": True,
             "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True,
-        }})
+        }})["authenticatorId"]
 
         def session():
             cookie, = [c for c in context.cookies() if c["name"] == "bf_session"]
@@ -47,10 +47,13 @@ def test_browser(binary: Path) -> None:
         def records():
             return json.loads((Path(directory) / "state.json").read_text())["passkeys"]
 
-        page.goto(base + "/admin")
-        expect(page.get_by_role("heading", name="Sign in to Bloodfrost")).to_be_visible()
-        # A first anonymous /me intentionally returns 401. From here on all requests must succeed.
         context.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+        anonymous = []
+        page.on("response", lambda r: anonymous.append((r.url, r.status)))
+        page.goto(base + "/")
+        expect(page.get_by_role("heading", name="Sign in to Bloodfrost")).to_be_visible()
+        assert not any(url.endswith("/api/auth/me") or status == 401 for url, status in anonymous)
+        assert not errors, errors
         page.get_by_label("Email", exact=True).fill(creds["email"])
         page.get_by_label("Password", exact=True).fill(creds["password"])
         page.get_by_role("button", name="Sign in", exact=True).click()
@@ -93,12 +96,44 @@ def test_browser(binary: Path) -> None:
             expect(other.get_by_role("button", name="Sign in with Passkey")).to_be_visible()
             if scoped:
                 page.get_by_label("Email", exact=True).fill(creds["email"])
-            login.click()
+            if scoped:
+                options = context.request.post(base + "/api/auth/passkey/login/options", data={"email": creds["email"]},
+                                               headers={"Origin": base})
+                assert options.status == 200 and options.json()["allowCredentials"] == []
+                cdp.send("WebAuthn.setAutomaticPresenceSimulation", {"authenticatorId": authenticator, "enabled": False})
+                login.click()
+                expect(login.locator(".animate-spin")).to_have_count(1)
+                expect(page.get_by_role("button", name="Sign in", exact=True).locator(".animate-spin")).to_have_count(0)
+                cdp.send("WebAuthn.setAutomaticPresenceSimulation", {"authenticatorId": authenticator, "enabled": True})
+            else:
+                login.click()
             expect(menu).to_be_visible()
             expect(other.get_by_role("button", name="Account menu")).to_be_visible()
             current = session()
             assert current != previous and records()[0]["last_used_at"] > 0
             previous = current
+        # A modified client asking for user presence alone cannot bypass server UV checks.
+        assert not errors, errors
+        account("Sign out")
+        cdp.send("WebAuthn.setUserVerified", {"authenticatorId": authenticator, "isUserVerified": False})
+
+        def no_uv(route):
+            response = route.fetch()
+            options = response.json()
+            assert options["userVerification"] == "required"
+            route.fulfill(response=response, json=dict(options, userVerification="discouraged"))
+
+        page.route("**/api/auth/passkey/login/options", no_uv)
+        with page.expect_response("**/api/auth/passkey/login/verify") as rejected:
+            login.click()
+        assert rejected.value.status == 400 and rejected.value.json()["error"]["type"] == "user_verification_required"
+        assert not context.cookies()
+        page.unroute("**/api/auth/passkey/login/options", no_uv)
+        cdp.send("WebAuthn.setUserVerified", {"authenticatorId": authenticator, "isUserVerified": True})
+        login.click()
+        expect(menu).to_be_visible()
+        previous = session()
+        errors[:] = [err for err in errors if "400" not in err]
         account("Passkeys")
         page.get_by_role("button", name="Delete", exact=True).click()
         page.get_by_role("button", name="Delete passkey", exact=True).click()
@@ -106,8 +141,122 @@ def test_browser(binary: Path) -> None:
         assert records() == []
         assert not errors, errors
 
-        # A wrong current password is a deliberate 401. It must not end the session.
         page.get_by_role("button", name="Close dialog").click()
+
+        def button(name):
+            return page.get_by_role("button", name=name, exact=True)
+
+        def go(name):
+            page.get_by_role("navigation").get_by_role("link", name=name, exact=True).click()
+
+        def action(row, name):
+            button("Actions for " + row).click()
+            page.get_by_role("menuitem", name=name, exact=True).click()
+
+        def confirm(name):
+            page.get_by_role("alertdialog").get_by_role("button", name=name, exact=True).click()
+
+        def api(method, path, body=None, status=200):
+            result = context.request.fetch(base + path, method=method, data=body,
+                                           headers={"Origin": base, "X-Bloodfrost-CSRF": "1"})
+            assert result.status == status, (path, result.status, result.text())
+            return result.json()
+
+        for prefix in ("/openai", "/anthropic"):
+            assert api("GET", prefix + "/v1/models") == api("GET", "/v1/models")
+        email = "member@example.test"
+        member = api("POST", "/api/users", dict(creds, email=email, role="member"), 201)
+        go("Teams")
+        button("Create team").click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_label("Team name").fill("Governed")
+        dialog.get_by_label("Max active keys per member").fill("1")
+        dialog.get_by_label("Requests per key").fill("7")
+        dialog.get_by_label("Tokens per key").fill("90")
+        dialog.get_by_label("RPM per key").fill("3")
+        dialog.get_by_role("button", name="Create team").click()
+        expect(page.get_by_text("Team created", exact=True)).to_be_visible()
+        team = api("GET", "/api/teams")["teams"][0]
+        path = f"/api/teams/{team['id']}"
+        api("POST", path + "/members", {"user_id": member["id"], "role": "member"}, 201)
+        page.keyboard.press("Escape")
+        go("Users & Invites")
+        for label in ("Promote to Admin", "Demote to Member"):
+            action(email, label)
+            confirm(label)
+            expected = "admin" if label.startswith("Promote") else "member"
+            expect(page.get_by_role("row").filter(has_text=email)).to_contain_text(expected.capitalize())
+        action(email, "Impersonate")
+        confirm("Impersonate")
+        banner = page.get_by_text(f"Viewing as {email} · Impersonated by {creds['email']}")
+        expect(banner).to_be_visible()
+        expect(page.get_by_role("link", name="Users & Invites")).to_have_count(0)
+        expect(other.get_by_text(f"Viewing as {email} · Impersonated by {creds['email']}")).to_be_visible()
+        page.set_viewport_size({"width": 375, "height": 740})
+        expect(banner).to_be_visible()
+        expect(button("Exit impersonation")).to_be_in_viewport()
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.set_viewport_size({"width": 1280, "height": 720})
+        menu.click()
+        for label in ("Change password", "Passkeys"):
+            expect(page.get_by_role("menuitem", name=label)).to_have_count(0)
+        page.keyboard.press("Escape")
+        for endpoint in ("change-password", "passkey/register/options"):
+            assert api("POST", "/api/auth/" + endpoint, {}, 403)["error"]["type"] == "forbidden_during_impersonation"
+        go("Virtual Keys")
+        button("Create key").click()
+        expect(dialog.get_by_text("0 of 1 active keys", exact=False)).to_be_visible()
+        dialog.get_by_label("Name", exact=True).fill("Limited")
+        dialog.get_by_text("Limits and models").click()
+        dialog.get_by_label("Total requests").fill("8")
+        expect(dialog.get_by_role("button", name="Create key")).to_be_disabled()
+        dialog.get_by_label("Total requests").clear()
+        with page.expect_response(lambda res: res.url.endswith("/api/virtual-keys") and res.request.method == "POST") as issued:
+            dialog.get_by_role("button", name="Create key").click()
+        expect(page.get_by_text("Copy key", exact=False).first).to_be_visible()
+        key = api("GET", "/api/virtual-keys")["keys"][0]
+        assert (key["max_requests"], key["max_tokens"], key["rpm_limit"]) == (7, 90, 3)
+        spec = {"name": "another", "team_id": team["id"]}
+        assert api("POST", "/api/virtual-keys", spec, 409)["error"]["type"] == "key_limit_reached"
+        button("I have stored it").click()
+        kh = {"Authorization": "Bearer " + issued.value.json()["key"]}
+        for _ in range(501):
+            assert http_json(port, "POST", "/v1/chat/completions", {"model": "test"}, kh)[0] == 403
+        assert len((Path(directory) / "request_logs.jsonl").read_text().splitlines()) == 501
+        assert not json.loads((Path(directory) / "state.json").read_text())["request_logs"]
+        go("Request Logs")
+        expect(page.get_by_text("Last 5,000 retained requests")).to_be_visible()
+        assert api("GET", "/api/governance/logs?limit=1")["total_retained"] == 501
+        button("Exit impersonation").click()
+        expect(banner).to_have_count(0)
+        assert session() == previous
+        assert not any(c["name"] == "bf_admin_session" for c in context.cookies())
+        go("Teams")
+        action("team Governed", "Delete team Governed")
+        confirm("Delete team")
+        expect(page.get_by_role("region", name="Notifications").get_by_text("Revoke all active keys before deleting this team.")).to_be_visible()
+        api("DELETE", f"/api/virtual-keys/{key['id']}")
+        action("team Governed", "Edit team Governed")
+        dialog.get_by_label("Allow member key creation").uncheck()
+        dialog.get_by_role("button", name="Save team").click()
+        expect(page.get_by_text("Team updated", exact=True)).to_be_visible()
+        go("Users & Invites")
+        action(email, "Impersonate")
+        confirm("Impersonate")
+        expect(banner).to_be_visible()
+        go("Virtual Keys")
+        expect(button("Create key")).to_be_disabled()
+        assert api("POST", "/api/virtual-keys", spec, 403)["error"]["type"] == "member_key_creation_disabled"
+        button("Exit impersonation").click()
+        expect(banner).to_have_count(0)
+        go("Teams")
+        action("team Governed", "Delete team Governed")
+        confirm("Delete team")
+        expect(page.get_by_text("Team deleted", exact=True)).to_be_visible()
+        assert api("GET", "/api/teams")["teams"] == []
+        assert not [err for err in errors if "409" not in err], errors
+
+        # A wrong current password is a deliberate 401. It must not end the session.
         account("Change password")
         page.get_by_label("Current password").fill("incorrect")
         page.get_by_label("New password").fill("replacement-password")
@@ -118,14 +267,16 @@ def test_browser(binary: Path) -> None:
         page.get_by_role("button", name="Close dialog").click()
         expect(menu).to_be_visible()
         assert session() == previous
-        other.close()
 
+        other.close()
         # The authenticator still holds the deleted passkey, so the server must refuse it.
         account("Sign out")
         page.get_by_role("button", name="Sign in with Passkey").click()
         expect(page.get_by_text("This passkey was not accepted. Try another one or use your password.")).to_be_visible()
         assert not any(c["name"] == "bf_session" for c in context.cookies())
-        print(f"Chromium {browser.version} passed password, cookie, new tab, register, duplicate, rename, logout, discoverable and scoped login, delete, password 401, deleted passkey refusal")
+        print(f"Chromium {browser.version} passed anonymous boot, password, cookies, cross-tab sessions, "
+              "passkeys, UV rejection, spinner isolation, roles, impersonation, mobile banner, team policy, "
+              "key cap, team deletion, model aliases and 501 retained requests")
         context.close()
         browser.close()
 

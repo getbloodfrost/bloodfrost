@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type JSX } from "react";
 import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
-import { Pencil, Plus, UserMinus, UserPlus, Users } from "lucide-react";
+import { Pencil, Plus, Trash2, UserMinus, UserPlus, Users } from "lucide-react";
 import { ModelPicker } from "@/components/ModelPicker";
 import { ConfirmDialog } from "@/components/ui/alert-dialog";
 import { Mono, RoleBadge } from "@/components/ui/badge";
@@ -13,11 +13,12 @@ import { EmptyState, Facts, FormError } from "@/components/ui/feedback";
 import { Field, Input, SearchInput, Select } from "@/components/ui/input";
 import { RowMenu } from "@/components/ui/menu";
 import { toast } from "@/components/ui/toast";
-import { errorMessage } from "@/lib/api";
+import { ApiError, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { keyStatus } from "@/lib/metrics";
 import {
   useCreateTeamMutation,
+  useDeleteTeamMutation,
   useKeys,
   useModels,
   useProviders,
@@ -32,12 +33,26 @@ import type { Team, TeamMember, UserRole } from "@/types";
 
 const route = getRouteApi("/teams");
 
+const limits = [
+  ["max_keys_per_member", "Max active keys per member"],
+  ["default_key_max_requests", "Requests per key"],
+  ["default_key_max_tokens", "Tokens per key"],
+  ["default_key_rpm_limit", "RPM per key"],
+] as const;
+
 function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () => void; onSaved: (team: Team) => void }): JSX.Element {
   const configured = useModels().data ?? [];
   const mcp = useProviders().data?.mcp_servers ?? [];
   const createTeam = useCreateTeamMutation();
   const updateTeam = useUpdateTeamMutation();
   const [name, setName] = useState(team?.name ?? "");
+  const [allowed, setAllowed] = useState(team?.members_can_create_keys ?? true);
+  const [policy, setPolicy] = useState(() => ({
+    max_keys_per_member: team?.max_keys_per_member ?? 0,
+    default_key_max_requests: team?.default_key_max_requests ?? 0,
+    default_key_max_tokens: team?.default_key_max_tokens ?? 0,
+    default_key_rpm_limit: team?.default_key_rpm_limit ?? 0,
+  }));
   const [models, setModels] = useState(team?.allowed_models ?? []);
   const [error, setError] = useState("");
   const pending = createTeam.isPending || updateTeam.isPending;
@@ -47,7 +62,7 @@ function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () =
     event.preventDefault();
     if (!name.trim()) return;
     setError("");
-    const body = { name: name.trim(), allowed_models: models };
+    const body = { name: name.trim(), allowed_models: models, members_can_create_keys: allowed, ...policy };
     try {
       const saved = team ? await updateTeam.mutateAsync({ id: team.id, ...body }) : await createTeam.mutateAsync(body);
       toast(team ? "Team updated" : "Team created", "success");
@@ -73,6 +88,26 @@ function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () =
           {models.length ? "Keys in this team can never call anything outside this list." : "With nothing selected, keys in this team cannot call any model."}
         </p>
       </div>
+      <fieldset className="space-y-2 border-t border-border pt-3">
+        <legend className="pr-2 text-table font-semibold">Member key policy</legend>
+        <label className="flex items-center gap-2 text-table">
+          <input type="checkbox" className="size-4 accent-primary" checked={allowed} onChange={(event) => setAllowed(event.target.checked)} />
+          Allow member key creation
+        </label>
+        <div className="grid gap-3 sm:grid-cols-2">
+          {limits.map(([key, label]) => (
+            <Field key={key} label={label}>
+              {(field) => (
+                <Input {...field} type="number" min={0} step={1} max={Number.MAX_SAFE_INTEGER} placeholder="Unlimited"
+                  value={policy[key] || ""} onChange={(event) => setPolicy({ ...policy, [key]: Number(event.target.value) })} />
+              )}
+            </Field>
+          ))}
+        </div>
+        <p className="text-meta text-muted">
+          Blank or zero means unlimited. New member keys inherit these limits. Members can choose lower limits. Team and global admins are exempt.
+        </p>
+      </fieldset>
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
         <Button type="submit" variant="primary" disabled={!name.trim() || pending}>
@@ -114,7 +149,7 @@ function AddMemberForm({ team, onClose }: { team: Team; onClose: () => void }): 
           <SearchCombobox id={field.id} options={options} value={userId} onChange={setUserId} placeholder="Search by email" emptyText="Everyone is already on this team" />
         )}
       </Field>
-      <Field label="Team role" hint={role === "admin" ? "Can see and manage every key in this team" : "Can create and see their own keys only"}>
+      <Field label="Team role" hint={role === "admin" ? "Can see and manage every key in this team" : "Can manage their own keys under the team policy"}>
         {(field) => (
           <Select {...field} value={role} onChange={(event) => setRole(event.target.value as UserRole)}>
             <option value="member">Member</option>
@@ -141,6 +176,8 @@ export function TeamsPage(): JSX.Element {
   const keys = useKeys().data ?? [];
   const users = useUsers(admin).data ?? [];
   const saveMember = useSaveMemberMutation();
+  const deleteTeam = useDeleteTeamMutation();
+  const [deleting, setDeleting] = useState<Team | null>(null);
   const removeMember = useRemoveMemberMutation();
   const [editing, setEditing] = useState<Team | null>(null);
   const [addingTo, setAddingTo] = useState<Team | null>(null);
@@ -191,6 +228,20 @@ export function TeamsPage(): JSX.Element {
     }
   };
 
+  const destroy = async () => {
+    if (!deleting) return;
+    try {
+      await deleteTeam.mutateAsync(deleting.id);
+      if (search.team === deleting.id) update({ team: undefined });
+      toast("Team deleted", "success");
+    } catch (err) {
+      toast(err instanceof ApiError && err.code === "team_has_active_keys"
+        ? "Revoke all active keys before deleting this team." : errorMessage(err), "error");
+    } finally {
+      setDeleting(null);
+    }
+  };
+
   const openUsage = open ? usage(open) : null;
 
   return (
@@ -229,6 +280,7 @@ export function TeamsPage(): JSX.Element {
                 { label: "View details", ariaLabel: `View details of team ${team.name}`, icon: <Users aria-hidden="true" />, onSelect: () => update({ team: team.id }) },
                 { label: "Edit", ariaLabel: `Edit team ${team.name}`, icon: <Pencil aria-hidden="true" />, onSelect: () => setEditing(team) },
                 { label: "Add member", ariaLabel: `Add member to team ${team.name}`, icon: <UserPlus aria-hidden="true" />, onSelect: () => setAddingTo(team) },
+                { label: "Delete team", ariaLabel: `Delete team ${team.name}`, icon: <Trash2 aria-hidden="true" />, danger: true, onSelect: () => setDeleting(team) },
               ]
             : undefined
         }
@@ -381,6 +433,16 @@ export function TeamsPage(): JSX.Element {
           </ModalDialog>
         </>
       ) : null}
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        onOpenChange={(next) => !next && setDeleting(null)}
+        title={`Delete ${deleting?.name ?? "team"}?`}
+        description="This removes the team, its memberships and its links to pending invitations. You cannot undo this."
+        confirmLabel="Delete team"
+        danger
+        loading={deleteTeam.isPending}
+        onConfirm={() => void destroy()}
+      />
       <ConfirmDialog
         open={Boolean(removing)}
         onOpenChange={(next) => !next && setRemoving(null)}

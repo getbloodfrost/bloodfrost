@@ -14,7 +14,8 @@ import { Field, Input } from "@/components/ui/input";
 import { DropdownMenu } from "@/components/ui/menu";
 import { toast } from "@/components/ui/toast";
 import { Tooltip } from "@/components/ui/tooltip";
-import { ApiError, errorMessage } from "@/lib/api";
+import type { User } from "@/types";
+import { api, ApiError, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { navGroups, navItems } from "@/lib/navigation";
 import { useChangePasswordMutation } from "@/lib/queries";
@@ -121,7 +122,7 @@ function ChangePasswordDialog({ open, onOpenChange }: { open: boolean; onOpenCha
 }
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const { user, isGlobalAdmin, signOut, theme, toggleTheme } = useAuth();
+  const { user, completeSession, isGlobalAdmin, signOut, theme, toggleTheme } = useAuth();
   const queryClient = useQueryClient();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const [rail, setRail] = useState(() => readLocal(SIDEBAR_KEY) === "rail");
@@ -160,6 +161,19 @@ export function AppShell({ children }: { children: ReactNode }) {
     setRefreshing(true);
     await queryClient.invalidateQueries().catch(() => undefined);
     setRefreshing(false);
+  };
+
+  const [exiting, setExiting] = useState(false);
+  const exitImpersonation = async () => {
+    setExiting(true);
+    try {
+      const admin = await api<User>("/api/auth/impersonate/stop", { method: "POST" });
+      await completeSession(admin);
+      window.location.hash = "#/users";
+    } catch (err) {
+      toast(errorMessage(err), "error");
+      setExiting(false);
+    }
   };
 
   const brand = (
@@ -224,6 +238,17 @@ export function AppShell({ children }: { children: ReactNode }) {
       </Dialog.Root>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        {user?.impersonating && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-400 bg-amber-100 px-4 py-2 text-table text-amber-950">
+            <div className="min-w-0 break-words">
+              <strong>Viewing as {email} · Impersonated by {user.impersonated_by?.email}</strong>
+              <p>Password and passkey changes are disabled during impersonation.</p>
+            </div>
+            <Button size="sm" className="text-foreground" disabled={exiting} onClick={() => void exitImpersonation()}>
+              Exit impersonation
+            </Button>
+          </div>
+        )}
         <header className="flex h-12 shrink-0 items-center gap-1.5 border-b border-border bg-surface px-3 sm:px-4">
           <Button
             variant="ghost"
@@ -272,8 +297,10 @@ export function AppShell({ children }: { children: ReactNode }) {
               </div>
             }
             actions={[
-              { label: "Passkeys", icon: <Fingerprint aria-hidden="true" />, onSelect: () => setPasskeysOpen(true) },
-              { label: "Change password", icon: <Lock aria-hidden="true" />, onSelect: () => setPasswordOpen(true) },
+              ...(user?.impersonating ? [] : [
+                { label: "Passkeys", icon: <Fingerprint aria-hidden="true" />, onSelect: () => setPasskeysOpen(true) },
+                { label: "Change password", icon: <Lock aria-hidden="true" />, onSelect: () => setPasswordOpen(true) },
+              ]),
               {
                 label: "Sign out",
                 icon: <LogOut aria-hidden="true" />,

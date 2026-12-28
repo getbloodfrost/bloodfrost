@@ -76,7 +76,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [inviteToken, setInviteToken] = useState<string>(() => detectInviteToken());
   const [theme, setTheme] = useState<Theme>(() => loadTheme());
   const authStatusQuery = useAuthStatus();
-  const authStatus: AuthStatus = authStatusQuery.data ?? { bootstrapped: true, signup_enabled: false, passkeys_enabled: false };
+  const refreshStatus = authStatusQuery.refetch;
+  const authStatus: AuthStatus = authStatusQuery.data ?? { authenticated: false, bootstrapped: true, signup_enabled: false, passkeys_enabled: false };
 
   useEffect(() => {
     applyThemeClass(theme);
@@ -88,7 +89,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     queryClient.getMutationCache().clear();
   }, [queryClient]);
 
-  const bootRequest = useRef<{ attempt: number; request: Promise<User> } | null>(null);
+  const bootRequest = useRef<{ attempt: number; request: Promise<User | null> } | null>(null);
   const resetSessionUI = useCallback(function resetSessionUI(): void {
     advanceSession();
     bootRequest.current = null;
@@ -129,7 +130,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setBooting(true);
       try {
         if (bootRequest.current?.attempt !== bootAttempt) {
-          bootRequest.current = { attempt: bootAttempt, request: api<User>("/api/auth/me") };
+          const request = refreshStatus({ cancelRefetch: false, throwOnError: true }).then(({ data }) =>
+            data?.authenticated === true ? api<User>("/api/auth/me") : null,
+          );
+          bootRequest.current = { attempt: bootAttempt, request };
         }
         const current = bootRequest.current;
         const me = await current.request;
@@ -145,22 +149,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, [bootAttempt]);
+  }, [bootAttempt, refreshStatus]);
 
   const retryBoot = useCallback(() => setBootAttempt((n) => n + 1), []);
 
   const completeSession = useCallback(
     async (next: User) => {
-      clearSessionCache();
-      advanceSession();
-      bootRequest.current = null;
+      resetSessionUI();
       setInviteToken("");
       clearInviteUrl();
       setUser(next);
       changes.current?.postMessage("login");
       void queryClient.invalidateQueries({ queryKey: queryKeys.authStatus });
     },
-    [queryClient, clearSessionCache],
+    [queryClient, resetSessionUI],
   );
 
   const clearInvite = useCallback(() => {
@@ -208,7 +210,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       resetSessionUI,
       signOut,
     }),
-    [user, pending, bootError, authStatus.bootstrapped, authStatus.signup_enabled, authStatus.passkeys_enabled, inviteToken, theme, isGlobalAdmin, retryBoot, toggleTheme, clearInvite, completeSession, resetSessionUI, signOut],
+    [user, pending, bootError, authStatus.authenticated, authStatus.bootstrapped, authStatus.signup_enabled, authStatus.passkeys_enabled, inviteToken, theme, isGlobalAdmin, retryBoot, toggleTheme, clearInvite, completeSession, resetSessionUI, signOut],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

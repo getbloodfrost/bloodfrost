@@ -1,6 +1,8 @@
 export type UserRole = "admin" | "member";
 
 export interface User {
+  impersonating?: boolean;
+  impersonated_by?: Pick<User, "id" | "email">;
   id: number;
   email: string;
   role: UserRole;
@@ -8,6 +10,7 @@ export interface User {
 }
 
 export interface AuthStatus {
+  authenticated: boolean;
   bootstrapped: boolean;
   signup_enabled: boolean;
   passkeys_enabled: boolean;
@@ -23,6 +26,11 @@ export interface TeamMember {
 }
 
 export interface Team {
+  members_can_create_keys: boolean;
+  max_keys_per_member: number;
+  default_key_max_requests: number;
+  default_key_max_tokens: number;
+  default_key_rpm_limit: number;
   id: number;
   name: string;
   allowed_models: string[];

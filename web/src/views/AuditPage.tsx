@@ -13,6 +13,8 @@ import type { AuditLog } from "@/types";
 const route = getRouteApi("/audit");
 
 const ACTIONS = [
+  "auth.impersonate_start",
+  "auth.impersonate_stop",
   "invitation.accept",
   "invitation.create",
   "invitation.revoke",
@@ -21,18 +23,20 @@ const ACTIONS = [
   "key.rotate",
   "key.update",
   "team.create",
+  "team.delete",
   "team.member.add",
   "team.member.remove",
   "team.member.update",
   "team.update",
   "user.create",
   "user.password_change",
+  "user.role_update",
   "user.signup",
   "user.status",
 ];
 
 function actionTone(entry: AuditLog): BadgeVariant {
-  if (/revoke|remove/.test(entry.action) || entry.detail === "disabled") return "danger";
+  if (/revoke|remove|delete/.test(entry.action) || entry.detail === "disabled") return "danger";
   return /create|add|accept|signup/.test(entry.action) ? "frost" : "muted";
 }
 

@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type JSX } from "react";
 import { getRouteApi, useNavigate } from "@tanstack/react-router";
-import { Ban, Check, UserCheck, UserPlus, UserX } from "lucide-react";
+import { Ban, Check, Eye, Shield, UserCheck, UserPlus, UserX } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/alert-dialog";
 import { Badge, RoleBadge, type BadgeVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,7 @@ import { Alert, CopyButton, EmptyState, FormError } from "@/components/ui/feedba
 import { Field, Input, SearchInput, Select } from "@/components/ui/input";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
-import { ApiError, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import {
   useCreateInvitationMutation,
@@ -19,6 +19,7 @@ import {
   useInvitations,
   useRevokeInvitationMutation,
   useSetUserStatusMutation,
+  useSetUserRoleMutation,
   useTeams,
   useUsers,
 } from "@/lib/queries";
@@ -201,7 +202,7 @@ export function InviteUserDialog({ open, onOpenChange }: { open: boolean; onOpen
 }
 
 export function UsersInvitesPage(): JSX.Element {
-  const { user: me } = useAuth();
+  const { user: me, completeSession } = useAuth();
   const search = route.useSearch();
   const navigate = useNavigate();
   const usersQuery = useUsers(true);
@@ -213,6 +214,31 @@ export function UsersInvitesPage(): JSX.Element {
   const [addOpen, setAddOpen] = useState(false);
   const [status, setStatus] = useState<"" | InvitationStatus>("");
   const [revoking, setRevoking] = useState<Invitation | null>(null);
+  const setRole = useSetUserRoleMutation();
+  const [target, setTarget] = useState<{ user: User; action: "role" | "impersonate" } | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const roleLabel = (user: User) => user.role === "admin" ? "Demote to Member" : "Promote to Admin";
+  const impersonating = target?.action === "impersonate";
+  const confirmAction = async () => {
+    if (!target) return;
+    const { user } = target;
+    try {
+      if (impersonating) {
+        setSwitching(true);
+        const identity = await api<User>("/api/auth/impersonate", { method: "POST", body: { user_id: user.id } });
+        await completeSession(identity);
+        window.location.hash = "#/";
+      } else {
+        await setRole.mutateAsync({ id: user.id, role: user.role === "admin" ? "member" : "admin" });
+        toast(`Updated global role for ${user.email}`, "success");
+      }
+    } catch (err) {
+      toast(err instanceof ApiError && err.code === "last_admin" ? "At least one global admin must remain enabled." : errorMessage(err), "error");
+    } finally {
+      setTarget(null);
+      setSwitching(false);
+    }
+  };
   const [toggling, setToggling] = useState<User | null>(null);
 
   const tab = search.tab ?? "users";
@@ -307,6 +333,10 @@ export function UsersInvitesPage(): JSX.Element {
               user.id === me?.id
                 ? []
                 : [
+                    ...(!user.disabled && user.role === "member" ? [{
+                      label: "Impersonate", icon: <Eye aria-hidden="true" />, onSelect: () => setTarget({ user, action: "impersonate" }),
+                    }] : []),
+                    { label: roleLabel(user), icon: <Shield aria-hidden="true" />, onSelect: () => setTarget({ user, action: "role" }) },
                     user.disabled
                       ? { label: "Enable", ariaLabel: `Enable user ${user.email}`, icon: <UserCheck aria-hidden="true" />, onSelect: () => setToggling(user) }
                       : { label: "Disable", ariaLabel: `Disable user ${user.email}`, icon: <UserX aria-hidden="true" />, danger: true, onSelect: () => setToggling(user) },
@@ -384,6 +414,19 @@ export function UsersInvitesPage(): JSX.Element {
         danger
         loading={revokeInvitation.isPending}
         onConfirm={() => void revoke()}
+      />
+      <ConfirmDialog
+        open={Boolean(target)}
+        onOpenChange={(open) => !open && setTarget(null)}
+        title={impersonating ? `Impersonate ${target.user.email}?` : "Change global role?"}
+        description={impersonating
+          ? "You will use this member’s permissions for up to 30 minutes. Changes are real and the session is audited."
+          : target?.user.role === "admin"
+            ? `${target.user.email} will lose global administrator access. Team roles stay the same.`
+            : `${target?.user.email} will be able to manage all users, teams and keys.`}
+        confirmLabel={impersonating ? "Impersonate" : target ? roleLabel(target.user) : "Confirm"}
+        loading={switching || setRole.isPending}
+        onConfirm={() => void confirmAction()}
       />
       <ConfirmDialog
         open={Boolean(toggling)}
