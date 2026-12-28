@@ -131,7 +131,7 @@ jobs:
           PY
 
   blood-static-and-tsan:
-    name: Blood 0.0.25 Static & TSan
+    name: Blood 0.0.26 Static & TSan
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     env:
@@ -141,10 +141,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Blood 0.0.25
+      - name: Setup Blood 0.0.26
         uses: ./.github/actions/setup-blood
         with:
-          version: '0.0.25'
+          version: '0.0.26'
           cache-mode: static
 
       - name: Fetch locked Blood packages
@@ -190,7 +190,7 @@ jobs:
           python3 ../.github/scripts/blood_test.py tsan --tsan
 
   blood-release:
-    name: Blood 0.0.25 Release Build
+    name: Blood 0.0.26 Release Build
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     env:
@@ -200,10 +200,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Blood 0.0.25
+      - name: Setup Blood 0.0.26
         uses: ./.github/actions/setup-blood
         with:
-          version: '0.0.25'
+          version: '0.0.26'
           cache-mode: release
 
       - name: Fetch locked Blood packages
@@ -226,7 +226,7 @@ jobs:
           python3 scripts/integration_test.py --binary "${RUNNER_TEMP}/bloodfrost"
 
   blood-asan:
-    name: Blood 0.0.25 ASan
+    name: Blood 0.0.26 ASan
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     env:
@@ -237,10 +237,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Blood 0.0.25
+      - name: Setup Blood 0.0.26
         uses: ./.github/actions/setup-blood
         with:
-          version: '0.0.25'
+          version: '0.0.26'
           cache-mode: asan
 
       - name: Fetch locked Blood packages
