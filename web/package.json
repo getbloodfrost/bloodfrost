@@ -7,8 +7,8 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build:bundle": "vite build",
-    "embed": "node scripts/embed.mjs",
-    "build": "npm run typecheck && npm run build:bundle && npm run embed"
+    "embed": "bun scripts/embed.mjs",
+    "build": "bun run typecheck && bun run build:bundle && bun run embed"
   },
   "dependencies": {
     "@base-ui/react": "^1.0.0",

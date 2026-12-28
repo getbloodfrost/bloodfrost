@@ -246,21 +246,18 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
 
-      - name: Setup Node for console sync verification
+      - name: Setup Bun for console sync verification
         if: matrix.target == 'linux-x86_64'
-        uses: actions/setup-node@v4
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: web/package-lock.json
+          bun-version: '1.5.0'
 
       - name: Verify embedded web console matches web/ source
         if: matrix.target == 'linux-x86_64'
-        working-directory: web
         run: |
-          npm ci --no-audit --no-fund
-          npm run build
-          git diff --exit-code ../src/admin_ui.blood
+          bun install --cwd web --frozen-lockfile
+          bun --cwd web run build
+          git diff --exit-code -- src/admin_ui.blood
 
       - name: Setup Blood 0.0.25
         uses: ./.github/actions/setup-blood

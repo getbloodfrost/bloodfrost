@@ -43,7 +43,7 @@ TERM=dumb blood build --release -o /tmp/bloodfrost
    - Prefix newly issued virtual keys with `bfrost_` for proxy coexistence; verification remains prefix-agnostic so existing keys continue to authenticate.
    - Persist state atomically with file locks and `fsync` durability under `--state DIR`.
 3. **Embedded Admin Console (`web/` → `src/admin_ui.blood`):**
-   - Built with Vite + React + TypeScript + Tailwind CSS v4 + Base UI + TanStack Query/Router and bundled into a single air-gapped HTML file inside `src/admin_ui.blood` via `npm --prefix web run build`.
+   - Built with Vite + React + TypeScript + Tailwind CSS v4 + Base UI + TanStack Query/Router and bundled into a single air-gapped HTML file inside `src/admin_ui.blood` via `bun install --cwd web --frozen-lockfile && bun --cwd web run build`.
    - Zero external CDN fonts/scripts/stylesheets (`<script src=`, `<link href="http...">`, `@import url(http...)`), and zero `dangerouslySetInnerHTML`, `innerHTML`, or external URLs in `web/src/` and `web/index.html`.
    - Exact `Content-Length` header matching UTF-8 byte length.
    - Maintain `resetSessionUI()` on sign-out/401/account switch, structured `api()` errors preserving HTTP `status`, read-only textarea clipboard fallback over plain HTTP, accessible confirmation dialogs (`confirm-dialog`) for destructive actions, WCAG AA contrast (`--primary: #cf3036`, `--control-border: #62728e`), and responsive mobile layout.

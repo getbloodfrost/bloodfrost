@@ -87,7 +87,7 @@ for (const marker of required) {
   }
 }
 
-const bloodSource = `// AUTO-GENERATED from web/ via \`npm --prefix web run build\`. Do not edit directly.
+const bloodSource = `// AUTO-GENERATED from web/ via \`bun --cwd web run build\`. Do not edit directly.
 namespace mini_proxy
 
 pub fn admin_html_response() -> str {
