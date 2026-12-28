@@ -18,7 +18,7 @@ priv fn usage_from_node(usage: std.json.DocNode) -> Option<TokenUsage> {
         let .Some(prompt_tokens) = usage_counter(usage, "prompt_tokens") else { return .None }
         let .Some(completion_tokens) = usage_counter(usage, "completion_tokens") else { return .None }
         let .Some(raw_total) = usage_counter(usage, "total_tokens") else { return .None }
-        let total_tokens = if raw_total == 0 { prompt_tokens + completion_tokens } else { raw_total }
+        let total_tokens = if raw_total == 0 { saturating_add_u64(prompt_tokens, completion_tokens) } else { raw_total }
         return .Some(TokenUsage {
             prompt_tokens: prompt_tokens,
             completion_tokens: completion_tokens,
@@ -31,7 +31,7 @@ priv fn usage_from_node(usage: std.json.DocNode) -> Option<TokenUsage> {
         return .Some(TokenUsage {
             prompt_tokens: input_tokens,
             completion_tokens: output_tokens,
-            total_tokens: input_tokens + output_tokens,
+            total_tokens: saturating_add_u64(input_tokens, output_tokens),
         })
     }
     .None
@@ -51,7 +51,7 @@ priv fn parse_usage_event(payload: str, previous: Option<TokenUsage>) -> Option<
             let merged = parsed
             if doc_str(root, "type") == "message_delta" && merged.prompt_tokens == 0 && previous is .Some(start) {
                 merged.prompt_tokens = start.prompt_tokens
-                merged.total_tokens = merged.prompt_tokens + merged.completion_tokens
+                merged.total_tokens = saturating_add_u64(merged.prompt_tokens, merged.completion_tokens)
             }
             return .Some(merged)
         }
@@ -139,4 +139,26 @@ test "extract usage parses Anthropic input and output tokens" {
     assert sse_usage.prompt_tokens == 10
     assert sse_usage.completion_tokens == 6
     assert sse_usage.total_tokens == 16
+}
+
+test "usage token totals saturate at u64 maximum" {
+    let .Some(usage) = extract_usage("{\"usage\":{\"prompt_tokens\":18446744073709551615,\"completion_tokens\":1}}") else {
+        assert false
+        return
+    }
+    assert usage.total_tokens == std.u64.MAX
+
+    let .Some(anthropic) = extract_usage("{\"usage\":{\"input_tokens\":18446744073709551615,\"output_tokens\":18446744073709551615}}") else {
+        assert false
+        return
+    }
+    assert anthropic.total_tokens == std.u64.MAX
+
+    let previous = TokenUsage { prompt_tokens: std.u64.MAX, total_tokens: std.u64.MAX }
+    let .Some(delta) = parse_usage_event("{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":0,\"output_tokens\":1}}", .Some(previous)) else {
+        assert false
+        return
+    }
+    assert delta.prompt_tokens == std.u64.MAX
+    assert delta.total_tokens == std.u64.MAX
 }
