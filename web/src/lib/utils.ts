@@ -133,8 +133,17 @@ export function toDatetimeLocal(epochSecs: number): string {
 }
 
 // Text cells that a spreadsheet would run as a formula get a leading apostrophe.
-function csvCell(value: string | number): string {
-  const text = typeof value === "string" && /^[=+\-@\t\r]/.test(value) ? `'${value}` : String(value);
+// Check both the raw cell and its first non-whitespace/control character: CSV
+// parsers and spreadsheet imports can ignore leading whitespace or control chars.
+const CSV_FORMULA_START = /^[=+\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20]/;
+const CSV_IGNORED_PREFIX = /^[\s\u0000-\u001F\u007F-\u009F]*/;
+
+export function csvCell(value: string | number): string {
+  let text = String(value);
+  if (typeof value === "string") {
+    const trimmed = value.replace(CSV_IGNORED_PREFIX, "");
+    if (CSV_FORMULA_START.test(value) || CSV_FORMULA_START.test(trimmed)) text = `'${value}`;
+  }
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 

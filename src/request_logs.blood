@@ -26,8 +26,11 @@ priv fn read_journal(path: str) -> (Vec<RequestLog>, u64)
     let start = 0u64
     for i in 0..bytes.len() {
         if bytes[i] != 10u8 { continue }
-        if i > start {
-            let decoded: Result<RequestLog, std.json.Bad> = try std.json.decode_bytes(bytes[start..i])
+        let record = std.bytes.trim_ascii(bytes[start..i])
+        if record.len() == 0 {
+            skipped += 1
+        } else {
+            let decoded: Result<RequestLog, std.json.Bad> = try std.json.decode_bytes(record)
             if decoded is .Ok(item) { records.push(item) } else { skipped += 1 }
         }
         start = i + 1
@@ -122,6 +125,10 @@ priv fn load_request_logs(dir: str, mut state: GatewayState, limit: u64)
 // Read only the last complete line in the common case. The exclusive lock
 // serializes ID allocation across workers and processes, independently of
 // the account and usage counters in state.json.
+priv fn journal_whitespace(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 11u8 || c == 12u8
+}
+
 priv fn next_log_id(fd: std.os.Fd) -> u64
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let end = std.sys.Fs.size(fd)?
@@ -130,19 +137,26 @@ priv fn next_log_id(fd: std.os.Fd) -> u64
         let start = if end > width { end - width } else { 0u64 }
         let tail = std.bytes.Bytes.new()
         let n = std.sys.Fs.read_at(fd, start, end - start, mut tail)?
-        let i = n
-        while i > 0 && tail.byte(i - 1) != 10u8 { i -= 1 }
-        if i == 0 && start > 0 { width *= 2; continue }
-        if i < n {
-            end = start + i
-            std.sys.Fs.truncate(fd, end)?
+        let last = n
+        while last > 0 && journal_whitespace(tail.byte(last - 1)) { last -= 1 }
+        if last == 0 {
+            if start > 0 { width *= 2; continue }
+            std.sys.Fs.truncate(fd, 0)?
+            return 1
+        }
+        let line_start = last - 1
+        while line_start > 0 && tail.byte(line_start - 1) != 10u8 { line_start -= 1 }
+        if line_start == 0 && start > 0 { width *= 2; continue }
+        let record_end = last
+        while record_end < n && tail.byte(record_end) != 10u8 { record_end += 1 }
+        if record_end == n {
+            let truncated = start + line_start
+            std.sys.Fs.truncate(fd, truncated)?
+            end = truncated
             continue
         }
-        let last = i - 1
-        while last > 0 && tail.byte(last - 1) != 10u8 { last -= 1 }
-        if last == 0 && start > 0 { width *= 2; continue }
-        let item: RequestLog = std.json.decode_bytes(tail.view_of()[last..i])?
-        return item.id + 1
+        let item: RequestLog = std.json.decode_bytes(std.bytes.trim_ascii(tail.view_of()[line_start..last]))?
+        return saturating_add_u64(item.id, 1)
     }
     1
 }
@@ -280,4 +294,43 @@ priv fn flush_history(dir: str, history: view std.sync.Shared<std.sync.Mutex<His
         })
         if result is .Err(err) { fail err }
     })?
+}
+
+test "next log id skips trailing blank whitespace and CRLF records" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("request_log_blank_tail", { dir =>
+            let path = journal_path(dir)
+            let item = RequestLog { id: 7, key_id: 2, team_id: 3, model: "chat", status: 200 }
+            let line = std.json.encode(item)
+            for suffix in ["\n\n\n", "\n \t\r\n\n", "\r\n\r\n"] {
+                let data = line.clone()
+                data.push(suffix)
+                std.sys.Fs.write(path, std.bytes.of_str(data))?
+                let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let next = next_log_id(fd)?
+                assert next == 8
+            }
+        })?
+    }
+}
+
+test "journal blank records are skipped and repaired at startup" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("request_log_blank_repair", { dir =>
+            let path = journal_path(dir)
+            let item = RequestLog { id: 7, key_id: 2, team_id: 3, model: "chat", status: 200 }
+            let encoded = std.json.encode(item)
+            let data = encoded.clone()
+            data.push("\n\n\n")
+            std.sys.Fs.write(path, std.bytes.of_str(data))?
+            let (records, skipped) = read_journal(path)?
+            assert records.len() == 1 && records[0].id == 7
+            assert skipped == 2
+            let _ = prepare_journal(dir, 10)?
+            let expected = encoded.clone()
+            expected.push("\n")
+            assert std.sys.Fs.read_text(path)? == expected
+        })?
+    }
 }

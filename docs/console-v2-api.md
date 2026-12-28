@@ -8,6 +8,10 @@ Global admins see all keys, usage and request logs. Team admins see their teams'
 
 At startup the console checks `GET /api/auth/status` and requests `GET /api/auth/me` only when `authenticated` is true. Changing a password revokes the user’s other sessions. Successful bootstrap, invite acceptance, signup, password login and passkey login set a host-only `bf_session` cookie with `Path=/`, `HttpOnly`, `SameSite=Lax` and a 24-hour lifetime. The JSON token remains available to CLI clients. An explicit bearer token takes precedence. Logout revokes the session and expires the cookie. Virtual keys still require an explicit request header.
 
+Set `BLOODFROST_BOOTSTRAP_TOKEN` to stop anyone who can reach a fresh gateway from claiming the administrator account. `POST /api/auth/bootstrap` then needs the same value in `X-Bootstrap-Token` and otherwise returns `403 bootstrap_token_required`. The console form does not send this header, so create the first administrator with a CLI request. Leave the variable unset to keep first-run setup open.
+
+New passwords must have 8 to 128 characters. Ten failed password logins for one address within five minutes return `429 rate_limited` for that address until the failures age out. Addresses compare without regard to case. Passkey sign-in stays available. Disabling a user revokes that user's sessions permanently, including any impersonation sessions.
+
 Terminate TLS at a trusted reverse proxy. Restrict access to the gateway listener, validate the public hostname, preserve the external `Host` including any nondefault port, and overwrite `X-Forwarded-Proto` with the actual scheme. Bloodfrost uses `https` to set `Secure`. Serve the console on a dedicated, trusted origin. For cookie mutations, send `X-Bloodfrost-CSRF: 1` or JSON content type. The browser must supply a matching Origin or same-origin Fetch Metadata (`same-origin` or `none`). Conflicting signals return `403 csrf_rejected`.
 
 Choose **Account menu → Passkeys** to register, rename or delete a passkey. The RP ID is the hostname without the port. Different subdomains need separate registrations. Each ceremony also checks the exact origin, including the scheme and nondefault port. Use HTTPS in production. Local development accepts HTTP on localhost or 127.0.0.1, subject to browser support.
@@ -22,7 +26,7 @@ Choose **Account menu → Passkeys** to register, rename or delete a passkey. Th
 | `PATCH /api/auth/passkeys/{id}` | Send a nonempty `name` for an owned passkey. |
 | `DELETE /api/auth/passkeys/{id}` | Delete an owned passkey. Global admins may delete any passkey by ID. |
 
-Encode binary fields as unpadded base64url. Request fresh options after any failed verification. Registration requests no attestation and supports ES256, Ed25519 and RS256. Registration and login require user presence and verification. Use a discoverable passkey. For a legacy non-discoverable credential, sign in with a password and register a new passkey. Each ceremony type has its own limit of 512 live challenges. Login options allow 60 requests per rolling minute per gateway process. A 429 leaves registration and password sign-in available.
+Encode binary fields as unpadded base64url. Request fresh options after any failed verification. Registration requests no attestation and supports ES256, Ed25519 and RS256. Registration and login require user presence and verification. Use a discoverable passkey. For a legacy non-discoverable credential, sign in with a password and register a new passkey. Each ceremony type has its own limit of 512 live challenges, and each user may hold eight pending registrations. Login options allow 60 requests per rolling minute per gateway process. A 429 leaves registration and password sign-in available.
 
 ## Administration
 
@@ -32,7 +36,7 @@ Use `POST /api/auth/impersonate` with `{"user_id":2}` to act as an enabled membe
 
 `POST /api/auth/impersonate/stop` revokes the temporary session and restores the original session only if it still belongs to the enabled global admin. An invalid original session clears both cookies. Signing out during impersonation revokes the temporary session and clears both browser cookies. An independently held copy of the original administrator credential remains valid until logout, revocation or expiry. The audit actions are `auth.impersonate_start` and `auth.impersonate_stop`.
 
-Use `POST /api/teams` to create a team and `PUT` or `PATCH /api/teams/{id}` to update it. Omitted fields on update stay unchanged. These controls apply to new keys created by plain members. Team and global admins are exempt.
+Use `POST /api/teams` to create a team and `PUT` or `PATCH /api/teams/{id}` to update it. Omitted fields on update stay unchanged. A new team name must be unique and must not consist only of digits. Existing names stay valid until changed. These controls apply to new keys created by plain members. Team and global admins are exempt.
 
 | Field | Default | Effect |
 | --- | --- | --- |
@@ -100,6 +104,22 @@ Admin writes remain synchronous and durable. The gateway flushes pending counter
 
 Each admission checks state file metadata. Atomic replacements by a cooperating writer such as `import-bifrost` refresh authorization data while preserving pending counter deltas. When another gateway joins the directory, it waits for the first gateway to drain. Both then use synchronous file transactions to enforce one shared budget. Stop all gateways using that directory and restart one to resume buffered operation.
 
+A key with `max_tokens` reserves an estimate for each request in flight: a quarter of the body size plus the requested output, or 4,096 tokens when the request sets no limit. New requests return `429 token_budget_exceeded` while recorded usage plus reservations reaches the cap. The reservation ends with the request, and only reported usage is charged. The last admitted request can still pass the cap, because its real cost is known only at the end. Gateways that share a directory do not see each other's reservations.
+
+## Timeouts
+
+| Wait | Limit |
+| --- | --- |
+| Client request headers | 15 seconds in total, then 408 |
+| Client request body | 30 seconds without data, then 408 |
+| Upstream connection | 10 seconds |
+| Sending the upstream request | 30 seconds in total |
+| Upstream headers and first body bytes | 10 minutes, to allow long prefill and non-streaming generation |
+| Later upstream body reads | 5 minutes without data |
+| Complete MCP exchange per server | 15 seconds |
+
+An upstream that stalls before sending anything leads to the next target or a 502. After output has started, the gateway closes the connection without a normal ending.
+
 `GET /api/governance/logs` without parameters returns `{"logs":[RequestLog],"retention_limit":5000}` by default for all visible retained records. Any supported query selects a page. Use `?page_format=envelope` for the default first page.
 
 - `limit` defaults to 50 and caps at 100. Use the returned `next_before_id` as the exclusive `before_id` cursor and keep filters unchanged.
@@ -124,7 +144,7 @@ Each admission checks state file metadata. Atomic replacements by a cooperating 
 
 The final page has `next_before_id: null` and `has_more: false`. Historical records have `metadata_version: 0` and default empty strings, zero numbers and false booleans for missing metadata. Treat `usage_known: false` as unreported usage. Cache status is `hit`, `miss`, `bypass` or empty. A hit has no selected upstream and zero attempts.
 
-Outcomes are `ok`, `upstream_error`, `rate_limited`, `forbidden`, `cancelled`, `error` or empty for legacy records. A JSON-RPC error can have HTTP status 200. For aggregated MCP tool lists the first failed server determines the error and status. MCP model labels use recognized method names only. Team MCP grants retain the existing `mcp:*`, `mcp:<name>` and `mcp:<prefix>` rules. A nonempty key allowlist must also grant the server for calls and discovery.
+Outcomes are `ok`, `upstream_error`, `rate_limited`, `forbidden`, `cancelled`, `error` or empty for legacy records. A JSON-RPC error can have HTTP status 200. For aggregated MCP tool lists the first failed server determines the error and status. MCP model labels use recognized method names only. Team MCP grants retain the existing `mcp:*`, `mcp:<name>` and `mcp:<prefix>` rules. A nonempty key allowlist must also grant the server for calls and discovery. In a server's `allowed_teams`, write `id:7` or `name:platform` to match a team ID or name explicitly. A bare number matches only a team ID.
 
 ## Time series
 

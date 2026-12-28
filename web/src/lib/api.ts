@@ -1,8 +1,32 @@
-// Ignore late 401 responses from requests sent before an account switch.
+// Ignore late responses from requests sent before an account switch. The
+// controller belongs to the current generation and is aborted on every reset.
 let generation = 0;
+let sessionController = new AbortController();
+
+export function sessionGeneration(): number {
+  return generation;
+}
+
+export function sessionSignal(): AbortSignal {
+  return sessionController.signal;
+}
+
+export interface SessionMutationContext {
+  generation: number;
+}
+
+export function captureSession(): SessionMutationContext {
+  return { generation: sessionGeneration() };
+}
+
+export function isCurrentSession(context: SessionMutationContext | undefined): boolean {
+  return context?.generation === sessionGeneration();
+}
 
 export function advanceSession(): void {
   generation++;
+  sessionController.abort();
+  sessionController = new AbortController();
 }
 
 export class ApiError extends Error {
@@ -38,6 +62,9 @@ interface Sent {
 async function send(path: string, opts: ApiOptions): Promise<Sent> {
   const headers: Record<string, string> = {};
   const session = opts.auth === false ? null : generation;
+  // Mutations normally have no caller-owned signal. Bind those requests to the
+  // current session so resetSessionUI() cancels them as well as clearing caches.
+  const signal = opts.auth === false ? opts.signal : opts.signal ?? sessionSignal();
   if (opts.method && opts.method !== "GET") headers["X-Bloodfrost-CSRF"] = "1";
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   try {
@@ -47,7 +74,7 @@ async function send(path: string, opts: ApiOptions): Promise<Sent> {
       method: opts.method ?? "GET",
       headers,
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-      signal: opts.signal,
+      signal,
     });
     return { res, session };
   } catch (err) {

@@ -12,6 +12,8 @@ pub struct GatewayConfig {
     pub zero_log: bool = false,
     pub allow_signup: bool = false,
     pub file_config: FileGatewayConfig,
+    // Optional. When set, first-run setup needs a matching X-Bootstrap-Token.
+    pub bootstrap_token: str = "",
 }
 
 pub enum CliAction {
@@ -44,6 +46,9 @@ Options:
   --allow-signup             Enable self-serve sign-up
   --config FILE              Load gateway JSON configuration
   --validate-config FILE     Validate JSON configuration without starting the server
+
+Environment:
+  BLOODFROST_BOOTSTRAP_TOKEN  Require this value in X-Bootstrap-Token for first-run setup
 
 Config JSON:
   listen, state_dir, upstreams, routes, cache_max_entries,
@@ -298,6 +303,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
         let resolved = cfg.clone()
         if resolved.allow_signup { resolved.file_config.allow_signup = true }
         resolved.allow_signup = resolved.file_config.allow_signup
+        resolved.bootstrap_token = bootstrap_token_from_env()
         return .Some(resolved)
     }
     let resolved = cfg.clone()
@@ -325,7 +331,12 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     resolved.allow_signup = file.allow_signup
     resolved.models = config_model_list(file)
     resolved.file_config = file
+    resolved.bootstrap_token = bootstrap_token_from_env()
     .Some(resolved)
+}
+
+priv fn bootstrap_token_from_env() -> str needs { std.sys.Env } {
+    (std.sys.Env.var("BLOODFROST_BOOTSTRAP_TOKEN") ?? "").trim().clone()
 }
 
 pub fn legacy_file_config(cfg: GatewayConfig) -> FileGatewayConfig {

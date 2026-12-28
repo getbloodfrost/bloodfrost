@@ -10,7 +10,7 @@ priv fn console_fixture() -> GatewayState {
     key.owner_user_id = 2
     GatewayState {
         users: [admin, member],
-        sessions: [Session { user_id: 1, token: "admin" }, Session { user_id: 2, token: "member" }],
+        sessions: [Session { user_id: 1, token: "admin", expires_at: 4102444800 }, Session { user_id: 2, token: "member", expires_at: 4102444800 }],
         teams: [Team { id: 3, name: "test", allowed_models: ["chat", "other"], members: [TeamMember { user_id: 2, role: "member" }] }],
         keys: [key], audit_logs: [], next_id: 5,
     }

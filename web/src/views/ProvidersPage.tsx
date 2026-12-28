@@ -8,7 +8,7 @@ import { DataTable } from "@/components/ui/data-table";
 import { EmptyState } from "@/components/ui/feedback";
 import { SearchInput } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
-import { errorMessage } from "@/lib/api";
+import { errorMessage, isCurrentSession } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useHealthMutation, useHealthResults, useProviders, useTimeseries } from "@/lib/queries";
 import { formatAgo, formatMs, formatNumber, plural } from "@/lib/utils";
@@ -88,14 +88,17 @@ export function ProvidersPage(): JSX.Element {
 
   const test = (upstream: string) =>
     probe.mutate(upstream, {
-      onSuccess: (checks) => {
+      onSuccess: (checks, _upstream, context) => {
+        if (!isCurrentSession(context)) return;
         const down = checks.filter((check) => check.status !== "reachable");
         toast(
           down.length ? `${down.map((check) => check.name).join(", ")} did not answer` : checks.length === 1 ? `${checks[0].name} is reachable` : `All ${checks.length} upstreams are reachable`,
           down.length ? "error" : "success",
         );
       },
-      onError: (err) => toast(errorMessage(err), "error"),
+      onError: (err, _upstream, context) => {
+        if (isCurrentSession(context)) toast(errorMessage(err), "error");
+      },
     });
   const testing = (name: string) => probe.isPending && (probe.variables === name || probe.variables === "all");
 

@@ -103,7 +103,7 @@ pub struct TeamRequest {
 
 @derive(std.Json)
 pub struct TeamUpdateRequest {
-    pub name: str = "",
+    pub name: Option<str> = .None,
     pub allowed_models: Option<Vec<str>> = .None,
     pub members_can_create_keys: Option<bool> = .None,
     pub max_keys_per_member: Option<u64> = .None,
@@ -321,7 +321,7 @@ priv fn invitation_team_names_json(state: GatewayState, ids: Vec<u64>) -> str {
 priv fn invitation_status(inv: Invitation, now_secs: u64) -> str {
     if inv.revoked { return "revoked" }
     if inv.accepted_at > 0 { return "accepted" }
-    if inv.expires_at > 0 && now_secs >= inv.expires_at { return "expired" }
+    if inv.expires_at == 0 || now_secs >= inv.expires_at { return "expired" }
     "pending"
 }
 
@@ -477,8 +477,104 @@ priv fn key_index(state: GatewayState, id: u64) -> Option<u64> {
     .None
 }
 
+priv fn normalize_login_email(email: str) -> str {
+    std.text.ascii_lower_str(email.trim())
+}
+
+priv fn dummy_login_user() -> User {
+    User {
+        id: 0,
+        email: "dummy@example.invalid",
+        password_salt: "dummy-salt",
+        password_hash: "argon2id$$d85439a9a480c03b8b85c5e8b8f3cd63285800d14b610dd6caf3d92bc5b24481",
+        role: "member",
+    }
+}
+
+priv const LOGIN_FAILURE_LIMIT: u64 = 10
+priv const LOGIN_FAILURE_WINDOW_SECS: u64 = 300
+// Unknown addresses are counted too, so a 429 never reveals which accounts
+// exist. These bounds keep anonymous callers from growing the state file.
+priv const MAX_LOGIN_FAILURE_ACCOUNTS: u64 = 1024
+priv const MAX_EMAIL_BYTES: u64 = 320
+
+priv fn prune_login_failures(mut state: GatewayState, now: u64) {
+    for i in 0..state.login_failures.len() {
+        state.login_failures[i].timestamps.retain({ stamp => now < sat_add_u64(stamp, LOGIN_FAILURE_WINDOW_SECS) })
+    }
+    state.login_failures.retain({ failure => !failure.timestamps.is_empty() })
+}
+
+priv fn login_failure_count(state: GatewayState, email: str) -> u64 {
+    for failure in state.login_failures {
+        if failure.email == email { return failure.timestamps.len() }
+    }
+    0
+}
+
+priv fn record_login_failure(mut state: GatewayState, email: str, now: u64) {
+    if email.len() > MAX_EMAIL_BYTES { return }
+    for i in 0..state.login_failures.len() {
+        if state.login_failures[i].email == email {
+            state.login_failures[i].timestamps.push(now)
+            return
+        }
+    }
+    if state.login_failures.len() >= MAX_LOGIN_FAILURE_ACCOUNTS {
+        // Drop the least suspicious entry so spraying cannot lift a lockout.
+        let at = 0u64
+        for i in 1..state.login_failures.len() {
+            if state.login_failures[i].timestamps.len() < state.login_failures[at].timestamps.len() { at = i }
+        }
+        let _ = state.login_failures.swap_remove(at) catch {
+            std.NotFound { .. } => return
+        }
+    }
+    state.login_failures.push(LoginFailure { email: email.clone(), timestamps: [now] })
+}
+
+// Older releases compared addresses byte for byte, so a stored directory may
+// hold two that differ only in case. Each must still reach its own account.
+priv fn login_user(state: GatewayState, email: str) -> Option<User> {
+    for user in state.users {
+        if user.email == email { return .Some(user.clone()) }
+    }
+    let normalized = normalize_login_email(email)
+    for user in state.users {
+        if normalize_login_email(user.email) == normalized { return .Some(user.clone()) }
+    }
+    .None
+}
+
+priv fn email_taken(state: GatewayState, email: str) -> bool {
+    let normalized = normalize_login_email(email)
+    for user in state.users {
+        if normalize_login_email(user.email) == normalized { return true }
+    }
+    false
+}
+
+priv fn clear_login_failures(mut state: GatewayState, email: str) {
+    state.login_failures.retain({ failure => failure.email != email })
+}
+
+priv fn validate_password(password: str) -> bool {
+    password.len() >= 8 && password.len() <= 128
+}
+
+priv fn invalid_password() -> str {
+    json_error("400 Bad Request", "invalid_password", "password must be between 8 and 128 characters")
+}
+
 priv fn unauthorized() -> str {
     json_error("401 Unauthorized", "unauthorized", "authentication required")
+}
+
+priv fn bootstrap_token_allowed(headers: str, expected: str) -> bool {
+    expected.is_empty() || std.crypto.ct_eq(
+        std.bytes.of_str(request_header(headers, "x-bootstrap-token")),
+        std.bytes.of_str(expected),
+    )
 }
 
 priv fn forbidden() -> str {
@@ -498,8 +594,11 @@ priv fn auth_status(dir: str, allow_signup: bool, headers: str) -> str
     json_response("200 OK", body)
 }
 
-priv fn bootstrap(dir: str, body: str, secure: bool) -> str
+priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    if !bootstrap_token_allowed(headers, expected) {
+        return json_error("403 Forbidden", "bootstrap_token_required", "a valid X-Bootstrap-Token header is required")
+    }
     let request: CredentialsRequest = std.json.decode(body)?
     let salt = random_hex(16)?
     let token = random_hex(24)?
@@ -507,6 +606,7 @@ priv fn bootstrap(dir: str, body: str, secure: bool) -> str
         if !state.users.is_empty() {
             json_error("409 Conflict", "conflict", "bootstrap already completed")
         } else {
+            if !validate_password(request.password) { return invalid_password() }
             let id = allocate_id(mut state)
             let user = make_user(id, NewUser {
                 email: request.email.clone(),
@@ -533,33 +633,51 @@ priv fn bootstrap(dir: str, body: str, secure: bool) -> str
 priv fn login(dir: str, body: str, secure: bool) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: CredentialsRequest = std.json.decode(body)?
+    let normalized = normalize_login_email(request.email)
     let token = random_hex(24)?
-    let expires_at = now_epoch_secs() + 86400u64
+    let now = now_epoch_secs()
+    let expires_at = sat_add_u64(now, 86400u64)
     transact(dir, { mut state =>
-        let disabled_user = false
-        for user in state.users {
-            if user.email == request.email && verify_password(user, request.password) {
+        prune_login_failures(mut state, now)
+        let failures = login_failure_count(state, normalized)
+        if failures >= LOGIN_FAILURE_LIMIT {
+            if failures == LOGIN_FAILURE_LIMIT {
+                // One entry per lockout. Counting this attempt silences the rest.
+                record_login_failure(mut state, normalized, now)
+                add_audit(mut state, AuditDetails {
+                    actor: normalized.clone(), action: "auth.login_rate_limited", target: normalized.clone(),
+                    detail: "10 failed logins in 5 minutes",
+                })
+            }
+            return json_error("429 Too Many Requests", "rate_limited", "too many failed login attempts")
+        }
+        let matched = login_user(state, request.email.trim())
+        let password_ok = if matched.clone() is .Some(user) {
+            verify_password(user, request.password)
+        } else {
+            verify_password(dummy_login_user(), request.password)
+        }
+        if password_ok {
+            if matched.clone() is .Some(user) {
                 if user.disabled {
-                    disabled_user = true
-                } else {
-                    let reply = cookie_response("200 OK", session_response_json(token, user), token, secure)
-                    let id = user.id
-                    state.sessions.push(Session { token: token.clone(), user_id: id, expires_at: expires_at })
-                    return reply
+                    return json_error("403 Forbidden", "forbidden", "user is disabled")
                 }
+                clear_login_failures(mut state, normalized.clone())
+                let reply = cookie_response("200 OK", session_response_json(token, user), token, secure)
+                let id = user.id
+                state.sessions.push(Session { token: token.clone(), user_id: id, expires_at: expires_at })
+                return reply
             }
         }
-        if disabled_user {
-            json_error("403 Forbidden", "forbidden", "user is disabled")
-        } else {
-            unauthorized()
-        }
+        record_login_failure(mut state, normalized.clone(), now)
+        unauthorized()
     })?
 }
 
 priv fn change_password(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: PasswordRequest = std.json.decode(body)?
+    if !validate_password(request.new_password) { return invalid_password() }
     let token = session_credential(header_block)
     let salt = random_hex(16)?
     transact(dir, { mut state =>
@@ -626,6 +744,7 @@ priv fn me(dir: str, header_block: str) -> str
 priv fn create_user(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: UserRequest = std.json.decode(body)?
+    if !validate_password(request.password) { return invalid_password() }
     let token = session_credential(header_block)
     let salt = random_hex(16)?
     transact(dir, { mut state =>
@@ -635,10 +754,7 @@ priv fn create_user(dir: str, header_block: str, body: str) -> str
             } else if !valid_role(request.role) {
                 json_error("400 Bad Request", "invalid_role", "role must be admin or member")
             } else {
-                let duplicate = false
-                for i in 0..state.users.len() {
-                    if state.users[i].email == request.email { duplicate = true }
-                }
+                let duplicate = email_taken(state, request.email)
                 if duplicate {
                     json_error("409 Conflict", "conflict", "user already exists")
                 } else {
@@ -708,6 +824,9 @@ priv fn set_user_status(dir: str, header_block: str, body: str, user_id: u64) ->
                     json_error("409 Conflict", "last_admin", "at least one global administrator must remain enabled")
                 } else if user_at is .Some(at) {
                     state.users[at].disabled = request.disabled
+                    if request.disabled {
+                        state.sessions.retain({ session => session.user_id != user_id && session.impersonated_by_user_id != user_id })
+                    }
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
                         action: "user.status",
@@ -725,6 +844,17 @@ priv fn set_user_status(dir: str, header_block: str, body: str, user_id: u64) ->
     })?
 }
 
+priv fn team_name_exists(state: GatewayState, name: str, except_id: u64) -> bool {
+    for team in state.teams {
+        if team.id != except_id && team.name == name { return true }
+    }
+    false
+}
+
+priv fn invalid_team_name() -> str {
+    json_error("400 Bad Request", "invalid_team_name", "team name must be nonempty and not purely numeric")
+}
+
 priv fn create_team(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: TeamRequest = std.json.decode(body)?
@@ -734,10 +864,14 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
             if !is_admin(actor.role) {
                 forbidden()
             } else {
+                let .Some(name) = normalize_team_name(request.name.clone()) else { return invalid_team_name() }
+                if team_name_exists(state, name, 0) {
+                    return json_error("409 Conflict", "team_exists", "a team with this name already exists")
+                }
                 let id = allocate_id(mut state)
                 let team = Team {
                     id: id,
-                    name: request.name.clone(),
+                    name: name.clone(),
                     allowed_models: request.allowed_models.clone(),
                     members: [],
                     members_can_create_keys: request.members_can_create_keys,
@@ -751,8 +885,8 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
                 add_audit(mut state, AuditDetails {
                     actor: actor.email.clone(),
                     action: "team.create",
-                    target: request.name.clone(),
-                    detail: request.name.clone(),
+                    target: name.clone(),
+                    detail: name.clone(),
                 })
                 json_response("201 Created", response)
             }
@@ -771,8 +905,14 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
             if !is_admin(actor.role) {
                 forbidden()
             } else if team_index(state, team_id) is .Some(team_at) {
-                if !request.name.trim().is_empty() {
-                    state.teams[team_at].name = request.name.trim().clone()
+                // The console always sends the name. Teams that predate these
+                // rules must stay editable until someone renames them.
+                if request.name is .Some(raw_name) && raw_name.trim() != state.teams[team_at].name.trim() {
+                    let .Some(name) = normalize_team_name(raw_name.clone()) else { return invalid_team_name() }
+                    if team_name_exists(state, name, team_id) {
+                        return json_error("409 Conflict", "team_exists", "a team with this name already exists")
+                    }
+                    state.teams[team_at].name = name
                 }
                 if request.allowed_models is .Some(models) { state.teams[team_at].allowed_models = models.clone() }
                 if request.members_can_create_keys is .Some(value) { state.teams[team_at].members_can_create_keys = value }
@@ -1112,9 +1252,9 @@ priv fn apply_usage(mut state: GatewayState, mut log: RequestLog, tokens: TokenU
     log.completion_tokens = tokens.completion_tokens
     log.total_tokens = tokens.total_tokens
     if key_index(state, log.key_id) is .Some(at) {
-        state.keys[at].prompt_tokens += tokens.prompt_tokens
-        state.keys[at].completion_tokens += tokens.completion_tokens
-        state.keys[at].total_tokens += tokens.total_tokens
+        state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, tokens.prompt_tokens)
+        state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, tokens.completion_tokens)
+        state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, tokens.total_tokens)
     }
 }
 
@@ -1201,10 +1341,7 @@ priv fn create_invitation(dir: str, header_block: str, body: str) -> str
             } else if !valid_role(request.role) {
                 json_error("400 Bad Request", "invalid_role", "role must be admin or member")
             } else {
-                let duplicate = false
-                for i in 0..state.users.len() {
-                    if state.users[i].email == email { duplicate = true }
-                }
+                let duplicate = email_taken(state, email)
                 if duplicate {
                     json_error("409 Conflict", "conflict", "user already exists")
                 } else if invitation_team_ids(state, request.team_ids.clone()) is .Some(team_ids) {
@@ -1312,7 +1449,7 @@ priv fn get_invitation(dir: str, path: str) -> str
             json_error("410 Gone", "invite_revoked", "invitation has been revoked")
         } else if invitation.accepted_at > 0 {
             json_error("410 Gone", "invite_used", "invitation has already been used")
-        } else if invitation.expires_at > 0 && now_secs >= invitation.expires_at {
+        } else if invitation.expires_at == 0 || now_secs >= invitation.expires_at {
             json_error("410 Gone", "invite_expired", "invitation has expired")
         } else {
             json_response("200 OK", invite_lookup_json(state, invitation))
@@ -1325,8 +1462,8 @@ priv fn get_invitation(dir: str, path: str) -> str
 priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: AcceptInviteRequest = std.json.decode(body)?
-    if request.token.is_empty() || request.password.len() < 8 {
-        return json_error("400 Bad Request", "invalid_invitation", "token and a password of at least 8 characters are required")
+    if request.token.is_empty() || !validate_password(request.password) {
+        return json_error("400 Bad Request", "invalid_invitation", "token and a password of 8 to 128 characters are required")
     }
     let salt = random_hex(16)?
     let session_token = random_hex(24)?
@@ -1338,13 +1475,10 @@ priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
                 json_error("410 Gone", "invite_revoked", "invitation has been revoked")
             } else if invitation.accepted_at > 0 {
                 json_error("410 Gone", "invite_used", "invitation has already been used")
-            } else if invitation.expires_at > 0 && now_secs >= invitation.expires_at {
+            } else if invitation.expires_at == 0 || now_secs >= invitation.expires_at {
                 json_error("410 Gone", "invite_expired", "invitation has expired")
             } else {
-                let duplicate = false
-                for i in 0..state.users.len() {
-                    if state.users[i].email == invitation.email { duplicate = true }
-                }
+                let duplicate = email_taken(state, invitation.email)
                 if duplicate {
                     json_error("409 Conflict", "conflict", "user already exists")
                 } else {
@@ -1391,8 +1525,8 @@ priv fn signup(
     }
     let request: CredentialsRequest = std.json.decode(body)?
     let email = request.email.trim()
-    if email.is_empty() || !email.contains("@") || request.password.len() < 8 {
-        return json_error("400 Bad Request", "invalid_signup", "valid email and a password of at least 8 characters are required")
+    if email.is_empty() || !email.contains("@") || !validate_password(request.password) {
+        return json_error("400 Bad Request", "invalid_signup", "valid email and a password of 8 to 128 characters are required")
     }
     let salt = random_hex(16)?
     let session_token = random_hex(24)?
@@ -1400,10 +1534,7 @@ priv fn signup(
         if state.users.is_empty() {
             json_error("409 Conflict", "not_bootstrapped", "bootstrap an administrator first")
         } else {
-            let duplicate = false
-            for i in 0..state.users.len() {
-                if state.users[i].email == email { duplicate = true }
-            }
+            let duplicate = email_taken(state, email)
             if duplicate {
                 json_error("409 Conflict", "conflict", "user already exists")
             } else {
@@ -1485,6 +1616,7 @@ pub struct ManagementRequest {
     pub allow_signup: bool = false,
     pub default_signup_team_ids: Vec<u64> = [],
     pub default_signup_team: str = "",
+    pub bootstrap_token: str = "",
 }
 
 pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
@@ -1497,6 +1629,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
         allow_signup,
         default_signup_team_ids,
         default_signup_team,
+        bootstrap_token,
     } = request
     let .Some((method, raw_path)) = request_method_and_path(request_line) else { return .None }
     if !csrf_allowed(method, header_block) { return .Some(csrf_rejected()) }
@@ -1537,7 +1670,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
                 .Some(json_error("404 Not Found", "not_found", "invitation not found"))
             }
         } else if method == "POST" && path == "/api/auth/bootstrap" {
-            .Some(bootstrap(dir, body, secure)?)
+            .Some(bootstrap(dir, body, secure, header_block, bootstrap_token)?)
         } else if method == "POST" && path == "/api/auth/login" {
             .Some(login(dir, body, secure)?)
         } else if method == "POST" && path == "/api/auth/logout" {
@@ -1637,6 +1770,39 @@ priv struct AdmissionRequest {
     stream: bool = false,
     playground_key: u64 = 0,
     mcp_server: Option<McpServerDef> = .None,
+    // Estimated cost. Zero marks traffic that consumes no tokens.
+    tokens: u64 = DEFAULT_OUTPUT_TOKENS,
+    in_flight: Vec<TokenReservation> = [],
+}
+
+// Assumed output when a caller sets no limit. Reserving the whole remaining
+// budget instead would reduce every capped key to one request at a time.
+priv const DEFAULT_OUTPUT_TOKENS: u64 = 4096
+// Inline images inflate a body far beyond its token count.
+priv const MAX_PROMPT_ESTIMATE: u64 = 131072
+
+priv fn estimate_tokens(endpoint: str, body: str) -> u64 {
+    let raw = body.len() / 4 + 1
+    let prompt = if raw > MAX_PROMPT_ESTIMATE { MAX_PROMPT_ESTIMATE } else { raw }
+    if endpoint == "/v1/embeddings" { return prompt }
+    let doc = std.json.Doc.parse(body) ?? return sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS)
+    let output = 0u64
+    for name in ["max_tokens", "max_completion_tokens"] {
+        let limit = doc_u64(doc.root(), name)
+        if limit > output { output = limit }
+    }
+    if output == 0 { output = DEFAULT_OUTPUT_TOKENS }
+    let choices = doc_u64(doc.root(), "n")
+    if choices > 1 { output = if output > std.u64.MAX / choices { std.u64.MAX } else { output * choices } }
+    sat_add_u64(prompt, output)
+}
+
+priv fn reserved_tokens(reservations: Vec<TokenReservation>, key_id: u64) -> u64 {
+    let total = 0u64
+    for reservation in reservations {
+        if reservation.key_id == key_id { total = sat_add_u64(total, reservation.amount) }
+    }
+    total
 }
 
 priv struct Admission {
@@ -1646,6 +1812,9 @@ priv struct Admission {
     key_id: u64 = 0,
     team_id: u64 = 0,
     context: McpTeamContext = McpTeamContext {},
+    reserved: u64 = 0,
+    // Refused only because of requests still in flight.
+    contended: bool = false,
 }
 
 priv fn admission_error(access: Admission) -> str {
@@ -1705,11 +1874,20 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
         return reject_known(state, request, at, 429, "token_budget_exceeded")
     }
     if !ok { return reject_known(state, request, at, 429, "rpm_exceeded") }
-    state.keys[at].requests += 1
+    let reserving = key.max_tokens > 0 && request.tokens > 0
+    if reserving && sat_add_u64(key.total_tokens, reserved_tokens(request.in_flight, key.id)) >= key.max_tokens {
+        let refused = reject_known(state, request, at, 429, "token_budget_exceeded")
+        refused.contended = true
+        return refused
+    }
+    state.keys[at].requests = sat_add_u64(state.keys[at].requests, 1)
     state.keys[at].last_used_at = now
     state.keys[at].window_start = start
     state.keys[at].window_count = count
-    Admission { status: 200, error: "", key_id: key.id, team_id: key.team_id, context: ctx }
+    Admission {
+        status: 200, error: "", key_id: key.id, team_id: key.team_id, context: ctx,
+        reserved: if reserving { request.tokens } else { 0 },
+    }
 }
 
 priv fn authenticate_request(mut state: GatewayState, header: str, request: AdmissionRequest) -> Admission
@@ -1796,7 +1974,7 @@ test "issued and rotated virtual keys use bfrost prefix" {
                     password_hash: "hash",
                     role: "admin",
                 }],
-                sessions: [Session { token: "admin-token", user_id: 1 }],
+                sessions: [Session { token: "admin-token", user_id: 1, expires_at: 4102444800 }],
                 teams: [Team {
                     id: 10,
                     name: "team",
@@ -1863,10 +2041,10 @@ test "shared team isolates member keys usage and logs while team admin sees all"
                     User { id: 4, email: "bob@example.test", password_salt: "s", password_hash: "h", role: "member" },
                 ],
                 sessions: [
-                    Session { token: "tok-admin", user_id: 1 },
-                    Session { token: "tok-lead", user_id: 2 },
-                    Session { token: "tok-alice", user_id: 3 },
-                    Session { token: "tok-bob", user_id: 4 },
+                    Session { token: "tok-admin", user_id: 1, expires_at: 4102444800 },
+                    Session { token: "tok-lead", user_id: 2, expires_at: 4102444800 },
+                    Session { token: "tok-alice", user_id: 3, expires_at: 4102444800 },
+                    Session { token: "tok-bob", user_id: 4, expires_at: 4102444800 },
                 ],
                 teams: [Team {
                     id: 10,
@@ -2080,7 +2258,7 @@ test "invitation lifecycle hides secrets accepts users and isolates keys" {
                     password_hash: "hash",
                     role: "admin",
                 }],
-                sessions: [Session { token: "admin-token", user_id: 1 }],
+                sessions: [Session { token: "admin-token", user_id: 1, expires_at: 4102444800 }],
                 teams: [
                     Team { id: 10, name: "alpha", allowed_models: ["model"], members: [] },
                     Team { id: 11, name: "beta", allowed_models: ["model"], members: [] },
@@ -2159,8 +2337,8 @@ test "invitation validation revocation expiration and admin authorization" {
                     User { id: 2, email: "member@example.test", password_salt: "salt", password_hash: "hash", role: "member" },
                 ],
                 sessions: [
-                    Session { token: "admin-token", user_id: 1 },
-                    Session { token: "member-token", user_id: 2 },
+                    Session { token: "admin-token", user_id: 1, expires_at: 4102444800 },
+                    Session { token: "member-token", user_id: 2, expires_at: 4102444800 },
                 ],
                 teams: [Team { id: 10, name: "alpha", allowed_models: ["model"], members: [] }],
                 keys: [],
@@ -2344,4 +2522,256 @@ test "invitation query parsing splits routes and decodes percent escapes" {
     assert query_param("token=", "token") == .Some("")
     assert query_param("other=abc", "token").is_none()
     assert query_param("token=%ZZ", "token").is_none()
+}
+
+test "zero expiry invitations are expired" {
+    let invitation = Invitation {
+        id: 1, email: "invited@example.test", role: "member", token_hash: "hash",
+        created_by: "admin@example.test", expires_at: 0,
+    }
+    assert invitation_status(invitation, 100) == "expired"
+}
+
+test "login throttles normalized account failures and records an audit event" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_login_throttle", { dir =>
+            let user = make_user(1, NewUser {
+                email: "user@example.test", password: "correct-password", role: "member",
+            }, "salt")
+            save_state(dir, GatewayState {
+                users: [user], sessions: [], teams: [], keys: [], audit_logs: [], next_id: 2,
+            })?
+            assert login(dir, "{\"email\":\"user@example.test\",\"password\":\"correct-password\"}", false)?.starts_with("HTTP/1.1 200 OK")
+            for _ in 0..10u64 {
+                assert login(dir, "{\"email\":\"user@example.test\",\"password\":\"wrong-password\"}", false)?.starts_with("HTTP/1.1 401 Unauthorized")
+            }
+            let limited = login(dir, "{\"email\":\"USER@EXAMPLE.TEST\",\"password\":\"wrong-password\"}", false)?
+            assert limited.starts_with("HTTP/1.1 429 Too Many Requests")
+            assert limited.contains("rate_limited")
+            let saved = load_state(dir)?
+            let saw_audit = false
+            for entry in saved.audit_logs {
+                if entry.action == "auth.login_rate_limited" { saw_audit = true }
+            }
+            assert saw_audit
+            // Later attempts stay blocked without growing the audit log.
+            let before = saved.audit_logs.len()
+            assert login(dir, "{\"email\":\"user@example.test\",\"password\":\"correct-password\"}", false)?.starts_with("HTTP/1.1 429")
+            let after = load_state(dir)?
+            assert after.audit_logs.len() == before && after.login_failures.len() == 1
+            // Other accounts are unaffected, and an unknown one looks the same.
+            assert login(dir, "{\"email\":\"other@example.test\",\"password\":\"wrong-password\"}", false)?.starts_with("HTTP/1.1 401")
+            // The lockout ends once its window has passed.
+            for i in 0..after.login_failures.len() {
+                for j in 0..after.login_failures[i].timestamps.len() { after.login_failures[i].timestamps[j] -= 300 }
+            }
+            save_state(dir, after)?
+            assert login(dir, "{\"email\":\"user@example.test\",\"password\":\"correct-password\"}", false)?.starts_with("HTTP/1.1 200 OK")
+        })?
+    }
+}
+
+test "login failure tracking is bounded and keeps active lockouts" {
+    let state = empty_state()
+    for _ in 0..LOGIN_FAILURE_LIMIT { record_login_failure(mut state, "victim@example.test", 100) }
+    for i in 0..MAX_LOGIN_FAILURE_ACCOUNTS + 50 { record_login_failure(mut state, "spray$i@example.test", 100) }
+    assert state.login_failures.len() == MAX_LOGIN_FAILURE_ACCOUNTS
+    assert login_failure_count(state, "victim@example.test") == LOGIN_FAILURE_LIMIT
+    let long = ""
+    for _ in 0..MAX_EMAIL_BYTES + 1 { long.push("a") }
+    record_login_failure(mut state, long, 100)
+    assert login_failure_count(state, long) == 0
+    prune_login_failures(mut state, 400)
+    assert state.login_failures.is_empty()
+}
+
+test "addresses that differ only in case keep their own accounts" {
+    let upper = make_user(1, NewUser { email: "User@example.test", password: "upper-password", role: "admin" }, "a")
+    let lower = make_user(2, NewUser { email: "user@example.test", password: "lower-password", role: "member" }, "b")
+    let state = GatewayState { users: [upper, lower], sessions: [], teams: [], keys: [], audit_logs: [], next_id: 3 }
+    for (email, id) in [("User@example.test", 1u64), ("user@example.test", 2u64), ("USER@example.test", 1u64)] {
+        let .Some(user) = login_user(state, email) else {
+            assert false
+            return
+        }
+        assert user.id == id
+    }
+    assert login_user(state, "nobody@example.test").is_none()
+    assert email_taken(state, " USER@EXAMPLE.TEST ")
+}
+
+test "teams with legacy names stay editable" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_legacy_teams", { dir =>
+            save_state(dir, GatewayState {
+                users: [User { id: 1, email: "admin@example.test", password_salt: "salt", password_hash: "hash", role: "admin" }],
+                sessions: [Session { token: "admin", user_id: 1, expires_at: now_epoch_secs() + 3600 }],
+                teams: [
+                    Team { id: 10, name: "42", allowed_models: ["model"], members: [] },
+                    Team { id: 11, name: "same", allowed_models: ["model"], members: [] },
+                    Team { id: 12, name: "same", allowed_models: ["model"], members: [] },
+                ],
+                keys: [], audit_logs: [], next_id: 13,
+            })?
+            let header = "Authorization: Bearer admin\r\n"
+            assert update_team(dir, header, "{\"name\":\"42\",\"allowed_models\":[\"other\"]}", 10)?.starts_with("HTTP/1.1 200 OK")
+            assert update_team(dir, header, "{\"name\":\"same\",\"allowed_models\":[\"other\"]}", 12)?.starts_with("HTTP/1.1 200 OK")
+            assert update_team(dir, header, "{\"name\":\"43\"}", 10)?.contains("invalid_team_name")
+            assert update_team(dir, header, "{\"name\":\"same\"}", 10)?.contains("team_exists")
+            assert load_state(dir)?.teams[2].allowed_models == ["other"]
+        })?
+    }
+}
+
+test "admission estimates follow the requested output" {
+    let path = "/v1/chat/completions"
+    assert estimate_tokens(path, "{}") == 1 + DEFAULT_OUTPUT_TOKENS
+    assert estimate_tokens(path, "{\"max_tokens\":100}") == 5 + 100
+    assert estimate_tokens(path, "{\"max_completion_tokens\":100,\"n\":3}") == 9 + 300
+    assert estimate_tokens(path, "{\"max_tokens\":18446744073709551615,\"n\":9}") == std.u64.MAX
+    assert estimate_tokens("/v1/embeddings", "{\"input\":\"hi\"}") == 4
+}
+
+test "a configured bootstrap token guards the management route" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_bootstrap_token", { dir =>
+            let body = "{\"email\":\"admin@example.test\",\"password\":\"admin-password\"}"
+            for (header, status) in [("", "403"), ("X-Bootstrap-Token: wrong\r\n", "403"), ("X-Bootstrap-Token: secret\r\n", "201")] {
+                let .Some(response) = management_response(dir, ManagementRequest {
+                    request_line: "POST /api/auth/bootstrap HTTP/1.1", header_block: header.clone(), body: body.clone(),
+                    bootstrap_token: "secret",
+                }) else {
+                    assert false
+                    return
+                }
+                assert response.starts_with("HTTP/1.1 $status")
+            }
+        })?
+    }
+}
+
+test "team names are trimmed unique and never numeric" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_team_names", { dir =>
+            let state = GatewayState {
+                users: [User { id: 1, email: "admin@example.test", password_salt: "salt", password_hash: "hash", role: "admin" }],
+                sessions: [Session { token: "admin", user_id: 1, expires_at: now_epoch_secs() + 3600 }],
+                teams: [Team { id: 10, name: "alpha", allowed_models: ["model"], members: [] }],
+                keys: [], audit_logs: [], next_id: 11,
+            }
+            save_state(dir, state)?
+            let header = "Authorization: Bearer admin\r\n"
+            assert create_team(dir, header, "{\"name\":\"  beta  \",\"allowed_models\":[\"model\"]}")?.starts_with("HTTP/1.1 201 Created")
+            assert create_team(dir, header, "{\"name\":\"beta\",\"allowed_models\":[]}")?.contains("team_exists")
+            assert create_team(dir, header, "{\"name\":\"42\",\"allowed_models\":[]}")?.contains("invalid_team_name")
+            assert create_team(dir, header, "{\"name\":\"   \",\"allowed_models\":[]}")?.starts_with("HTTP/1.1 400 Bad Request")
+            let saved = load_state(dir)?
+            let beta_id = saved.teams[1].id
+            assert update_team(dir, header, "{\"name\":\"alpha\"}", beta_id)?.contains("team_exists")
+            assert update_team(dir, header, "{\"name\":\"\"}", beta_id)?.starts_with("HTTP/1.1 400 Bad Request")
+            assert update_team(dir, header, "{\"name\":\"42\"}", beta_id)?.contains("invalid_team_name")
+            assert update_team(dir, header, "{\"allowed_models\":[]}", beta_id)?.starts_with("HTTP/1.1 200 OK")
+        })?
+    }
+}
+
+test "disabling a user revokes direct and impersonated sessions" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_disable_sessions", { dir =>
+            let future = now_epoch_secs() + 3600
+            let state = GatewayState {
+                users: [
+                    User { id: 1, email: "admin@example.test", password_salt: "salt", password_hash: "hash", role: "admin" },
+                    User { id: 2, email: "member@example.test", password_salt: "salt", password_hash: "hash", role: "member" },
+                    User { id: 3, email: "other@example.test", password_salt: "salt", password_hash: "hash", role: "member" },
+                ],
+                sessions: [
+                    Session { token: "admin", user_id: 1, expires_at: future },
+                    Session { token: "member", user_id: 2, expires_at: future },
+                    Session { token: "child", user_id: 2, impersonated_by_user_id: 1, expires_at: future },
+                    Session { token: "other", user_id: 3, expires_at: future },
+                ],
+                teams: [], keys: [], audit_logs: [], next_id: 10,
+            }
+            save_state(dir, state)?
+            let response = set_user_status(dir, "Authorization: Bearer admin\r\n", "{\"disabled\":true}", 2)?
+            assert response.starts_with("HTTP/1.1 200 OK")
+            let saved = load_state(dir)?
+            assert saved.sessions.len() == 2
+            for session in saved.sessions {
+                assert session.user_id != 2 && session.impersonated_by_user_id != 2
+            }
+        })?
+    }
+}
+
+test "bootstrap token comparison rejects missing and duplicate headers" {
+    assert bootstrap_token_allowed("", "")
+    assert bootstrap_token_allowed("X-Bootstrap-Token: secret\r\n", "secret")
+    assert !bootstrap_token_allowed("", "secret")
+    assert !bootstrap_token_allowed("X-Bootstrap-Token: wrong\r\n", "secret")
+    assert !bootstrap_token_allowed("X-Bootstrap-Token: secret\r\nX-Bootstrap-Token: secret\r\n", "secret")
+}
+
+test "bootstrap rejects short and overlong passwords" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_password_policy", { dir =>
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"short\"}", false, "", "")?.starts_with("HTTP/1.1 400 Bad Request")
+            let long_password = ""
+            for _ in 0..129u64 { long_password.push("a") }
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"$long_password\"}", false, "", "")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert load_state(dir)?.users.is_empty()
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"12345678\"}", false, "", "")?.starts_with("HTTP/1.1 201 Created")
+            assert bootstrap(dir, "{\"email\":\"duplicate@example.test\",\"password\":\"short\"}", false, "", "")?.starts_with("HTTP/1.1 409 Conflict")
+        })?
+    }
+}
+
+test "all password routes reject short and overlong passwords" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_password_routes", { dir =>
+            let future = now_epoch_secs() + 3600
+            let admin = make_user(1, NewUser {
+                email: "admin@example.test", password: "admin-password", role: "admin",
+            }, "salt")
+            let invitation = Invitation {
+                id: 2, email: "invited@example.test", role: "member",
+                token_hash: hash_secret("invite-token", "2"), created_by: "admin@example.test",
+                expires_at: future,
+            }
+            save_state(dir, GatewayState {
+                users: [admin],
+                sessions: [Session { token: "admin", user_id: 1, expires_at: future }],
+                teams: [], keys: [], audit_logs: [], invitations: [invitation], next_id: 3,
+            })?
+            let header = "Authorization: Bearer admin\r\n"
+            let long_password = ""
+            for _ in 0..129u64 { long_password.push("a") }
+            assert create_user(dir, header, "{\"email\":\"short@example.test\",\"password\":\"short\",\"role\":\"member\"}")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert create_user(dir, header, "{\"email\":\"long@example.test\",\"password\":\"$long_password\",\"role\":\"member\"}")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert change_password(dir, header, "{\"current_password\":\"admin-password\",\"new_password\":\"short\"}")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert change_password(dir, header, "{\"current_password\":\"admin-password\",\"new_password\":\"$long_password\"}")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert accept_invitation(dir, "{\"token\":\"invite-token\",\"password\":\"short\"}", false)?.starts_with("HTTP/1.1 400 Bad Request")
+            assert accept_invitation(dir, "{\"token\":\"invite-token\",\"password\":\"$long_password\"}", false)?.starts_with("HTTP/1.1 400 Bad Request")
+            assert signup(dir, "{\"email\":\"self@example.test\",\"password\":\"short\"}", false, true, [], "")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert signup(dir, "{\"email\":\"self@example.test\",\"password\":\"$long_password\"}", false, true, [], "")?.starts_with("HTTP/1.1 400 Bad Request")
+            let saved = load_state(dir)?
+            assert saved.users.len() == 1 && saved.invitations[0].accepted_at == 0
+        })?
+    }
+}
+
+test "usage counters saturate instead of overflowing" {
+    let key = make_virtual_key(1, 1, "key", "secret")
+    let state = GatewayState { users: [], sessions: [], teams: [], keys: [key], audit_logs: [], next_id: 2 }
+    state.keys[0].prompt_tokens = std.u64.MAX - 1
+    state.keys[0].completion_tokens = std.u64.MAX - 2
+    state.keys[0].total_tokens = std.u64.MAX - 3
+    let log = RequestLog { id: 0, key_id: 1, team_id: 1, model: "model", status: 200 }
+    apply_usage(mut state, mut log, TokenUsage {
+        prompt_tokens: 10, completion_tokens: 20, total_tokens: 30,
+    })
+    assert state.keys[0].prompt_tokens == std.u64.MAX
+    assert state.keys[0].completion_tokens == std.u64.MAX
+    assert state.keys[0].total_tokens == std.u64.MAX
 }

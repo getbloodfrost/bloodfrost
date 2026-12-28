@@ -151,9 +151,10 @@ def read_upstream_request(
 
 
 @contextlib.contextmanager
-def start_gateway(binary: Path, args: list[str]):
+def start_gateway(binary: Path, args: list[str], env: dict[str, str] | None = None):
     proc = subprocess.Popen(
         [str(binary), *args],
+        env={**os.environ, **env} if env else None,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -939,6 +940,10 @@ def test_hardening(binary: Path) -> None:
             opt = call("POST", options, {"email": email})
             assert opt["allowCredentials"] == [] and opt["userVerification"] == "required"
         call("PUT", f"/api/users/{uid}/status", {"disabled": False}, ah)
+        # Disabling revokes sessions for good. Re-enabling must not revive them.
+        call("GET", "/api/auth/me", headers=mh, status=401)
+        assert not call("GET", "/api/auth/status", headers=mh)["authenticated"]
+        mh = login(member)
         jar = switch(start, browser(token))
         assert jar["bf_session"]["max-age"] == "1800" and jar["bf_admin_session"].value == token
         ih = browser(jar["bf_session"].value, token)
@@ -1010,6 +1015,119 @@ def test_hardening(binary: Path) -> None:
         assert login(member)
         registration = call("POST", "/api/auth/passkey/register/options", {}, mh)
         assert registration["authenticatorSelection"]["userVerification"] == "required"
+        # Failed logins lock one address, not the gateway. Unknown addresses look the same.
+        for email in (member["email"], "unknown@test"):
+            bad = {"email": email, "password": "wrong-password"}
+            for _ in range(10):
+                call("POST", "/api/auth/login", bad, status=401)
+            call("POST", "/api/auth/login", dict(bad, email=email.upper()), status=429, error="rate_limited")
+        call("POST", "/api/auth/login", member, status=429)
+        assert login(dict(admin, password="updated-password"))
+        rows = json.loads((Path(td) / "state.json").read_text())["audit_logs"]
+        assert sum(row["action"] == "auth.login_rate_limited" for row in rows) == 2
+
+
+def test_bootstrap_token(binary: Path) -> None:
+    creds = {"email": "owner@test", "password": "owner-password"}
+    route = "/api/auth/bootstrap"
+    with tempfile.TemporaryDirectory() as td:
+        args = ["--upstream", "127.0.0.1:1", "--models", "chat", "--state", td]
+        with start_gateway(binary, args, {"BLOODFROST_BOOTSTRAP_TOKEN": "setup-secret"}) as (port, _):
+            for headers in (None, {"X-Bootstrap-Token": "wrong"}):
+                code, _, body = http_json(port, "POST", route, creds, headers)
+                expect(code == 403 and body["error"]["type"] == "bootstrap_token_required", f"unguarded setup: {code} {body}")
+            expect(not http_json(port, "GET", "/api/auth/status")[2]["bootstrapped"], "rejected setup created a user")
+            expect(http_json(port, "POST", route, creds, {"X-Bootstrap-Token": "setup-secret"})[0] == 201, "valid token refused")
+
+
+def test_token_reservations(binary: Path) -> None:
+    """A capped key must get its budget back however a request ends."""
+    with tempfile.TemporaryDirectory() as td, socket.socket() as up, socket.socket() as dead:
+        up.bind(LOCALHOST)
+        up.listen(32)
+        up.settimeout(TIMEOUT)
+        dead.bind(LOCALHOST)
+        addr = f"127.0.0.1:{up.getsockname()[1]}"
+        models = {"chat": "local", "claude": "claude", "down": "down"}
+        cfg = Path(td) / "gateway.json"
+        cfg.write_text(json.dumps({
+            "state_dir": td, "cache_max_entries": 10,
+            "upstreams": [{"name": "local", "addr": addr}, {"name": "claude", "addr": f"http://{addr}", "provider": "anthropic"},
+                          {"name": "down", "addr": f"127.0.0.1:{dead.getsockname()[1]}"}],
+            "routes": [{"model": m, "targets": [{"upstream": u, "model": m}]} for m, u in models.items()],
+        }))
+        with start_gateway(binary, ["--config", str(cfg)]) as (port, _):
+            creds = {"email": "owner@test", "password": "owner-password"}
+            http_json(port, "POST", "/api/auth/bootstrap", creds)
+            ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+            team = http_json(port, "POST", "/api/teams", {"name": "capped", "allowed_models": list(models)}, ah)[2]
+
+            def issue(cap):
+                spec = {"name": f"cap-{cap}", "team_id": team["id"], "max_tokens": cap}
+                return "Bearer " + http_json(port, "POST", "/api/virtual-keys", spec, ah)[2]["key"]
+
+            def open_request(auth, model="chat", **extra):
+                body = json.dumps({"model": model, "messages": [], **extra}).encode()
+                caller = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+                caller.sendall(CHAT_LINE + f"\r\nHost: local\r\nAuthorization: {auth}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                return caller
+
+            def accept(caller):
+                if up not in select.select([up, caller], [], [], TIMEOUT)[0]:
+                    raise AssertionError(f"request not admitted: {recv_all(caller)[:200]!r}")
+                peer = up.accept()[0]
+                peer.settimeout(TIMEOUT)
+                recv_until(peer, b"\r\n\r\n")
+                return peer
+
+            tight = issue(1000)
+            ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+            endings = {
+                "normal": ({}, ok),
+                "cache fill": ({"temperature": 0}, ok),
+                "streaming": ({"stream": True}, SSE_HEAD + SSE_CHUNK_1 + SSE_CHUNK_2),
+                "upstream error": ({}, b"HTTP/1.1 500 Oops\r\nContent-Length: 2\r\n\r\n{}"),
+                "premature EOF": ({}, b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{}"),
+                "silent EOF": ({}, b""),
+                "truncated translation": ({"model": "claude"}, b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{}"),
+                "malformed translation": ({"model": "claude"}, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{"),
+            }
+            for label, (extra, reply) in endings.items():
+                with open_request(tight, **extra) as caller, accept(caller) as peer:
+                    with open_request(tight) as rival:
+                        status, _, body = parse_http(recv_all(rival))
+                        expect(status == 429 and b"token_budget_exceeded" in body, f"{label}: concurrent spend allowed: {status}")
+                    peer.sendall(reply)
+                    peer.shutdown(socket.SHUT_WR)
+                    got = recv_all(caller)
+                    if label.endswith("translation"):
+                        expect(parse_http(got)[0] == 502 or label.startswith("malformed"), f"{label}: {got[:200]!r}")
+            with open_request(tight, temperature=0) as caller:
+                expect(parse_http(recv_all(caller))[1].get("x-bloodfrost-cache") == "HIT", "expected cache hit")
+            with open_request(tight, model="down") as caller:
+                expect(parse_http(recv_all(caller))[0] == 502, "expected dead upstream")
+            for prefix in (b"", SSE_HEAD + SSE_CHUNK_1):
+                caller = open_request(tight, stream=True)
+                with accept(caller) as peer:
+                    if prefix:
+                        peer.sendall(prefix)
+                        recv_until(caller, SSE_CHUNK_1)
+                    caller.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    caller.close()
+                    recv_all(peer)  # The request body may still be queued. EOF proves the close.
+            with open_request(tight) as caller, accept(caller) as peer:
+                peer.sendall(ok)
+                expect(parse_http(recv_all(caller))[0] == 200, "budget still held after every ending")
+
+            # A generous cap must not serialize requests that omit max_tokens.
+            generous = issue(1_000_000)
+            callers = [open_request(generous) for _ in range(8)]
+            for caller, peer in [(c, accept(c)) for c in callers]:
+                with peer:
+                    peer.sendall(ok)
+            for caller in callers:
+                with caller:
+                    expect(parse_http(recv_all(caller))[0] == 200, "generous cap refused concurrency")
 
 
 def test_hot_store(binary: Path) -> None:
@@ -1347,6 +1465,8 @@ TESTS = (
     ("mcp_dns", lambda b: test_mcp_address(b, "localhost")),
     ("mcp_short", lambda b: test_mcp_address(b, "127.0.0.1", truncated=True)),
     ("hardening", test_hardening),
+    ("bootstrap_token", test_bootstrap_token),
+    ("token_reservations", test_token_reservations),
     ("hot_store", test_hot_store),
     ("drain_and_recovery", test_drain_and_recovery),
     ("retention", test_retention),

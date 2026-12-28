@@ -112,6 +112,7 @@ priv struct Response {
     first_line: bool,
     no_body: bool,
     is_sse: bool,
+    cap_body: bool,
 }
 
 priv fn new_response_framer() -> Response {
@@ -127,6 +128,7 @@ priv fn new_response_framer() -> Response {
         first_line: true,
         no_body: false,
         is_sse: false,
+        cap_body: false,
     }
 }
 
@@ -395,8 +397,34 @@ priv fn valid_buffered_framing(response: Response) -> bool {
         !(response.state == UNFRAMED && (response.chunked || response.first_line))
 }
 
+priv fn invalid_translated_framing(response: Response) -> bool {
+    if response.invalid || (response.has_te && (!response.chunked || response.has_length)) {
+        return true
+    }
+    response.state == UNFRAMED &&
+        (response.first_line || response.has_length || response.has_te || response.chunked)
+}
+
+// Translated responses must not turn a truncated upstream body into a normal
+// response. Only DONE, or a genuinely close-delimited UNFRAMED body, is complete.
+priv fn valid_translated_framing(response: Response) -> bool {
+    if invalid_translated_framing(response) { return false }
+    response.state == DONE || response.state == UNFRAMED
+}
+
+priv fn append_decoded_body_byte(mut response: Response, mut out_body: std.bytes.Bytes, c: u8) -> bool {
+    if response.cap_body && out_body.len() >= MAX_TRANSLATED_BODY {
+        response.invalid = true
+        response.state = UNFRAMED
+        return false
+    }
+    if out_body.len() < MAX_TRANSLATED_BODY { out_body.push_byte(c) }
+    true
+}
+
 priv fn consume_decoded_body(mut response: Response, mut line: std.bytes.Bytes, mut out_body: std.bytes.Bytes, data: [u8]) -> bool {
     for i in 0..data.len() {
+        if response.cap_body && response.invalid { return false }
         let c = data[i]
         let state = response.state
         if state == HEADERS || state == TRAILERS || state == CHUNK_SIZE {
@@ -404,6 +432,11 @@ priv fn consume_decoded_body(mut response: Response, mut line: std.bytes.Bytes, 
                 let end = line.len() - 2
                 if state == HEADERS {
                     parse_header(mut response, line.view_of(), end)
+                    if response.cap_body && response.has_length && response.length > MAX_TRANSLATED_BODY {
+                        response.invalid = true
+                        response.state = UNFRAMED
+                        return false
+                    }
                 } else if state == TRAILERS {
                     if end == 0 { response.state = DONE }
                 } else {
@@ -422,15 +455,15 @@ priv fn consume_decoded_body(mut response: Response, mut line: std.bytes.Bytes, 
                 line.clear()
             }
         } else if state == LENGTH {
-            if out_body.len() < MAX_TRANSLATED_BODY { out_body.push_byte(c) }
+            if !append_decoded_body_byte(mut response, mut out_body, c) { return false }
             if response.remaining > 0 { response.remaining -= 1 }
             if response.remaining == 0 { response.state = DONE }
         } else if state == CHUNK_DATA {
-            if out_body.len() < MAX_TRANSLATED_BODY { out_body.push_byte(c) }
+            if !append_decoded_body_byte(mut response, mut out_body, c) { return false }
             if response.remaining > 0 { response.remaining -= 1 }
             if response.remaining == 0 { response.state = CHUNK_CR }
         } else if state == UNFRAMED {
-            if out_body.len() < MAX_TRANSLATED_BODY { out_body.push_byte(c) }
+            if !append_decoded_body_byte(mut response, mut out_body, c) { return false }
         } else if state == CHUNK_CR {
             if c == '\r' {
                 response.state = CHUNK_LF
@@ -541,25 +574,55 @@ priv fn client_disconnected(client: std.os.Fd, events: Vec<std.sys.PollEvent>) -
     false
 }
 
-priv fn poll_peer_or_client(client: std.os.Fd, conn: UpstreamConn, mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) -> u64
-    needs { std.sys.Net, std.sys.Poll } {
-    if upstream_has_buffered(conn) { return 1 }
+// Bounds how long an attempt waits for upstream bytes. The first limit covers
+// the whole header block and the wait for the first body bytes, because some
+// servers send headers before prefill. The idle limit then restarts on each read.
+@derive(Copy)
+priv struct ReadWindow {
+    first_ms: u64 = UPSTREAM_HEADER_TIMEOUT_MS,
+    idle_ms: u64 = UPSTREAM_IDLE_READ_TIMEOUT_MS,
+    timer: std.time.Timer,
+    body_reads: u64 = 0,
+}
+
+priv fn window_limit(window: ReadWindow) -> u64 {
+    // The read that completes the headers may carry no body.
+    if window.body_reads > 1 { window.idle_ms } else { window.first_ms }
+}
+
+priv fn window_advance(mut window: ReadWindow, response: Response) needs { std.sys.Clock } {
+    // A trickled header block must not extend its own deadline.
+    if response.state == HEADERS { return }
+    window.body_reads += 1
+    window.timer = std.time.Timer.start()
+}
+
+@derive(Copy, Eq)
+priv enum PeerEvent { Waiting, Ready, ClientGone, TimedOut }
+
+priv fn poll_peer_or_client(
+    client: std.os.Fd, conn: UpstreamConn, mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>, window: ReadWindow,
+) -> PeerEvent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if upstream_has_buffered(conn) { return .Ready }
+    let .Some(slice_ms) = deadline_slice(window.timer, window_limit(window)) else { return .TimedOut }
     let interest = std.sys.Interest.of(.Readable)
     if upstream_wants_write(conn) {
         interest = interest.with(.Writable)
     }
     upstream_poll_modify(conn, mut poller, std.sys.Token { raw: 1 }, interest) catch {
-        std.sys.IoError { .. } => return 2
+        std.sys.IoError { .. } => return .ClientGone
     }
-    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(50000000)) catch {
-        std.sys.IoError { .. } => return 2
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(slice_ms * 1000000)) catch {
+        std.sys.IoError { .. } => return .ClientGone
     }
-    if ready == 0 { return 0 }
-    if client_disconnected(client, events) { return 2 }
+    if ready == 0 { return .Waiting }
+    if client_disconnected(client, events) { return .ClientGone }
     for event in events {
-        if event.token.raw == 1 { return 1 }
+        if event.token.raw == 1 { return .Ready }
     }
-    0
+    .Waiting
 }
 
 priv fn consume_and_send(client: std.os.Fd, bytes: [u8], mut response: Response, mut line: std.bytes.Bytes, mut capture: UsageCapture) -> (bool, bool)
@@ -575,14 +638,17 @@ priv fn consume_and_send(client: std.os.Fd, bytes: [u8], mut response: Response,
 }
 
 // A fallback attempt retains bytes only until the status line is known.
-priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller) -> (UpstreamConn, AttemptResult, std.bytes.Bytes)
-    needs { std.sys.Net, std.sys.Poll } {
+priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, window: ReadWindow) -> (UpstreamConn, AttemptResult, std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let incoming = std.bytes.Bytes.new()
     let events = Vec.new<std.sys.PollEvent>()
     loop {
-        let ready = poll_peer_or_client(client, conn, mut poller, mut events)
-        if ready == 0 { continue }
-        if ready == 2 { return (conn, .Stop, incoming) }
+        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+            .Waiting => continue,
+            .ClientGone => return (conn, .Stop, incoming),
+            .TimedOut => return (conn, .Retry, incoming),
+            .Ready => {}
+        }
         let (next_conn, status) = upstream_recv(move conn, mut incoming)
         conn = next_conn
         match status {
@@ -603,8 +669,11 @@ priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.
 
 // The final attempt never waits for a status line: every read is offered to the
 // framer and its safe prefix is sent before the next read.
-priv fn stream_response_passthrough(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, initial: std.bytes.Bytes, mut capture: UsageCapture) -> (UpstreamConn, AttemptResult)
-    needs { std.sys.Net, std.sys.Poll } {
+priv fn stream_response_passthrough(
+    client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller,
+    initial: std.bytes.Bytes, mut capture: UsageCapture, move window: ReadWindow,
+) -> (UpstreamConn, AttemptResult)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     reset_usage_capture(mut capture)
     defer finish_usage_capture(mut capture)
     let incoming = std.bytes.Bytes.new()
@@ -613,11 +682,17 @@ priv fn stream_response_passthrough(client: std.os.Fd, move conn: UpstreamConn, 
     let (sent, done) = consume_and_send(client, initial.view_of(), mut response, mut line, mut capture)
     if !sent { return (conn, .Stop) }
     if done { return (conn, .Done) }
+    let silent = initial.is_empty()
+    window_advance(mut window, response)
     let events = Vec.new<std.sys.PollEvent>()
     loop {
-        let ready = poll_peer_or_client(client, conn, mut poller, mut events)
-        if ready == 0 { continue }
-        if ready == 2 { return (conn, .Stop) }
+        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+            .Waiting => continue,
+            .ClientGone => return (conn, .Stop),
+            // Nothing reached the client yet, so the caller can still answer 502.
+            .TimedOut => return (conn, if silent { .Retry } else { .Stop }),
+            .Ready => {}
+        }
         let start = incoming.len()
         let (next_conn, status) = upstream_recv(move conn, mut incoming)
         conn = next_conn
@@ -633,28 +708,49 @@ priv fn stream_response_passthrough(client: std.os.Fd, move conn: UpstreamConn, 
                 let (sent, done) = consume_and_send(client, bytes, mut response, mut line, mut capture)
                 if !sent { return (conn, .Stop) }
                 if done { return (conn, .Done) }
+                silent = false
+                window_advance(mut window, response)
                 incoming.clear()
             }
         }
     }
 }
 
+priv fn fail_translated_response(client: std.os.Fd, move conn: UpstreamConn, mut capture: UsageCapture, sse_started: bool) -> (UpstreamConn, AttemptResult)
+    needs { std.sys.Net } {
+    capture.status = 502
+    // HTTP status cannot be changed after an SSE response has started. Close
+    // without a terminal chunk so clients cannot mistake truncation for [DONE].
+    if sse_started { return (conn, .Stop) }
+    let err_resp = json_error("502 Bad Gateway", "bad_gateway", "upstream returned a truncated or invalid response")
+    std.sys.Net.send(client, err_resp) catch {
+        std.sys.IoError { .. } => return (conn, .Stop)
+    }
+    (conn, .Done)
+}
+
 priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, initial: std.bytes.Bytes, mode: TranslateMode, public_model: str, client_wants_stream: bool, mut capture: UsageCapture) -> (UpstreamConn, AttemptResult)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     reset_usage_capture(mut capture)
     let incoming = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
     let body_buf = std.bytes.Bytes.new()
     let response = new_response_framer()
+    response.cap_body = true
+    let window = ReadWindow { timer: std.time.Timer.start() }
     let sse_started = false
     let oa_to_ant = new_openai_to_anthropic_sse(public_model)
     let ant_to_oa = new_anthropic_to_openai_sse(public_model)
 
     let done = consume_decoded_body(mut response, mut line, mut body_buf, initial.view_of())
     capture.status = response.status
+    window_advance(mut window, response)
 
     let events = Vec.new<std.sys.PollEvent>()
     loop {
+        if invalid_translated_framing(response) {
+            return fail_translated_response(client, move conn, mut capture, sse_started)
+        }
         let headers_done = response.state != HEADERS
         let use_sse = headers_done && response.status < 400 && (response.is_sse || client_wants_stream)
         if use_sse {
@@ -676,25 +772,37 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
             }
         }
         if done { break }
-        let ready = poll_peer_or_client(client, conn, mut poller, mut events)
-        if ready == 0 { continue }
-        if ready == 2 { return (conn, .Stop) }
+        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+            .Waiting => continue,
+            .ClientGone => return (conn, .Stop),
+            .TimedOut => return fail_translated_response(client, move conn, mut capture, sse_started),
+            .Ready => {}
+        }
         let start = incoming.len()
         let (next_conn, status) = upstream_recv(move conn, mut incoming)
         conn = next_conn
         match status {
             .Blocked => continue,
-            .Eof => break,
-            .Error => return (conn, .Stop),
+            .Eof => {
+                if !valid_translated_framing(response) {
+                    return fail_translated_response(client, move conn, mut capture, sse_started)
+                }
+                break
+            }
+            .Error => return fail_translated_response(client, move conn, mut capture, sse_started),
             .Data { .. } => {
                 let bytes = incoming.view_range(start, incoming.len())
                 done = consume_decoded_body(mut response, mut line, mut body_buf, bytes)
                 capture.status = response.status
+                window_advance(mut window, response)
                 incoming.clear()
             }
         }
     }
 
+    if !valid_translated_framing(response) {
+        return fail_translated_response(client, move conn, mut capture, sse_started)
+    }
     if sse_started {
         let tail = match mode {
             .AnthropicToOpenAi => finish_openai_to_anthropic_sse(mut oa_to_ant),
@@ -826,7 +934,7 @@ priv fn forward_target(
     let initial = std.bytes.Bytes.new()
     let active_conn = conn_after_send
     if has_fallback {
-        let (next_conn, status, buffered) = read_status(client, move active_conn, mut poller)
+        let (next_conn, status, buffered) = read_status(client, move active_conn, mut poller, ReadWindow { timer: std.time.Timer.start() })
         active_conn = next_conn
         if status is .Retry {
             upstream_poll_deregister(active_conn, mut poller)
@@ -846,7 +954,9 @@ priv fn forward_target(
         fetch_upstream_bounded(client, move active_conn, mut poller, move initial, mut candidate, mut capture)
     } else {
         match mode {
-            .Passthrough => stream_response_passthrough(client, move active_conn, mut poller, initial, mut capture),
+            .Passthrough => stream_response_passthrough(
+                client, move active_conn, mut poller, initial, mut capture, ReadWindow { timer: std.time.Timer.start() },
+            ),
             .AnthropicToOpenAi | .OpenAiToAnthropic => stream_response_translated(
                 client,
                 move active_conn,
@@ -1014,5 +1124,130 @@ test "buffered responses stop at the declared length and reject malformed framin
         let bytes = std.bytes.of_str(wire)
         let _ = consume_decoded_body(mut response, mut line, mut decoded, bytes.view_of())
         assert !valid_buffered_framing(response)
+    }
+}
+
+test "translated framing rejects truncation malformed chunks and overflow" {
+    let line = std.bytes.Bytes.new()
+    let decoded = std.bytes.Bytes.new()
+    let response = new_response_framer()
+    response.cap_body = true
+
+    let close_delimited = std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}")
+    assert !consume_decoded_body(mut response, mut line, mut decoded, close_delimited.view_of())
+    assert valid_translated_framing(response)
+
+    response = new_response_framer()
+    response.cap_body = true
+    line.clear()
+    decoded.clear()
+    let short_length = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n12")
+    assert !consume_decoded_body(mut response, mut line, mut decoded, short_length.view_of())
+    assert !valid_translated_framing(response)
+
+    response = new_response_framer()
+    response.cap_body = true
+    line.clear()
+    decoded.clear()
+    let short_chunk = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n")
+    assert !consume_decoded_body(mut response, mut line, mut decoded, short_chunk.view_of())
+    assert !valid_translated_framing(response)
+
+    response = new_response_framer()
+    response.cap_body = true
+    line.clear()
+    decoded.clear()
+    let malformed_chunk = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    assert !consume_decoded_body(mut response, mut line, mut decoded, malformed_chunk.view_of())
+    assert invalid_translated_framing(response)
+
+    response = new_response_framer()
+    response.cap_body = true
+    line.clear()
+    decoded.clear()
+    let oversized = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n")
+    assert !consume_decoded_body(mut response, mut line, mut decoded, oversized.view_of())
+    assert response.invalid && invalid_translated_framing(response)
+}
+
+priv struct StallCase {
+    prefix: str,
+    late: str = "",
+    first_ms: u64 = 60,
+    idle_ms: u64 = 60,
+}
+
+// Run one passthrough attempt against an upstream that sends `prefix`, then
+// `late` after a pause, and then goes silent with the connection still open.
+priv fn stall_probe(case: StallCase) -> (AttemptResult, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let addr = std.sys.SocketAddr.parse("127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+    let caller = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move caller)
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let peer = std.sys.Net.connect(addr, .None)?
+    let conn = UpstreamConn.Plain { fd: peer }
+    let origin = std.sys.Net.accept(listener) catch {
+        std.sys.IoError { .. } => {
+            upstream_close(move conn)
+            return (.Stop, 0)
+        }
+    }
+    defer std.sys.Net.close_quiet(move origin)
+    let ready = try {
+        upstream_poll_register(conn, mut poller, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Net.send(origin, case.prefix)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ready {
+        upstream_close(move conn)
+        return (.Stop, 0)
+    }
+    let capture = new_usage_capture()
+    let result = AttemptResult.Done
+    let timer = std.time.Timer.start()
+    scope {
+        let sender = fork {
+            if !case.late.is_empty() {
+                std.sys.Clock.sleep(std.time.millis(120))
+                std.sys.Net.send(origin, case.late) ?? ()
+            }
+        }
+        let window = ReadWindow { first_ms: case.first_ms, idle_ms: case.idle_ms, timer: std.time.Timer.start() }
+        let (after, outcome) = stream_response_passthrough(
+            client, move conn, mut poller, std.bytes.Bytes.new(), mut capture, move window,
+        )
+        result = outcome
+        upstream_poll_deregister(after, mut poller)
+        upstream_close(move after)
+        std.tasks.Task.join_ok(move sender)
+    }
+    (result, timer.elapsed_ms())
+}
+
+test "stalled upstreams end at their deadline and slow first bodies survive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Silent before any byte: the gateway can still answer or fail over.
+        let (silent, waited) = stall_probe(StallCase { prefix: "" })?
+        assert silent is .Retry
+        assert waited >= 50 && waited < 5000
+        // Headers without a body, then a stream that stops between events.
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"
+        let (headers_only, _) = stall_probe(StallCase { prefix: head.clone() })?
+        assert headers_only is .Stop
+        let (mid_body, _) = stall_probe(StallCase { prefix: head.clone(), late: "ab", first_ms: 5000 })?
+        assert mid_body is .Stop
+        // Prefill after early headers uses the first-byte limit, not the idle one.
+        let (prefill, slept) = stall_probe(StallCase { prefix: head.clone(), late: "done", first_ms: 5000, idle_ms: 20 })?
+        assert prefill is .Done
+        assert slept >= 100
     }
 }

@@ -17,36 +17,36 @@ priv fn new_gateway_metrics() -> std.sync.Shared<std.sync.Mutex<MetricsSnapshot>
 
 priv fn metrics_inc_requests(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) {
     std.sync.Shared.with_mutex(m, { mut snap =>
-        snap.requests_total += 1
+        snap.requests_total = saturating_add_u64(snap.requests_total, 1)
     })
 }
 
 priv fn metrics_add_tokens(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, usage: Option<TokenUsage>) {
     let .Some(u) = usage else { return }
-    let total = if u.total_tokens > 0 { u.total_tokens } else { u.prompt_tokens + u.completion_tokens }
+    let total = if u.total_tokens > 0 { u.total_tokens } else { saturating_add_u64(u.prompt_tokens, u.completion_tokens) }
     std.sync.Shared.with_mutex(m, { mut snap =>
-        snap.prompt_tokens_total += u.prompt_tokens
-        snap.completion_tokens_total += u.completion_tokens
-        snap.tokens_total += total
+        snap.prompt_tokens_total = saturating_add_u64(snap.prompt_tokens_total, u.prompt_tokens)
+        snap.completion_tokens_total = saturating_add_u64(snap.completion_tokens_total, u.completion_tokens)
+        snap.tokens_total = saturating_add_u64(snap.tokens_total, total)
     })
 }
 
 priv fn metrics_inc_failovers(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, count: u64) {
     if count == 0 { return }
     std.sync.Shared.with_mutex(m, { mut snap =>
-        snap.upstream_failovers_total += count
+        snap.upstream_failovers_total = saturating_add_u64(snap.upstream_failovers_total, count)
     })
 }
 
 priv fn metrics_inc_rate_limited(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) {
     std.sync.Shared.with_mutex(m, { mut snap =>
-        snap.rate_limited_total += 1
+        snap.rate_limited_total = saturating_add_u64(snap.rate_limited_total, 1)
     })
 }
 
 priv fn metrics_inc_active(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) {
     std.sync.Shared.with_mutex(m, { mut snap =>
-        snap.active_connections += 1
+        snap.active_connections = saturating_add_u64(snap.active_connections, 1)
     })
 }
 
@@ -128,4 +128,37 @@ test "prometheus exposition format includes all required metrics with exact HTTP
     assert body.contains("# TYPE bloodfrost_upstream_failovers_total counter\nbloodfrost_upstream_failovers_total 2\n")
     assert body.contains("# TYPE bloodfrost_rate_limited_total counter\nbloodfrost_rate_limited_total 1\n")
     assert body.contains("# TYPE bloodfrost_active_connections gauge\nbloodfrost_active_connections 1\n")
+}
+
+test "metrics counters saturate at u64 maximum" {
+    let m = new_gateway_metrics()
+    defer m.release_mutex()
+    let shared = m.share()
+    defer shared.release_mutex()
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        snap.requests_total = std.u64.MAX
+        snap.prompt_tokens_total = std.u64.MAX - 1
+        snap.completion_tokens_total = std.u64.MAX - 1
+        snap.tokens_total = std.u64.MAX - 1
+        snap.upstream_failovers_total = std.u64.MAX
+        snap.rate_limited_total = std.u64.MAX
+        snap.active_connections = std.u64.MAX
+    })
+
+    metrics_add_tokens(shared, .Some(TokenUsage {
+        prompt_tokens: std.u64.MAX, completion_tokens: std.u64.MAX, total_tokens: 0,
+    }))
+    metrics_inc_requests(m)
+    metrics_inc_failovers(shared, 1)
+    metrics_inc_rate_limited(m)
+    metrics_inc_active(shared)
+
+    let snap = metrics_snapshot(m)
+    assert snap.requests_total == std.u64.MAX
+    assert snap.prompt_tokens_total == std.u64.MAX
+    assert snap.completion_tokens_total == std.u64.MAX
+    assert snap.tokens_total == std.u64.MAX
+    assert snap.upstream_failovers_total == std.u64.MAX
+    assert snap.rate_limited_total == std.u64.MAX
+    assert snap.active_connections == std.u64.MAX
 }

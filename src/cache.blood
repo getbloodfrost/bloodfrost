@@ -2,6 +2,8 @@ namespace mini_proxy
 
 priv const DEFAULT_CACHE_MAX_ENTRY_BYTES: u64 = 1048576
 priv const MAX_CANON_DEPTH: u64 = 64
+// Bounds canonicalization work without excluding long chats or large tool schemas.
+priv const MAX_CANON_NODES: u64 = 16384
 
 @derive(Copy)
 priv struct CacheConfig {
@@ -56,8 +58,14 @@ priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
     if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
 
-priv fn canonicalize_node(node: std.json.DocNode, depth: u64, mut out: str) -> bool {
-    if depth > MAX_CANON_DEPTH { return false }
+@derive(Copy)
+priv struct CanonicalizeBudget {
+    remaining: u64,
+}
+
+priv fn canonicalize_node(node: std.json.DocNode, depth: u64, mut budget: CanonicalizeBudget, mut out: str) -> bool {
+    if depth > MAX_CANON_DEPTH || budget.remaining == 0 { return false }
+    budget.remaining -= 1
     let kind = node.kind()
     if kind == .Null {
         out.push("null")
@@ -99,47 +107,52 @@ priv fn canonicalize_node(node: std.json.DocNode, depth: u64, mut out: str) -> b
         loop {
             let .Some(elem) = it.next(node) else { break }
             if !first { out.push(",") }
-            if !canonicalize_node(elem, depth + 1, mut out) { return false }
+            if !canonicalize_node(elem, depth + 1, mut budget, mut out) { return false }
             first = false
         }
         out.push("]")
         return true
     }
     if kind == .Object {
-        let pairs: Vec<(str, str)> = []
+        let pairs: Vec<(str, u64, str)> = []
         let it = node.fields()
+        let ordinal = 0u64
         loop {
             let .Some(field) = it.next(node) else { break }
+            if budget.remaining == 0 { return false }
+            budget.remaining -= 1
             let key = field.key_str()
             let val = ""
-            if !canonicalize_node(field.value, depth + 1, mut val) { return false }
-            let replaced = for i in 0..pairs.len() {
-                if pairs[i].0 == key {
-                    pairs[i].1 = val.clone()
-                    break true
-                }
-            } else {
-                false
-            }
-            if !replaced {
-                pairs.push((key, val))
-            }
+            if !canonicalize_node(field.value, depth + 1, mut budget, mut val) { return false }
+            pairs.push((key, ordinal, val))
+            ordinal += 1
         }
-        let i = 1u64
-        while i < pairs.len() {
-            let j = i
-            while j > 0 && pairs[j].0 < pairs[j - 1].0 {
-                pairs.swap(j, j - 1)
-                j -= 1
+        pairs.sort_by({ a, b =>
+            if a.0 < b.0 { Ordering.Less }
+            else if a.0 > b.0 { Ordering.Greater }
+            else if a.1 < b.1 { Ordering.Less }
+            else if a.1 > b.1 { Ordering.Greater }
+            else { Ordering.Equal }
+        })
+        let deduped: Vec<(str, str)> = []
+        for i in 0..pairs.len() {
+            if deduped.is_empty() {
+                deduped.push((pairs[i].0.clone(), pairs[i].2.clone()))
+            } else {
+                let last = deduped.len() - 1
+                if deduped[last].0 == pairs[i].0 {
+                    deduped[last].1 = pairs[i].2.clone()
+                } else {
+                    deduped.push((pairs[i].0.clone(), pairs[i].2.clone()))
+                }
             }
-            i += 1
         }
         out.push("{")
-        for k in 0..pairs.len() {
+        for k in 0..deduped.len() {
             if k > 0 { out.push(",") }
-            out.push(std.json.encode(pairs[k].0.clone()))
+            out.push(std.json.encode(deduped[k].0.clone()))
             out.push(":")
-            out.push(pairs[k].1.clone())
+            out.push(deduped[k].1.clone())
         }
         out.push("}")
         return true
@@ -152,7 +165,8 @@ priv fn canonicalize_json(body: str) -> Option<str> {
         std.json.Bad { .. } => return .None
     }
     let out = ""
-    if !canonicalize_node(doc.root(), 0, mut out) { return .None }
+    let budget = CanonicalizeBudget { remaining: MAX_CANON_NODES }
+    if !canonicalize_node(doc.root(), 0, mut budget, mut out) { return .None }
     .Some(out)
 }
 
@@ -315,7 +329,8 @@ priv fn fetch_upstream_bounded(
     client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller,
     move incoming: std.bytes.Bytes, mut candidate: CacheCandidate, mut capture: UsageCapture,
 ) -> (UpstreamConn, AttemptResult)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let window = ReadWindow { timer: std.time.Timer.start() }
     let events = Vec.new<std.sys.PollEvent>()
     let response = new_response_framer()
     let line = std.bytes.Bytes.new()
@@ -327,6 +342,7 @@ priv fn fetch_upstream_bounded(
         if start < incoming.len() {
             done = consume_decoded_body(mut response, mut line, mut decoded, incoming.view_range(start, incoming.len()))
             start = incoming.len()
+            window_advance(mut window, response)
             if !valid_buffered_framing(response) { return (conn, .Retry) }
             if body_start == 0 && response.state != HEADERS {
                 let raw = incoming.view_of()
@@ -341,9 +357,12 @@ priv fn fetch_upstream_bounded(
                 break
             }
         }
-        let ready = poll_peer_or_client(client, conn, mut poller, mut events)
-        if ready == 0 { continue }
-        if ready == 2 { return (conn, .Stop) }
+        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+            .Waiting => continue,
+            .ClientGone => return (conn, .Stop),
+            .TimedOut => return (conn, .Retry),
+            .Ready => {}
+        }
         let (next_conn, status) = upstream_recv(move conn, mut incoming)
         conn = next_conn
         match status {
@@ -375,7 +394,7 @@ priv fn fetch_upstream_bounded(
     let initial = std.bytes.Bytes.new()
     initial.push_str(inject_cache_header(headers, "MISS"))
     initial.push_bytes(incoming.view_range(body_start, incoming.len()))
-    stream_response_passthrough(client, move conn, mut poller, initial, mut capture)
+    stream_response_passthrough(client, move conn, mut poller, initial, mut capture, move window)
 }
 
 priv struct CacheForwardRequest {
@@ -386,13 +405,35 @@ priv struct CacheForwardRequest {
     model: str,
     header_block: str,
     body: str,
+    targets: Vec<ResolvedTarget> = [],
+}
+
+priv fn cache_target_fingerprint(targets: Vec<ResolvedTarget>) -> str {
+    let framed = "bloodfrost-cache-targets-v1\n"
+    framed.push_u64(targets.len())
+    framed.push("\n")
+    for i in 0..targets.len() {
+        let target = targets[i]
+        let scheme = if target.tls { "tls" } else { "plain" }
+        for value in [
+            target.name.clone(), target.addr.clone(), target.model.clone(), target.provider.clone(),
+            scheme, target.base_path.clone(), target.api_version.clone(),
+        ] {
+            framed.push_u64(value.len())
+            framed.push(":")
+            framed.push(value)
+            framed.push("\n")
+        }
+    }
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(framed)))
 }
 
 priv fn scoped_cache_key(request: CacheForwardRequest) -> Option<str> {
     let .Some(base) = build_cache_key(request.path, request.model, request.body) else { return .None }
     let team = request.team_id
     let key = request.key_id
-    .Some("$team:$key:$base")
+    let fingerprint = cache_target_fingerprint(request.targets)
+    .Some("$team:$key:$base:$fingerprint")
 }
 
 priv fn targets_support_plain_cache(targets: Vec<ResolvedTarget>, path: str) -> bool {
@@ -415,9 +456,11 @@ priv fn forward_with_cache(
     now_secs: u64,
 ) -> ForwardOutcome
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let scoped_request = request.clone()
+    scoped_request.targets = targets.clone()
     let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config })
     let key: Option<str> = if !request.bypass && cache_policy_allows(cfg, request.header_block, request.body) &&
-        targets_support_plain_cache(targets, request.path) { scoped_cache_key(request) } else { .None }
+        targets_support_plain_cache(targets, request.path) { scoped_cache_key(scoped_request) } else { .None }
     let candidate = CacheCandidate {}
     if key is .Some(cache_key) {
         let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, cache_key.clone(), now_secs) })
@@ -660,4 +703,61 @@ test "plain cache eligibility checks the resolved URL path and transport" {
     t.addr = "localhost:8000"
     t.api_key = "configured"
     assert !targets_support_plain_cache([t.clone()], path)
+}
+
+test "canonical JSON keeps the last duplicate and bypasses oversized wide objects" {
+    let .Some(canonical) = canonicalize_json("{\"b\":1,\"a\":2,\"b\":3}") else {
+        assert false
+        return
+    }
+    assert canonical == "{\"a\":2,\"b\":3}"
+
+    let wide = "{"
+    for i in 0u64..9000u64 {
+        if i > 0 { wide.push(",") }
+        wide.push("\"key")
+        wide.push_u64(i)
+        wide.push("\":")
+        wide.push_u64(i)
+    }
+    wide.push("}")
+    assert canonicalize_json(wide).is_none()
+}
+
+test "scoped cache keys include ordered resolved target fingerprints" {
+    let first = ResolvedTarget {
+        name: "upstream-a", addr: "http://localhost:8001", provider: "openai_compat",
+        model: "model-a", api_key: "", api_key_env: "", tls: false, base_path: "",
+        anthropic_version: "", api_version: "",
+    }
+    let second = ResolvedTarget {
+        name: "upstream-b", addr: "http://localhost:8002", provider: "openai",
+        model: "model-b", api_key: "", api_key_env: "", tls: false, base_path: "",
+        anthropic_version: "", api_version: "",
+    }
+    let request = CacheForwardRequest {
+        team_id: 1, key_id: 2, path: "/v1/chat/completions", model: "chat", header_block: "",
+        body: "{\"temperature\":0}", targets: [first.clone()],
+    }
+    let .Some(base) = scoped_cache_key(request) else {
+        assert false
+        return
+    }
+    request.targets = [second.clone()]
+    let .Some(changed) = scoped_cache_key(request) else {
+        assert false
+        return
+    }
+    assert base != changed
+    request.targets = [first.clone(), second.clone()]
+    let .Some(forward) = scoped_cache_key(request) else {
+        assert false
+        return
+    }
+    request.targets = [second.clone(), first.clone()]
+    let .Some(reverse) = scoped_cache_key(request) else {
+        assert false
+        return
+    }
+    assert forward != reverse
 }

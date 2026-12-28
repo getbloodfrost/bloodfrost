@@ -1,7 +1,140 @@
 namespace mini_proxy
 
 priv const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 10000
+priv const UPSTREAM_WRITE_TIMEOUT_MS: u64 = 30000
+// Prefill and non-streaming generation send nothing until the model is done.
+// Ten minutes matches common SDK defaults and still frees a stalled worker.
+priv const UPSTREAM_HEADER_TIMEOUT_MS: u64 = 600000
+// Reasoning models can pause between events after a stream has started.
+priv const UPSTREAM_IDLE_READ_TIMEOUT_MS: u64 = 300000
+priv const REQUEST_HEADER_TIMEOUT_MS: u64 = 15000
+priv const REQUEST_BODY_IDLE_TIMEOUT_MS: u64 = 30000
+priv const DEADLINE_POLL_SLICE_MS: u64 = 50
 priv const TLS_IO_POLL_SLICE_NS: u64 = 50000000
+
+priv fn deadline_slice_for_elapsed(elapsed: u64, timeout_ms: u64) -> Option<u64> {
+    if elapsed >= timeout_ms { return .None }
+    let remaining = timeout_ms - elapsed
+    .Some(if remaining > DEADLINE_POLL_SLICE_MS { DEADLINE_POLL_SLICE_MS } else { remaining })
+}
+
+priv fn deadline_slice(timer: std.time.Timer, timeout_ms: u64) -> Option<u64>
+    needs { std.sys.Clock } {
+    deadline_slice_for_elapsed(timer.elapsed_ms(), timeout_ms)
+}
+
+@derive(Copy)
+priv enum PlainDeadlineRecv {
+    Data { count: u64 },
+    Eof,
+    Timeout,
+    Error,
+}
+
+// Wait for one plain-socket read, returning Timeout instead of leaving a
+// worker stuck on a peer that never sends again. Blocking mode is restored
+// before returning so existing Net.send/recv callers keep their behavior.
+priv fn recv_plain_deadline(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64, timeout_ms: u64) -> PlainDeadlineRecv
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            std.sys.IoError { .. } => return .Error
+        }
+        defer std.sys.Net.set_nonblocking(fd, false) ?? ()
+        // Most reads are already queued. Only an idle peer needs a poller.
+        let queued = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
+        match queued {
+            .Ok(count) => return if count == 0 { .Eof } else { .Data { count: count } },
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {},
+            .Err(_) => return .Error,
+        }
+        let poller = std.sys.Poll.open() catch {
+            std.sys.IoError { .. } => return .Error
+        }
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => return .Error
+        }
+        defer std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+        let events = Vec.new<std.sys.PollEvent>()
+        let timer = std.time.Timer.start()
+        loop {
+            let .Some(slice_ms) = deadline_slice(timer, timeout_ms) else { return .Timeout }
+            let ready = std.sys.Poll.wait(mut poller, mut events, .Some(slice_ms * 1000000)) catch {
+                std.sys.IoError { .. } => return .Error
+            }
+            if ready == 0 { continue }
+            let count = std.sys.Net.recv_upto(fd, mut buf, max_bytes) catch {
+                std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => continue,
+                std.sys.IoError { .. } => return .Error,
+            }
+            if count == 0 { return .Eof }
+            return .Data { count: count }
+        }
+}
+
+// Send one buffer without losing the count after a partial nonblocking write.
+priv fn send_plain_buffer_deadline(
+    fd: std.os.Fd,
+    data: std.bytes.Bytes,
+    offset: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timer: std.time.Timer,
+    timeout_ms: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let sent = offset
+    while sent < data.len() {
+        if deadline_slice(timer, timeout_ms) is .None { return false }
+        let count = std.sys.Net.send_from(fd, data, sent) catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => {
+                let .Some(slice_ms) = deadline_slice(timer, timeout_ms) else { return false }
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(slice_ms * 1000000)) catch {
+                    std.sys.IoError { .. } => return false
+                }
+                continue
+            }
+            std.sys.IoError { .. } => return false,
+        }
+        if count == 0 { return false }
+        sent += count
+    }
+    true
+}
+
+// A single timer covers both the header and body, so a slow peer cannot reset
+// the write deadline by accepting an occasional byte.
+priv fn send_plain_request_deadline(
+    fd: std.os.Fd,
+    head: str,
+    body: str,
+    timer: std.time.Timer,
+    timeout_ms: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+    let events = Vec.new<std.sys.PollEvent>()
+    let head_bytes = std.bytes.Bytes.new()
+    head_bytes.push_str(head)
+    if !send_plain_buffer_deadline(fd, head_bytes, 0, mut poller, mut events, timer, timeout_ms) {
+        return false
+    }
+    if body.is_empty() { return true }
+    let body_bytes = std.bytes.Bytes.new()
+    body_bytes.push_str(body)
+    send_plain_buffer_deadline(fd, body_bytes, 0, mut poller, mut events, timer, timeout_ms)
+}
 
 pub struct ParsedEndpoint {
     pub tls: bool,
@@ -309,8 +442,8 @@ priv fn dial_endpoint(ep: ParsedEndpoint, timeout: u64) -> Option<UpstreamConn>
     .Some(.Tls { stream: stream })
 }
 
-priv fn wait_tls_writable(stream: tls.io.Stream) -> bool
-    needs { std.sys.Poll } {
+priv fn wait_tls_writable(stream: tls.io.Stream, timer: std.time.Timer, timeout_ms: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
     let poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => return false
     }
@@ -318,21 +451,22 @@ priv fn wait_tls_writable(stream: tls.io.Stream) -> bool
     std.sys.Poll.register_fd(mut poller, stream.borrow_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch {
         std.sys.IoError { .. } => return false
     }
+    defer std.sys.Poll.deregister_fd(mut poller, stream.borrow_fd()) ?? ()
     let events = Vec.new<std.sys.PollEvent>()
-    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TLS_IO_POLL_SLICE_NS)) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Poll.deregister_fd(mut poller, stream.borrow_fd()) ?? ()
-            return false
+    loop {
+        let .Some(slice_ms) = deadline_slice(timer, timeout_ms) else { return false }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(slice_ms * 1000000)) catch {
+            std.sys.IoError { .. } => return false
         }
+        if ready > 0 { return true }
     }
-    std.sys.Poll.deregister_fd(mut poller, stream.borrow_fd()) ?? ()
-    true
 }
 
-priv fn tls_write_all(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool)
-    needs { std.sys.Net, std.sys.Poll } {
+priv fn tls_write_all(move stream: tls.io.Stream, data: [u8], timer: std.time.Timer, timeout_ms: u64) -> (tls.io.Stream, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let offset = 0u64
     while offset < data.len() {
+        if deadline_slice(timer, timeout_ms) is .None { return (stream, false) }
         let (next_stream, flow) = stream.write(data[offset..data.len()])
         stream = next_stream
         match flow {
@@ -340,17 +474,18 @@ priv fn tls_write_all(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream,
                 offset += n
             }
             .Blocked => {
-                if !wait_tls_writable(stream) { return (stream, false) }
+                if !wait_tls_writable(stream, timer, timeout_ms) { return (stream, false) }
             }
             .Ended => return (stream, false),
             .Failed { .. } => return (stream, false),
         }
     }
     loop {
+        if deadline_slice(timer, timeout_ms) is .None { return (stream, false) }
         match stream.flush() {
             .Done => return (stream, true),
             .Pending => {
-                if !wait_tls_writable(stream) { return (stream, false) }
+                if !wait_tls_writable(stream, timer, timeout_ms) { return (stream, false) }
             }
             .Failed { .. } => return (stream, false),
         }
@@ -358,25 +493,18 @@ priv fn tls_write_all(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream,
 }
 
 priv fn upstream_send_request(move conn: UpstreamConn, head: str, body: str) -> (UpstreamConn, bool)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timer = std.time.Timer.start()
     match conn {
         .Plain { fd } => {
-            let ok = try {
-                std.sys.Net.send(fd, head)?
-                if !body.is_empty() {
-                    std.sys.Net.send(fd, body)?
-                }
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
+            let ok = send_plain_request_deadline(fd, head, body, timer, UPSTREAM_WRITE_TIMEOUT_MS)
             (.Plain { fd: fd }, ok)
         }
         .Tls { stream } => {
-            let (s1, ok1) = tls_write_all(move stream, head)
+            let (s1, ok1) = tls_write_all(move stream, head, timer, UPSTREAM_WRITE_TIMEOUT_MS)
             if !ok1 { return (.Tls { stream: s1 }, false) }
             if body.is_empty() { return (.Tls { stream: s1 }, true) }
-            let (s2, ok2) = tls_write_all(move s1, body)
+            let (s2, ok2) = tls_write_all(move s1, body, timer, UPSTREAM_WRITE_TIMEOUT_MS)
             (.Tls { stream: s2 }, ok2)
         }
     }
@@ -405,6 +533,54 @@ priv fn upstream_recv(move conn: UpstreamConn, mut buf: std.bytes.Bytes) -> (Ups
             }
             (.Tls { stream: next_stream }, status)
         }
+    }
+}
+
+test "deadline slices cap waits and expire at the deadline" {
+    assert deadline_slice_for_elapsed(0, 100) is .Some(50)
+    assert deadline_slice_for_elapsed(75, 100) is .Some(25)
+    assert deadline_slice_for_elapsed(100, 100) is .None
+    assert deadline_slice_for_elapsed(101, 100) is .None
+}
+
+test "plain deadline receive expires and accepts later data" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let writer = std.sys.Net.connect(std.sys.SocketAddr.parse("127.0.0.1:$port")?, .None)?
+        defer std.sys.Net.close_quiet(move writer)
+        let reader = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move reader)
+        let buf = std.bytes.Bytes.new()
+        let timer = std.time.Timer.start()
+        let expired = recv_plain_deadline(reader, mut buf, 16, 20)
+        assert expired is .Timeout
+        assert timer.elapsed_ms() >= 10
+        std.sys.Net.send(writer, "x")?
+        let received = recv_plain_deadline(reader, mut buf, 16, 100)
+        assert received is .Data { count: 1 }
+        assert buf.len() == 1
+    }
+}
+
+test "plain deadline write is bounded by backpressure" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let writer = std.sys.Net.connect(std.sys.SocketAddr.parse("127.0.0.1:$port")?, .None)?
+        defer std.sys.Net.close_quiet(move writer)
+        let reader = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move reader)
+        let body = ""
+        for i in 0..4194304 {
+            body.push("x")
+        }
+        let timer = std.time.Timer.start()
+        let sent = send_plain_request_deadline(writer, "", body, timer, 20)
+        assert !sent
+        assert timer.elapsed_ms() < 1000
     }
 }
 

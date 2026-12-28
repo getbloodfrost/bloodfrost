@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import pathlib
 import sqlite3
 import sys
@@ -19,7 +20,7 @@ from typing import Any
 
 def _connect_ro(path: pathlib.Path) -> sqlite3.Connection:
     resolved = path.resolve()
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    conn = sqlite3.connect(resolved.as_uri() + "?mode=ro&immutable=0", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -454,6 +455,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.config_db is None and args.logs_db is None and args.config_json is None:
         parser.error("provide at least one of --config-db, --logs-db, or --config-json")
+
+    if args.out is not None:
+        input_paths = [
+            path
+            for path in (args.config_db, args.logs_db, args.config_json)
+            if path is not None
+        ]
+        resolved_out = args.out.resolve()
+        out_exists = args.out.exists()
+        for input_path in input_paths:
+            same_file = False
+            if out_exists:
+                try:
+                    same_file = os.path.samefile(args.out, input_path)
+                except OSError:
+                    pass
+            if resolved_out == input_path.resolve() or same_file:
+                parser.error("--out must not refer to an input file")
 
     bundle = extract_bifrost_bundle(
         config_db=args.config_db,

@@ -4,6 +4,14 @@ All notable changes to Bloodfrost follow [Conventional Commits](https://www.conv
 
 ## Unreleased
 
+### Security
+- Bounded every client, upstream and MCP wait, and stopped presenting truncated translated responses as complete.
+- Capped keys now reserve estimated tokens while requests are in flight, so concurrent requests cannot overspend the cap.
+- Added login throttling per address, an optional `BLOODFROST_BOOTSTRAP_TOKEN`, an 8 to 128 character password policy, session revocation when a user is disabled, and a limit on pending passkey registrations per user.
+- Sessions and invitations without an expiry are rejected. New team names must be unique and not purely numeric. MCP `allowed_teams` accepts `id:` and `name:` prefixes, and a bare number matches only a team ID.
+- Response cache keys include the resolved targets, usage counters saturate, and blank journal lines are repaired.
+- The console neutralizes spreadsheet formulas in CSV exports and discards requests from a previous session. The Bifrost extractor refuses to overwrite its inputs, and the importer skips credentials already active in another team.
+
 ### Fixed
 - Streaming chat completions to `openai` and `openai_compat` upstreams now send `stream_options.include_usage` (unless the caller set `stream_options`), so request logs, budgets, and the Playground record real token counts. Callers receive the extra final usage chunk, whose `choices` array is empty.
 
