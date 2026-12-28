@@ -217,3 +217,42 @@ loopback and mounts only the temporary Bifrost data directory. Use a trusted
 image, preferably pinned by digest, with permission to write that directory.
 Its [gateway settings](https://docs.getbifrost.ai/quickstart/gateway/setting-up)
 and [configuration schema](https://www.getbifrost.ai/schema) can change across releases.
+
+### Recorded results (`v0.1.0-alpha.59`)
+
+Measured on Linux (AMD Ryzen 9 9950X, `GOMAXPROCS=4`), Bloodfrost `v0.1.0-alpha.59` (`bc686128`, Blood `0.0.25`, `BLOOD_CPU=generic`) vs `maximhq/bifrost:latest` (`sha256:1d0a243bf1d1c3e52c4673e0b8a0fca937774c3172e46023d1b5865cde76352e`). All values are medians of 3 trials with **0 errors**, TTFB in `µs`, and `Added` equal to the percentile delta vs `direct` (`p50 / p95 / p99`).
+
+#### Physical NVMe (encrypted btrfs)
+
+| C | Target | TTFB `p50 / p95 / p99` (µs) | Added vs direct (µs) | req/s | RSS (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | `direct` | `30 / 45 / 61` | — | 24,928 | 9.4 |
+| 1 | `bloodfrost-vk` | `70 / 103 / 129` | `42 / 57 / 67` | **11,698** | **6.1** |
+| 1 | `bifrost-vk` | `433 / 525 / 616` | `403 / 480 / 554` | 2,100 | 293.0 |
+| 10 | `direct` | `82 / 154 / 194` | — | 98,035 | 10.3 |
+| 10 | `bloodfrost-vk` | `154 / 321 / 480` | `74 / 190 / 232` | **41,906** | **7.0** |
+| 10 | `bifrost-vk` | `662 / 1,811 / 4,800` | `585 / 1,613 / 4,638` | 9,625 | 303.0 |
+| 50 | `direct` | `387 / 862 / 1,239` | — | 102,267 | 11.7 |
+| 50 | `bloodfrost-vk` | `628 / 1,375 / 1,904` | `235 / 371 / 665` | **58,976** | **7.3** |
+| 50 | `bifrost-vk` | `2,257 / 4,965 / 5,967` | `1,907 / 4,232 / 5,091` | 15,926 | 329.4 |
+
+An extended 8,000-request NVMe run at `C = 1` (`0.83 s`, spanning three 250 ms flush intervals) measured `81 / 144 / 328 µs` (`+46 / +63 / +90 µs` added vs `direct`) on `bloodfrost-vk`.
+
+#### tmpfs (`/tmp`)
+
+| C | Target | TTFB `p50 / p95 / p99` (µs) | Added vs direct (µs) | req/s | RSS (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | `direct` | `32 / 45 / 63` | — | 24,114 | 9.5 |
+| 1 | `bloodfrost-stateless` | `72 / 115 / 126` | `40 / 66 / 56` | 11,381 | 6.1 |
+| 1 | `bloodfrost-vk` | `79 / 113 / 164` | `48 / 67 / 102` | **10,604** | **6.2** |
+| 1 | `bifrost-vk` | `433 / 626 / 787` | `401 / 577 / 718` | 1,880 | 270.2 |
+| 10 | `direct` | `86 / 152 / 241` | — | 91,341 | 10.3 |
+| 10 | `bloodfrost-stateless` | `139 / 279 / 365` | `53 / 127 / 124` | 49,479 | 6.1 |
+| 10 | `bloodfrost-vk` | `136 / 295 / 360` | `50 / 143 / 93` | **58,123** | **7.0** |
+| 10 | `bifrost-vk` | `662 / 1,843 / 2,689` | `576 / 1,718 / 1,633` | 12,015 | 337.9 |
+| 50 | `direct` | `342 / 890 / 1,324` | — | 107,939 | 11.7 |
+| 50 | `bloodfrost-stateless` | `567 / 1,053 / 1,491` | `264 / 312 / 526` | 71,579 | 6.2 |
+| 50 | `bloodfrost-vk` | `522 / 808 / 1,314` | `181 / -132 / -378` | **74,009** | **7.3** |
+| 50 | `bifrost-vk` | `2,447 / 7,041 / 10,927` | `2,143 / 4,490 / 5,762` | 14,619 | 366.3 |
+
+*(Negative `p95`/`p99` deltas at `C = 50` tmpfs reflect distribution sampling noise under host load ~11.)*

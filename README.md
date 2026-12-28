@@ -24,6 +24,19 @@
 - **Embedded Admin Console** — Self-contained dark-mode console at `GET /admin` covering Overview, Providers & Routing, Virtual Keys, Teams & Models, Users, Usage & Budgets, Request Logs, Audit Logs, and Account Password management with zero external CDN requests.
 - **Apache-2.0 Open-Core** — Independently engineered clean-room open-source gateway in Blood with zero external runtime dependencies.
 
+## Performance
+
+Measured 1:1 against a local `0 ms` mock SSE upstream (isolating pure gateway auth, governance, forwarding, and streaming overhead from LLM token decoding) on Linux (AMD Ryzen 9 9950X, encrypted NVMe btrfs), median of 3 trials with **0 errors**, virtual-key auth and persistent governance enabled on both gateways (`v0.1.0-alpha.59` / `bc68612` vs `maximhq/bifrost:latest` pinned digest `1d0a243b`):
+
+| Concurrency (Streaming SSE) | Bloodfrost VK added TTFB (`p50` / `p99`) | Bifrost VK added TTFB (`p50` / `p99`) | Throughput (Bloodfrost vs Bifrost) | Post-burst RSS (`VmRSS`) |
+| --- | ---: | ---: | ---: | ---: |
+| `C = 1` | **`+42` / `+67 µs`** | `+403` / `+554 µs` | **`11,698`** vs `2,100 req/s` (**5.6×**) | **`6.1`** vs `293 MiB` |
+| `C = 10` | **`+74` / `+232 µs`** | `+585` / `+4,638 µs` | **`41,906`** vs `9,625 req/s` (**4.4×**) | **`7.0`** vs `303 MiB` |
+| `C = 50` | **`+235` / `+665 µs`** | `+1,907` / `+5,091 µs` | **`58,976`** vs `15,926 req/s` (**3.7×**) | **`7.3`** vs `329 MiB` (**45× less**) |
+
+- **Sustained NVMe flush check:** A longer 8,000-request run at `C = 1` spanning three 250 ms background flush intervals measured `+46 / +63 / +90 µs` (`p50 / p95 / p99`) with no flush tail spikes.
+- **Methodology & caveats:** Both gateways ran over IPv4 loopback with fresh HTTP/1.1 connections and immediate SSE flushes. Short bursts can complete before a 250 ms usage/log flush; admin, user, and key policy mutations remain synchronously `fsync`'d. See [benchmarks/README.md](benchmarks/README.md) for the full tmpfs + NVMe tables and one-command reproduction instructions.
+
 ## Quickstart
 
 Requires **Blood 0.0.25** (Linux x86_64 or macOS).
