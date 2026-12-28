@@ -228,9 +228,7 @@ pub fn validate_file_config(file: FileGatewayConfig) -> bool {
         }
     }
     for i in 0..file.mcp_servers.len() {
-        if file.mcp_servers[i].name.is_empty() || !valid_endpoint(file.mcp_servers[i].addr, false)
-            || parse_authority(file.mcp_servers[i].addr, 0, true).is_none() || file.mcp_servers[i].addr.contains("@")
-            || file.mcp_servers[i].addr.contains("/") || file.mcp_servers[i].addr.contains("?") {
+        if file.mcp_servers[i].name.is_empty() || mcp_endpoint(file.mcp_servers[i].addr).is_none() {
             return false
         }
     }

@@ -1,6 +1,6 @@
 namespace mini_proxy
 
-priv const TLS_HANDSHAKE_TIMEOUT_MS: u64 = 10000
+priv const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 10000
 priv const TLS_IO_POLL_SLICE_NS: u64 = 50000000
 
 pub struct ParsedEndpoint {
@@ -258,10 +258,6 @@ priv fn complete_tls_handshake(move fd: std.os.Fd, host: str, move roots: tls.Tr
     }
 }
 
-priv fn tcp_timeout() -> Option<std.os.Timespec> {
-    .Some(std.os.Timespec { sec: 3, nsec: 0 })
-}
-
 priv fn connect_tcp(addrs: Vec<std.sys.SocketAddr>, timer: std.time.Timer, timeout: u64) -> Option<std.os.Fd>
     needs { std.sys.Net, std.sys.Clock } {
     for i in 0..addrs.len() {
@@ -280,7 +276,7 @@ priv fn connect_tcp(addrs: Vec<std.sys.SocketAddr>, timer: std.time.Timer, timeo
 
 priv fn connect_upstream(ep: ParsedEndpoint) -> Option<UpstreamConn>
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    dial_endpoint(ep, TLS_HANDSHAKE_TIMEOUT_MS)
+    dial_endpoint(ep, UPSTREAM_CONNECT_TIMEOUT_MS)
 }
 
 priv fn dial_endpoint(ep: ParsedEndpoint, timeout: u64) -> Option<UpstreamConn>

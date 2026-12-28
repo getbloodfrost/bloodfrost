@@ -334,15 +334,10 @@ priv fn forward_admitted(
         model: request.model.clone(), endpoint: endpoint.clone(), status: status,
         stream: request_wants_stream(request.body), latency_ms: elapsed,
         attempts: result.attempts, failovers: result.failovers,
+        upstream: result.upstream.clone(), upstream_model: result.upstream_model.clone(), provider: result.provider.clone(),
         cache_status: match result.cache { .Hit => "hit", .Miss => "miss", .Bypass => "bypass" },
         outcome: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
         error_code: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_http_error" } else { "" },
-    }
-    if result.attempts > 0 && result.failovers < targets.len() {
-        let target = targets[result.failovers]
-        entry.upstream = target.name.clone()
-        entry.upstream_model = target.model.clone()
-        entry.provider = target.provider.clone()
     }
     hot_complete(store, dir, move entry, result.usage)
     result
