@@ -44,7 +44,7 @@ function ToastList(): JSX.Element {
             key={item.id}
             toast={item}
             className={cn(
-              "pointer-events-auto relative w-full rounded-lg border bg-popover p-3 text-foreground shadow-xl",
+              "pointer-events-auto relative w-full rounded-md border bg-elevated p-3 pr-9 text-foreground",
               toneClasses[tone],
             )}
           >
@@ -52,7 +52,7 @@ function ToastList(): JSX.Element {
               <span className="mt-0.5 shrink-0">
                 <ToastIcon tone={tone} />
               </span>
-              <Toast.Description className="flex-1 text-sm leading-5">
+              <Toast.Description className="flex-1 text-body">
                 {item.description}
               </Toast.Description>
             </Toast.Content>
@@ -75,7 +75,7 @@ export function AppToastProvider({ children }: { children: React.ReactNode }): J
     <Toast.Provider toastManager={manager} limit={4}>
       {children}
       <Toast.Portal>
-        <Toast.Viewport className="pointer-events-none fixed bottom-4 right-4 z-[100] flex w-full max-w-sm flex-col gap-2 outline-none">
+        <Toast.Viewport className="pointer-events-none fixed inset-x-4 bottom-4 z-[100] flex flex-col sm:left-auto sm:w-96 gap-2 outline-none">
           <ToastList />
         </Toast.Viewport>
       </Toast.Portal>

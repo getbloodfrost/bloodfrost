@@ -1,42 +1,63 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryKey,
+} from "@tanstack/react-query";
 import { api } from "./api";
+import { logRange, matchesClass, type LogFilters } from "./metrics";
 import type {
-  AuditLog,
+  AuditPageResponse,
   AuthStatus,
   CreatedInvitation,
+  HealthCheck,
   Invitation,
+  KeyCreate,
+  KeyPatch,
   KeySecretResponse,
+  LogPage,
   ModelItem,
   ProvidersDocument,
   PublicInviteInfo,
   RequestLog,
   Team,
   TeamMember,
-  UsageEntry,
+  TimeSeries,
   User,
   UserRole,
   VirtualKey,
+  WindowId,
 } from "../types";
 
 export const queryKeys = {
   authStatus: ["auth", "status"] as const,
-  me: ["auth", "me"] as const,
   inviteLookup: (token: string) => ["auth", "invite", token] as const,
   teams: ["teams"] as const,
   keys: ["keys"] as const,
   users: ["users"] as const,
   invitations: ["invitations"] as const,
-  usage: ["usage"] as const,
   logs: ["logs"] as const,
+  timeseries: ["timeseries"] as const,
   auditLogs: ["auditLogs"] as const,
   providers: ["providers"] as const,
+  health: ["health"] as const,
   models: ["models"] as const,
 };
+
+function queryString(params: Record<string, string | number | undefined>): string {
+  const query = new URLSearchParams();
+  for (const [name, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(name, String(value));
+  }
+  return query.toString();
+}
 
 export function useAuthStatus() {
   return useQuery({
     queryKey: queryKeys.authStatus,
-    queryFn: () => api<AuthStatus>("/api/auth/status", { auth: false }),
+    queryFn: ({ signal }) => api<AuthStatus>("/api/auth/status", { auth: false, signal }),
     staleTime: 30_000,
   });
 }
@@ -44,10 +65,8 @@ export function useAuthStatus() {
 export function useInviteLookup(token: string) {
   return useQuery({
     queryKey: queryKeys.inviteLookup(token),
-    queryFn: () =>
-      api<PublicInviteInfo>(`/api/auth/invite?token=${encodeURIComponent(token)}`, {
-        auth: false,
-      }),
+    queryFn: ({ signal }) =>
+      api<PublicInviteInfo>(`/api/auth/invite?token=${encodeURIComponent(token)}`, { auth: false, signal }),
     enabled: Boolean(token),
     retry: false,
   });
@@ -56,23 +75,34 @@ export function useInviteLookup(token: string) {
 export function useTeams(enabled = true) {
   return useQuery({
     queryKey: queryKeys.teams,
-    queryFn: async () => (await api<{ teams: Team[] }>("/api/teams")).teams,
+    queryFn: async ({ signal }) => (await api<{ teams: Team[] }>("/api/teams", { signal })).teams,
     enabled,
   });
 }
 
-export function useKeys(enabled = true) {
+export function useKeys({ enabled = true, live = false } = {}) {
   return useQuery({
     queryKey: queryKeys.keys,
-    queryFn: async () => (await api<{ keys: VirtualKey[] }>("/api/virtual-keys")).keys,
+    queryFn: async ({ signal }) => (await api<{ keys: VirtualKey[] }>("/api/virtual-keys", { signal })).keys,
     enabled,
+    // RPM windows last a minute, so pages that show them stay fresh.
+    refetchInterval: live ? 5_000 : false,
+  });
+}
+
+// Per-key consumption for Analytics. Same record as useKeys, served by the usage route.
+export function useKeyUsage() {
+  return useQuery({
+    queryKey: [...queryKeys.keys, "usage"],
+    queryFn: async ({ signal }) => (await api<{ usage: VirtualKey[] }>("/api/governance/usage", { signal })).usage,
+    refetchInterval: 5_000,
   });
 }
 
 export function useUsers(enabled: boolean) {
   return useQuery({
     queryKey: queryKeys.users,
-    queryFn: async () => (await api<{ users: User[] }>("/api/users")).users,
+    queryFn: async ({ signal }) => (await api<{ users: User[] }>("/api/users", { signal })).users,
     enabled,
   });
 }
@@ -80,39 +110,137 @@ export function useUsers(enabled: boolean) {
 export function useInvitations(enabled: boolean) {
   return useQuery({
     queryKey: queryKeys.invitations,
-    queryFn: async () => (await api<{ invitations: Invitation[] }>("/api/invitations")).invitations,
+    queryFn: async ({ signal }) => (await api<{ invitations: Invitation[] }>("/api/invitations", { signal })).invitations,
     enabled,
   });
 }
 
-export function useUsage(enabled = true) {
+// Every retained record the viewer can see. Retention caps this at 500 rows, which
+// is what makes exact outcome breakdowns and percentiles possible in the browser.
+export function useLogSnapshot(enabled = true) {
   return useQuery({
-    queryKey: queryKeys.usage,
-    queryFn: async () => (await api<{ usage: UsageEntry[] }>("/api/governance/usage")).usage,
+    queryKey: [...queryKeys.logs, "snapshot"],
+    queryFn: async ({ signal }) => {
+      const { logs } = await api<{ logs: RequestLog[] }>("/api/governance/logs", { signal });
+      return logs.sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
+    },
     enabled,
   });
 }
 
-export function useLogs(enabled = true) {
+function logPage(filters: LogFilters, limit: number, cursor: number | null, signal: AbortSignal) {
+  const { since, until } = logRange(filters);
+  const query = queryString({
+    limit,
+    before_id: cursor ?? undefined,
+    search: filters.search,
+    model: filters.model,
+    key_id: filters.key_id,
+    team_id: filters.team_id,
+    since: since || undefined,
+    until: Number.isFinite(until) ? until : undefined,
+  });
+  return api<LogPage>(`/api/governance/logs?${query}`, { signal });
+}
+
+const PAGE_ROWS = 50;
+
+// Walks server pages until a screenful of rows passes the class filters.
+async function logRows(filters: LogFilters, cursor: number | null, signal: AbortSignal) {
+  const rows: RequestLog[] = [];
+  const classed = Boolean(filters.outcome || filters.status);
+  let next = cursor;
+  for (;;) {
+    const page = await logPage(filters, classed ? 100 : PAGE_ROWS, next, signal);
+    rows.push(...page.logs.filter((log) => matchesClass(log, filters)));
+    next = page.next_before_id;
+    if (next === null || rows.length >= PAGE_ROWS) return { rows, next, retained: page.total_retained };
+  }
+}
+
+export function useLogTable(filters: LogFilters, refetchInterval: number | false) {
+  return useInfiniteQuery({
+    queryKey: [...queryKeys.logs, "table", filters],
+    queryFn: ({ pageParam, signal }) => logRows(filters, pageParam, signal),
+    initialPageParam: null as number | null,
+    getNextPageParam: (last) => last.next,
+    placeholderData: keepPreviousData,
+    refetchInterval,
+  });
+}
+
+// Newest matching rows, polled while the table itself is held still for reading.
+export function useLogHead(filters: LogFilters, enabled: boolean) {
   return useQuery({
-    queryKey: queryKeys.logs,
-    queryFn: async () => (await api<{ logs: RequestLog[] }>("/api/governance/logs")).logs,
+    queryKey: [...queryKeys.logs, "head", filters],
+    queryFn: async ({ signal }) => (await logRows(filters, null, signal)).rows,
+    enabled,
+    refetchInterval: 2_500,
+    gcTime: 0,
+  });
+}
+
+export function useLogDetail(id: number | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: [...queryKeys.logs, "detail", id],
+    queryFn: ({ signal }) => api<RequestLog>(`/api/governance/logs/${id}`, { signal }),
+    enabled: enabled && Boolean(id),
+    retry: false,
+  });
+}
+
+// Finds the record a Playground run just wrote, once the gateway has persisted it.
+export async function findPlaygroundLog(keyId: number, model: string, since: number, signal: AbortSignal) {
+  const query = queryString({ limit: 5, key_id: keyId, model, since });
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, 250));
+    const page = await api<LogPage>(`/api/governance/logs?${query}`, { signal });
+    const found = page.logs.find((log) => log.endpoint === "/api/playground/chat");
+    if (found) return found;
+  }
+  return null;
+}
+
+export interface SeriesFilters {
+  window: WindowId;
+  team_id?: number;
+  key_id?: number;
+  model?: string;
+}
+
+export function useTimeseries(filters: SeriesFilters, enabled = true) {
+  return useQuery({
+    queryKey: [...queryKeys.timeseries, filters],
+    queryFn: ({ signal }) =>
+      api<TimeSeries>(`/api/governance/timeseries?${queryString({ ...filters })}`, { signal }),
+    placeholderData: keepPreviousData,
     enabled,
   });
 }
 
-export function useAuditLogs(enabled: boolean) {
-  return useQuery({
-    queryKey: queryKeys.auditLogs,
-    queryFn: async () => (await api<{ logs: AuditLog[] }>("/api/governance/audit-logs")).logs,
-    enabled,
+export interface AuditFilters {
+  action?: string;
+  search?: string;
+}
+
+export function useAuditLogs(filters: AuditFilters) {
+  return useInfiniteQuery({
+    queryKey: [...queryKeys.auditLogs, filters],
+    queryFn: ({ pageParam, signal }) =>
+      api<AuditPageResponse>(
+        `/api/governance/audit-logs?${queryString({ limit: 50, before_id: pageParam ?? undefined, ...filters })}`,
+        { signal },
+      ),
+    initialPageParam: null as number | null,
+    getNextPageParam: (last) => last.next_before_id,
+    placeholderData: keepPreviousData,
   });
 }
 
 export function useProviders(enabled = true) {
   return useQuery({
     queryKey: queryKeys.providers,
-    queryFn: () => api<ProvidersDocument>("/api/providers"),
+    queryFn: ({ signal }) => api<ProvidersDocument>("/api/providers", { signal }),
     enabled,
   });
 }
@@ -120,159 +248,137 @@ export function useProviders(enabled = true) {
 export function useModels(enabled = true) {
   return useQuery({
     queryKey: queryKeys.models,
-    queryFn: async () => (await api<{ data: ModelItem[] }>("/v1/models")).data || [],
+    queryFn: async ({ signal }) => (await api<{ data: ModelItem[] }>("/v1/models", { signal })).data.map((m) => m.id),
     enabled,
   });
 }
 
-export function useCreateKeyMutation() {
+// Latest probe result per upstream, filled in by useHealthMutation.
+export function useHealthResults(): Record<string, HealthCheck> {
+  return (
+    useQuery<Record<string, HealthCheck>>({
+      queryKey: queryKeys.health,
+      queryFn: () => ({}),
+      enabled: false,
+      initialData: {},
+    }).data ?? {}
+  );
+}
+
+export function useHealthMutation() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: {
-      team_id: number;
-      name: string;
-      max_requests: number;
-      max_tokens: number;
-      rpm_limit: number;
-    }) => api<KeySecretResponse>("/api/virtual-keys", { method: "POST", body }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.keys });
-      void qc.invalidateQueries({ queryKey: queryKeys.usage });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
+    mutationFn: (upstream: string) =>
+      api<HealthCheck[]>("/api/providers/health", { method: "POST", body: { upstream } }),
+    onSuccess: (checks) => {
+      qc.setQueryData<Record<string, HealthCheck>>(queryKeys.health, (old) => ({
+        ...old,
+        ...Object.fromEntries(checks.map((check) => [check.name, check])),
+      }));
     },
   });
+}
+
+// Runs a management write, then refreshes what it changed plus the audit trail.
+function useWrite<Input, Output>(write: (input: Input) => Promise<Output>, ...changed: QueryKey[]) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: write,
+    onSuccess: () => {
+      for (const queryKey of [...changed, queryKeys.auditLogs]) void qc.invalidateQueries({ queryKey });
+    },
+  });
+}
+
+export function useCreateKeyMutation() {
+  return useWrite(
+    (body: KeyCreate) => api<KeySecretResponse>("/api/virtual-keys", { method: "POST", body }),
+    queryKeys.keys,
+  );
+}
+
+export function useUpdateKeyMutation() {
+  return useWrite(
+    ({ id, patch }: { id: number; patch: KeyPatch }) =>
+      api<VirtualKey>(`/api/virtual-keys/${id}`, { method: "PATCH", body: patch }),
+    queryKeys.keys,
+  );
 }
 
 export function useRotateKeyMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (keyId: number) =>
-      api<KeySecretResponse>(`/api/virtual-keys/${keyId}/rotate`, { method: "POST" }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.keys });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite(
+    (id: number) => api<KeySecretResponse>(`/api/virtual-keys/${id}/rotate`, { method: "POST" }),
+    queryKeys.keys,
+  );
 }
 
 export function useRevokeKeyMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (keyId: number) =>
-      api<VirtualKey>(`/api/virtual-keys/${keyId}`, { method: "DELETE" }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.keys });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite((id: number) => api<VirtualKey>(`/api/virtual-keys/${id}`, { method: "DELETE" }), queryKeys.keys);
 }
 
 export function useCreateTeamMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: { name: string; allowed_models: string[] }) =>
-      api<Team>("/api/teams", { method: "POST", body }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.teams });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite(
+    (body: { name: string; allowed_models: string[] }) => api<Team>("/api/teams", { method: "POST", body }),
+    queryKeys.teams,
+  );
 }
 
 export function useUpdateTeamMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, name, allowed_models }: { id: number; name: string; allowed_models: string[] }) =>
-      api<Team>(`/api/teams/${id}`, { method: "PUT", body: { name, allowed_models } }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.teams });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite(
+    ({ id, ...body }: { id: number; name: string; allowed_models: string[] }) =>
+      api<Team>(`/api/teams/${id}`, { method: "PUT", body }),
+    queryKeys.teams,
+  );
 }
 
 export function useSaveMemberMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ teamId, userId, role }: { teamId: number; userId: number; role: UserRole }) =>
-      api<TeamMember>(`/api/teams/${teamId}/members`, {
-        method: "POST",
-        body: { user_id: userId, role },
-      }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.teams });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite(
+    ({ teamId, userId, role }: { teamId: number; userId: number; role: UserRole }) =>
+      api<TeamMember>(`/api/teams/${teamId}/members`, { method: "POST", body: { user_id: userId, role } }),
+    queryKeys.teams,
+  );
 }
 
 export function useRemoveMemberMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ teamId, userId }: { teamId: number; userId: number }) =>
-      api<Record<string, unknown>>(`/api/teams/${teamId}/members/${userId}`, { method: "DELETE" }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.teams });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite(
+    ({ teamId, userId }: { teamId: number; userId: number }) =>
+      api<unknown>(`/api/teams/${teamId}/members/${userId}`, { method: "DELETE" }),
+    queryKeys.teams,
+  );
 }
 
 export function useCreateInvitationMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: {
-      email: string;
-      role: UserRole;
-      team_ids: number[];
-      expires_in_hours: number;
-    }) => api<CreatedInvitation>("/api/invitations", { method: "POST", body }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.invitations });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite(
+    (body: { email: string; role: UserRole; team_ids: number[]; expires_in_hours: number }) =>
+      api<CreatedInvitation>("/api/invitations", { method: "POST", body }),
+    queryKeys.invitations,
+  );
 }
 
 export function useRevokeInvitationMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: number) =>
-      api<Invitation>(`/api/invitations/${id}`, { method: "DELETE" }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.invitations });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite(
+    (id: number) => api<Invitation>(`/api/invitations/${id}`, { method: "DELETE" }),
+    queryKeys.invitations,
+  );
 }
 
 export function useCreateUserMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: { email: string; password: string; role: UserRole }) =>
-      api<User>("/api/users", { method: "POST", body }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.users });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+  return useWrite(
+    (body: { email: string; password: string; role: UserRole }) => api<User>("/api/users", { method: "POST", body }),
+    queryKeys.users,
+  );
 }
 
 export function useSetUserStatusMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ userId, disabled }: { userId: number; disabled: boolean }) =>
+  return useWrite(
+    ({ userId, disabled }: { userId: number; disabled: boolean }) =>
       api<User>(`/api/users/${userId}/status`, { method: "PUT", body: { disabled } }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.users });
-      void qc.invalidateQueries({ queryKey: queryKeys.auditLogs });
-    },
-  });
+    queryKeys.users,
+  );
 }
 
 export function useChangePasswordMutation() {
-  return useMutation({
-    mutationFn: (body: { current_password: string; new_password: string }) =>
-      api<Record<string, unknown>>("/api/auth/change-password", { method: "POST", body }),
-  });
+  return useWrite((body: { current_password: string; new_password: string }) =>
+    api<unknown>("/api/auth/change-password", { method: "POST", body }),
+  );
 }

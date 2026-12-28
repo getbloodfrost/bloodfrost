@@ -1,133 +1,240 @@
-import { Server } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import type { JSX } from "react";
+import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
+import { Activity, ArrowRight, Check, KeyRound, Lock, TriangleAlert, X } from "lucide-react";
+import { Badge, Mono } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { SectionHeader } from "@/components/ui/card";
+import { DataTable } from "@/components/ui/data-table";
+import { EmptyState } from "@/components/ui/feedback";
+import { SearchInput } from "@/components/ui/input";
+import { toast } from "@/components/ui/toast";
 import { errorMessage } from "@/lib/api";
-import { useProviders } from "@/lib/queries";
+import { useAuth } from "@/lib/auth";
+import { useHealthMutation, useHealthResults, useProviders, useTimeseries } from "@/lib/queries";
+import { formatAgo, formatMs, formatNumber, plural } from "@/lib/utils";
+import type { HealthCheck, UpstreamInfo } from "@/types";
 
-export function ProvidersPage() {
+const route = getRouteApi("/providers");
+
+function isLoopback(addr: string): boolean {
+  const host = addr.startsWith("[") ? addr.slice(1).split("]")[0] : addr.split(":").length > 2 ? addr : addr.split(":")[0];
+  return /^(localhost|.+\.localhost|127\.\d+\.\d+\.\d+|::1)$/i.test(host);
+}
+
+function TransportBadge({ upstream }: { upstream: UpstreamInfo }): JSX.Element {
+  if (upstream.tls) {
+    return (
+      <Badge variant="frost">
+        <Lock aria-hidden="true" />
+        TLS
+      </Badge>
+    );
+  }
+  if (!upstream.addr) return <Badge title="Only administrators can see the address">Plain HTTP</Badge>;
+  if (isLoopback(upstream.addr)) return <Badge title="Traffic never leaves this machine">Loopback</Badge>;
+  return (
+    <Badge variant="warn" title="Requests to this upstream are not encrypted">
+      <TriangleAlert aria-hidden="true" />
+      No TLS
+    </Badge>
+  );
+}
+
+function CredentialBadge({ upstream }: { upstream: UpstreamInfo }): JSX.Element {
+  if (!upstream.auth_declared) return <Badge>No credential</Badge>;
+  if (upstream.auth_configured) {
+    return (
+      <Badge variant="frost" title="The credential resolves to a value. Whether the upstream accepts it is not tested.">
+        <KeyRound aria-hidden="true" />
+        Resolved
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="warn" title="A credential is declared, but it is empty or its environment variable is not set">
+      <TriangleAlert aria-hidden="true" />
+      Missing
+    </Badge>
+  );
+}
+
+function HealthBadge({ check }: { check: HealthCheck | undefined }): JSX.Element {
+  if (!check) return <span className="text-muted">Not tested</span>;
+  const up = check.status === "reachable";
+  return (
+    <Badge variant={up ? "success" : "danger"} title={`Checked ${formatAgo(check.checked_at)}`}>
+      {up ? <Check aria-hidden="true" /> : <X aria-hidden="true" />}
+      {up ? `Reachable · ${formatMs(check.latency_ms)} (${check.check.toUpperCase()})` : `Unreachable (${check.error_code || "unknown"})`}
+    </Badge>
+  );
+}
+
+export function ProvidersPage(): JSX.Element {
+  const admin = useAuth().isGlobalAdmin();
+  const { q } = route.useSearch();
+  const navigate = useNavigate();
   const providersQuery = useProviders();
+  const stats = useTimeseries({ window: "24h" }).data;
+  const health = useHealthResults();
+  const probe = useHealthMutation();
   const data = providersQuery.data;
   const upstreams = data?.upstreams ?? [];
-  const routes = data?.routes ?? [];
-  const mcpServers = data?.mcp_servers ?? [];
+  const setQuery = (value: string) => void navigate({ to: "/providers", search: { q: value || undefined }, replace: true });
+
+  const words = (q ?? "").trim().toLowerCase();
+  const routes = (data?.routes ?? []).filter((item) =>
+    `${item.model} ${item.targets.map((t) => `${t.upstream} ${t.model}`).join(" ")}`.toLowerCase().includes(words),
+  );
+
+  const test = (upstream: string) =>
+    probe.mutate(upstream, {
+      onSuccess: (checks) => {
+        const down = checks.filter((check) => check.status !== "reachable");
+        toast(
+          down.length ? `${down.map((check) => check.name).join(", ")} did not answer` : checks.length === 1 ? `${checks[0].name} is reachable` : `All ${checks.length} upstreams are reachable`,
+          down.length ? "error" : "success",
+        );
+      },
+      onError: (err) => toast(errorMessage(err), "error"),
+    });
+  const testing = (name: string) => probe.isPending && (probe.variables === name || probe.variables === "all");
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-semibold tracking-tight">Providers</h2>
-        <p className="mt-1 text-sm text-muted">Upstream connections, model fallback routes, and MCP servers.</p>
-      </div>
-      {providersQuery.isPending ? (
-        <Card>
-          <CardContent className="py-12 text-center text-sm text-muted">Loading providers…</CardContent>
-        </Card>
-      ) : providersQuery.isError ? (
-        <Card>
-          <CardContent className="py-12 text-center text-sm text-danger">{errorMessage(providersQuery.error)}</CardContent>
-        </Card>
-      ) : (
-        <>
-          <section className="space-y-3">
-            <div>
-              <h3 className="text-lg font-semibold">Upstreams</h3>
-              <p className="text-sm text-muted">Configured model provider endpoints.</p>
-            </div>
-            {upstreams.length === 0 ? (
-              <Card>
-                <CardContent className="py-8 text-center text-sm text-muted">No upstreams are configured.</CardContent>
-              </Card>
+    <div className="space-y-5">
+      <section>
+        <SectionHeader
+          title="Upstreams"
+          description={
+            data ? (data.zero_log ? "Zero-log mode is on: prompts and responses are never written to disk." : "Request metadata is logged. Prompts and responses are not.") : undefined
+          }
+          actions={
+            admin && upstreams.length ? (
+              <Button variant="primary" disabled={probe.isPending} onClick={() => test("all")}>
+                <Activity aria-hidden="true" />
+                {probe.isPending && probe.variables === "all" ? "Testing…" : "Test all"}
+              </Button>
+            ) : null
+          }
+        />
+        <DataTable
+          label="Upstreams"
+          loading={providersQuery.isPending}
+          error={providersQuery.error}
+          onRetry={() => void providersQuery.refetch()}
+          rows={upstreams}
+          rowKey={(item) => item.name}
+          rowLabel={(item) => `upstream ${item.name}`}
+          empty={<EmptyState title="No upstreams are configured" description="Add them to the file passed with --config, then restart the gateway." />}
+          columns={[
+            { id: "name", header: "Name", sort: (u) => u.name, cell: (u) => <span className="font-medium">{u.name}</span> },
+            ...(admin ? [{ id: "addr", header: "Address", className: "hidden @4xl:table-cell", cell: (u: UpstreamInfo) => <Mono title={u.addr}>{u.addr}</Mono> }] : []),
+            { id: "provider", header: "Provider", className: "hidden @2xl:table-cell w-36", sort: (u) => u.provider, cell: (u) => <Mono>{u.provider}</Mono> },
+            { id: "tls", header: "Transport", className: "w-28", cell: (u) => <TransportBadge upstream={u} /> },
+            { id: "auth", header: "Credential", className: "hidden @3xl:table-cell w-32", cell: (u) => <CredentialBadge upstream={u} /> },
+            { id: "zerolog", header: "Zero-log", className: "hidden @5xl:table-cell w-24", cell: () => <Badge variant={data?.zero_log ? "frost" : "muted"}>{data?.zero_log ? "On" : "Metadata"}</Badge> },
+            ...(admin
+              ? [
+                  { id: "health", header: "Health", className: "w-60", cell: (u: UpstreamInfo) => <HealthBadge check={health[u.name]} /> },
+                  {
+                    id: "test",
+                    header: "Test",
+                    className: "w-28 text-right",
+                    cell: (u: UpstreamInfo) => (
+                      <Button size="sm" disabled={probe.isPending} aria-label={`Test health of ${u.name}`} onClick={() => test(u.name)}>
+                        {testing(u.name) ? "Testing…" : "Test health"}
+                      </Button>
+                    ),
+                  },
+                ]
+              : []),
+          ]}
+        />
+      </section>
+
+      <section>
+        <SectionHeader
+          title="Model routes"
+          description="Clients call the alias. Targets are tried in order until one answers."
+          actions={
+            <SearchInput aria-label="Search model routes" placeholder="Search aliases or targets" value={q ?? ""} onChange={(event) => setQuery(event.target.value)} className="w-full sm:w-60" />
+          }
+        />
+        <DataTable
+          label="Model routes"
+          loading={providersQuery.isPending}
+          error={providersQuery.error}
+          rows={routes}
+          rowKey={(item) => item.model}
+          rowLabel={(item) => `route ${item.model}`}
+          empty={
+            data?.routes.length ? (
+              <EmptyState title="No routes match this search" action={<Button onClick={() => setQuery("")}>Reset search</Button>} />
             ) : (
-              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-                {upstreams.map((upstream) => (
-                  <Card key={upstream.name}>
-                    <CardHeader>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-center gap-2">
-                          <Server className="h-4 w-4 text-frost" aria-hidden="true" />
-                          <CardTitle>{upstream.name}</CardTitle>
-                        </div>
-                        {upstream.provider && <Badge variant="info">{upstream.provider}</Badge>}
-                      </div>
-                      <CardDescription className="break-all font-mono">{upstream.addr || "No address configured"}</CardDescription>
-                    </CardHeader>
-                    <CardContent className="flex flex-wrap gap-2">
-                      <Badge variant={upstream.tls ? "success" : "warn"}>{upstream.tls ? "TLS" : "No TLS"}</Badge>
-                      {upstream.base_path && <Badge variant="muted">{upstream.base_path}</Badge>}
-                    </CardContent>
-                  </Card>
-                ))}
-              </div>
-            )}
-          </section>
-          <Card>
-            <CardHeader>
-              <CardTitle>Model Routes</CardTitle>
-              <CardDescription>Public aliases resolve to ordered fallback targets.</CardDescription>
-            </CardHeader>
-            <CardContent>
-              {routes.length === 0 ? (
-                <div className="py-8 text-center text-sm text-muted">No model routes are configured.</div>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[640px] text-left text-sm">
-                    <thead className="border-b border-border text-xs uppercase tracking-wide text-muted">
-                      <tr>
-                        <th className="py-3 pr-4 font-medium">Public alias</th>
-                        <th className="py-3 font-medium">Fallback targets</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border">
-                      {routes.map((route) => (
-                        <tr key={route.model}>
-                          <td className="py-4 pr-4">
-                            <Badge variant="info" className="font-mono">
-                              {route.model}
-                            </Badge>
-                          </td>
-                          <td className="py-4">
-                            <div className="flex flex-wrap items-center gap-2">
-                              {route.targets.map((target, index) => (
-                                <span key={`${target.upstream}-${target.model}-${index}`} className="flex items-center gap-2">
-                                  {index > 0 && <span className="text-muted" aria-hidden="true">→</span>}
-                                  <Badge variant="muted">
-                                    <span className="font-mono">{target.upstream}</span>
-                                    <span className="mx-1 text-muted">/</span>
-                                    <span className="font-mono">{target.model}</span>
-                                  </Badge>
-                                </span>
-                              ))}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-          {mcpServers.length > 0 && (
-            <Card>
-              <CardHeader>
-                <CardTitle>MCP Servers</CardTitle>
-                <CardDescription>Configured model context protocol connections.</CardDescription>
-              </CardHeader>
-              <CardContent className="grid gap-4 md:grid-cols-2">
-                {mcpServers.map((server) => (
-                  <div key={server.name} className="rounded-md border border-border p-4">
-                    <div className="font-medium text-foreground">{server.name}</div>
-                    <div className="mt-1 break-all font-mono text-xs text-muted">{server.addr}</div>
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {server.prefix && <Badge variant="muted">{server.prefix}</Badge>}
-                      {server.path && <Badge variant="muted">{server.path}</Badge>}
-                    </div>
-                  </div>
-                ))}
-              </CardContent>
-            </Card>
-          )}
-        </>
-      )}
+              <EmptyState title="No model routes are configured" description="Clients can only call models that have a route." />
+            )
+          }
+          columns={[
+            { id: "alias", header: "Alias", className: "w-1/4", sort: (r) => r.model, cell: (r) => <Mono className="text-table">{r.model}</Mono> },
+            {
+              id: "targets",
+              header: "Fallback order",
+              className: "whitespace-normal py-1.5",
+              cell: (r) => (
+                <ol className="flex flex-wrap items-center gap-1.5">
+                  {r.targets.map((target, i) => (
+                    <li key={`${target.upstream}/${target.model}/${i}`} className="flex min-w-0 items-center gap-1.5">
+                      {i ? <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" /> : null}
+                      <span className="inline-flex min-w-0 items-center gap-1.5 rounded border border-border bg-canvas px-1.5 py-0.5 text-meta">
+                        <span className="tabular-nums text-frost">{i + 1}.</span>
+                        <span className="truncate">{target.upstream}</span>
+                        <span className="text-muted">/</span>
+                        <Mono className="truncate">{target.model}</Mono>
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              ),
+            },
+            {
+              id: "traffic",
+              header: "Last 24 hours",
+              className: "hidden @2xl:table-cell w-44",
+              sort: (r) => stats?.by_model.find((m) => m.model === r.model)?.requests ?? 0,
+              cell: (r) => {
+                const usage = stats?.by_model.find((m) => m.model === r.model);
+                if (!usage) return <span className="text-muted">No requests</span>;
+                return (
+                  <Link to="/logs" search={{ model: r.model, window: "24h" }} className="tabular-nums hover:text-frost hover:underline">
+                    {plural(usage.requests, "request")}
+                    <span className="text-muted"> · {usage.errors ? plural(usage.errors, "error") : "no errors"}</span>
+                  </Link>
+                );
+              },
+            },
+          ]}
+        />
+      </section>
+
+      <section>
+        <SectionHeader title="MCP servers" description="Tool servers reachable through /mcp with a team grant" />
+        <DataTable
+          label="MCP servers"
+          loading={providersQuery.isPending}
+          error={providersQuery.error}
+          rows={data?.mcp_servers ?? []}
+          rowKey={(item) => item.name}
+          rowLabel={(item) => `MCP server ${item.name}`}
+          empty={<EmptyState className="py-6" title="No MCP servers are configured" description="Add mcp_servers to the gateway config to expose tools." />}
+          summary={data ? `${formatNumber(data.mcp_servers.filter((s) => s.enabled).length)} enabled` : null}
+          columns={[
+            { id: "name", header: "Name", sort: (s) => s.name, cell: (s) => <span className="font-medium">{s.name}</span> },
+            { id: "prefix", header: "Tool prefix", className: "w-40", cell: (s) => <Mono>{s.prefix || "—"}</Mono> },
+            ...(admin ? [{ id: "endpoint", header: "Endpoint", className: "hidden @2xl:table-cell", cell: (s: { endpoint: string }) => <Mono title={s.endpoint}>{s.endpoint}</Mono> }] : []),
+            { id: "grant", header: "Team grant", className: "hidden @3xl:table-cell w-48", cell: (s) => <Mono className="text-muted">mcp:{s.name}</Mono> },
+            { id: "enabled", header: "Status", className: "w-28", cell: (s) => (s.enabled ? <Badge variant="success"><Check aria-hidden="true" />Enabled</Badge> : <Badge>Disabled</Badge>) },
+          ]}
+        />
+      </section>
     </div>
   );
 }

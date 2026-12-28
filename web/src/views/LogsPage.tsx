@@ -1,146 +1,371 @@
-import { useState } from "react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select } from "@/components/ui/input";
-import { errorMessage } from "@/lib/api";
-import { useKeys, useLogs, useTeams } from "@/lib/queries";
-import { formatNumber, formatTimestamp } from "@/lib/utils";
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
+import { Pause, Play, X } from "lucide-react";
+import { LogInspector } from "@/components/LogInspector";
+import { OutcomeChart } from "@/components/Metrics";
+import { Mono, OutcomeBadge } from "@/components/ui/badge";
+import { Button, buttonClass } from "@/components/ui/button";
+import { DataTable, type Column } from "@/components/ui/data-table";
+import { InspectorDrawer, overlays } from "@/components/ui/drawer";
+import { CopyButton, EmptyState, ErrorState } from "@/components/ui/feedback";
+import { SearchInput, Select } from "@/components/ui/input";
+import { useAuth } from "@/lib/auth";
+import { bucketRange, filterLogs, hasLatency, OUTCOMES, outcomeLabels, STATUS_CLASSES, summarize, WINDOWS, windowSpec, type LogFilters } from "@/lib/metrics";
+import { queryKeys, useKeys, useLogDetail, useLogHead, useLogSnapshot, useLogTable, useTeams } from "@/lib/queries";
+import { cn, formatClock, formatCompact, formatDay, formatFull, formatMs, formatNumber, formatPercent, formatTimestamp, plural } from "@/lib/utils";
+import type { LogsSearch } from "@/router";
+import type { RequestLog } from "@/types";
 
-type StatusFilter = "all" | "2xx" | "4xx" | "5xx";
+const route = getRouteApi("/logs");
+const NO_FILTERS: LogFilters = {
+  search: undefined,
+  outcome: undefined,
+  status: undefined,
+  model: undefined,
+  key_id: undefined,
+  team_id: undefined,
+  window: undefined,
+  since: undefined,
+  until: undefined,
+};
 
-function matchesStatus(status: number, filter: StatusFilter): boolean {
-  if (filter === "all") return true;
-  return Math.floor(status / 100) === Number(filter[0]);
+function FilterSelect({
+  label,
+  any,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  any: string;
+  value: string | number | undefined;
+  options: Array<{ value: string | number; label: string }>;
+  onChange: (value: string | undefined) => void;
+}): JSX.Element {
+  const known = value === undefined || options.some((option) => option.value === value);
+  return (
+    <Select
+      aria-label={label}
+      value={value ?? ""}
+      onChange={(event) => onChange(event.target.value || undefined)}
+      wrapperClassName="min-w-24 flex-1 sm:max-w-36"
+      className={cn("text-table", value !== undefined && "border-frost text-frost")}
+    >
+      <option value="">{any}</option>
+      {known ? null : <option value={value}>{value}</option>}
+      {options.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.label}
+        </option>
+      ))}
+    </Select>
+  );
 }
 
-export function LogsPage() {
-  const logsQuery = useLogs();
-  const keysQuery = useKeys();
-  const teamsQuery = useTeams();
-  const [search, setSearch] = useState("");
-  const [model, setModel] = useState("all");
-  const [status, setStatus] = useState<StatusFilter>("all");
-  const logs = logsQuery.data ?? [];
-  const keys = keysQuery.data ?? [];
-  const teams = teamsQuery.data ?? [];
-  const models = Array.from(new Set(logs.map((log) => log.model))).sort();
-  const keyName = (keyId: number) => keys.find((key) => key.id === keyId)?.name ?? "Unknown key";
-  const teamName = (teamId: number) => teams.find((team) => team.id === teamId)?.name ?? "Unknown team";
-  const filtered = logs
-    .filter((log) => {
-      const query = search.trim().toLowerCase();
-      const matchesSearch =
-        !query ||
-        log.model.toLowerCase().includes(query) ||
-        keyName(log.key_id).toLowerCase().includes(query) ||
-        teamName(log.team_id).toLowerCase().includes(query);
-      return matchesSearch && (model === "all" || log.model === model) && matchesStatus(log.status, status);
-    })
-    .sort((a, b) => b.timestamp - a.timestamp);
-  const statusFilters: Array<{ value: StatusFilter; label: string }> = [
-    { value: "all", label: "All" },
-    { value: "2xx", label: "2xx" },
-    { value: "4xx", label: "4xx" },
-    { value: "5xx", label: "5xx" },
+function isToday(epochSecs: number): boolean {
+  return new Date(epochSecs * 1000).toDateString() === new Date().toDateString();
+}
+
+export function LogsPage(): JSX.Element {
+  const { log: selectedId, live, ...filters } = route.useSearch();
+  const navigate = useNavigate({ from: "/logs" });
+  const queryClient = useQueryClient();
+  const { isGlobalAdmin } = useAuth();
+  const keys = useKeys().data ?? [];
+  const teams = useTeams().data ?? [];
+  const snapshot = useLogSnapshot();
+  const inspecting = selectedId !== undefined;
+  const tableQuery = useLogTable(filters, live && !inspecting ? 2_500 : false);
+  const rows = useMemo(() => tableQuery.data?.pages.flatMap((page) => page.rows) ?? [], [tableQuery.data]);
+  const head = useLogHead(filters, Boolean(live && inspecting)).data ?? [];
+
+  const update = useCallback(
+    (patch: Partial<LogsSearch>, replace = true) =>
+      void navigate({ to: "/logs", search: (prev) => ({ ...prev, ...patch }), replace }),
+    [navigate],
+  );
+
+  // Typing filters after a short pause. The URL stays the source of truth.
+  const [draft, setDraft] = useState(filters.search ?? "");
+  const applied = useRef(filters.search ?? "");
+  useEffect(() => {
+    if ((filters.search ?? "") === applied.current) return;
+    applied.current = filters.search ?? "";
+    setDraft(applied.current);
+  }, [filters.search]);
+  useEffect(() => {
+    const next = draft.trim();
+    if (next === applied.current) return;
+    const timer = setTimeout(() => {
+      applied.current = next;
+      update({ search: next || undefined });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [draft, update]);
+
+  const newest = rows[0]?.id;
+  useEffect(() => {
+    if (newest) void queryClient.invalidateQueries({ queryKey: [...queryKeys.logs, "snapshot"] });
+  }, [newest, queryClient]);
+
+  const all = snapshot.data ?? [];
+  const matched = filterLogs(all, filters);
+  const stats = summarize(matched);
+  const models = Array.from(new Set(all.map((log) => log.model).filter(Boolean))).sort();
+  const keyOf = (id: number) => keys.find((key) => key.id === id);
+  const teamOf = (id: number) => teams.find((team) => team.id === id);
+  const filtered = Object.values(filters).some((value) => value !== undefined);
+
+  const local = rows.find((log) => log.id === selectedId) ?? all.find((log) => log.id === selectedId);
+  const detail = useLogDetail(selectedId, inspecting && !local && !snapshot.isPending);
+  const selected = local ?? detail.data;
+
+  const top = rows[0];
+  const fresh = top ? head.filter((log) => log.timestamp > top.timestamp || (log.timestamp === top.timestamp && log.id > top.id)).length : head.length;
+
+  const close = useCallback(() => update({ log: undefined }), [update]);
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = tableQuery;
+
+  useEffect(() => {
+    if (!inspecting) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      const target = event.target as HTMLElement;
+      if (target.closest('input, select, textarea, pre, [role="menu"], [role="alertdialog"], [role="combobox"]')) return;
+      // The inspector may itself be a dialog. Anything else on top keeps its arrow keys.
+      if (overlays().some((overlay) => !overlay.querySelector("[data-log-inspector]"))) return;
+      event.preventDefault();
+      const at = rows.findIndex((log) => log.id === selectedId);
+      const next = rows[at + (event.key === "ArrowDown" ? 1 : -1)];
+      if (next) {
+        update({ log: next.id });
+        document.querySelector(`[data-row="${next.id}"]`)?.scrollIntoView({ block: "nearest" });
+      }
+      if (at >= rows.length - 3 && hasNextPage && !isFetchingNextPage) void fetchNextPage();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspecting, rows, selectedId, update, hasNextPage, isFetchingNextPage, fetchNextPage]);
+
+  const chips: Array<{ label: string; clear: Partial<LogsSearch> }> = [];
+  if (filters.search) chips.push({ label: `Contains “${filters.search}”`, clear: { search: undefined } });
+  if (filters.outcome) chips.push({ label: outcomeLabels[filters.outcome], clear: { outcome: undefined } });
+  if (filters.status) chips.push({ label: `Status ${filters.status}`, clear: { status: undefined } });
+  if (filters.model) chips.push({ label: `Model ${filters.model}`, clear: { model: undefined } });
+  if (filters.key_id) chips.push({ label: `Key ${keyOf(filters.key_id)?.name ?? `#${filters.key_id}`}`, clear: { key_id: undefined } });
+  if (filters.team_id) chips.push({ label: `Team ${teamOf(filters.team_id)?.name ?? `#${filters.team_id}`}`, clear: { team_id: undefined } });
+  if (filters.window) chips.push({ label: `In the ${windowSpec[filters.window].label}`, clear: { window: undefined } });
+  if (filters.since || filters.until) {
+    const from = filters.since ? formatTimestamp(filters.since) : "the start";
+    const to = filters.until ? formatTimestamp(filters.until + 1) : "now";
+    chips.push({ label: `${from} to ${to}`, clear: { since: undefined, until: undefined } });
+  }
+
+  const columns: Array<Column<RequestLog>> = [
+    {
+      id: "time",
+      header: "Time",
+      className: "w-[84px] @4xl:w-32",
+      cell: (log) => (
+        <span title={formatFull(log.timestamp)} className="font-mono tabular-nums">
+          {isToday(log.timestamp) || !log.timestamp ? null : <span className="hidden text-muted @4xl:inline">{formatDay(log.timestamp)} </span>}
+          {formatClock(log.timestamp)}
+        </span>
+      ),
+    },
+    { id: "outcome", header: "Outcome", className: "w-36", cell: (log) => <OutcomeBadge log={log} /> },
+    { id: "model", header: "Model", cell: (log) => <Mono title={log.model}>{log.model || log.endpoint}</Mono> },
+    { id: "key", header: "Key", cell: (log) => keyOf(log.key_id)?.name ?? `#${log.key_id}` },
+    {
+      id: "upstream",
+      header: "Upstream",
+      className: "hidden @4xl:table-cell",
+      cell: (log) =>
+        log.upstream ? (
+          <span>
+            {log.upstream}
+            {log.failovers ? <span className="text-warning"> · {plural(log.failovers, "failover")}</span> : null}
+          </span>
+        ) : (
+          <span className="text-muted">{log.cache_status === "hit" ? "Cache" : "—"}</span>
+        ),
+    },
+    { id: "latency", header: "Latency", numeric: true, className: "w-20", cell: (log) => (hasLatency(log) ? formatMs(log.latency_ms) : "—") },
+    { id: "tokens", header: "Tokens", numeric: true, className: "w-[72px]", cell: (log) => (log.usage_known ? formatCompact(log.total_tokens) : "—") },
+  ];
+
+  const figures = [
+    { label: "Requests", value: formatNumber(stats.total) },
+    { label: "Reliability", value: stats.reliability === null ? "—" : formatPercent(stats.reliability) },
+    { label: "Blocked", value: formatNumber(stats.counts.blocked) },
+    { label: "Failed", value: formatNumber(stats.counts.failed) },
+    { label: "P95", value: stats.p95 === null ? "—" : formatMs(stats.p95) },
+    { label: "Tokens", value: formatCompact(stats.tokens) },
   ];
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-semibold tracking-tight">Request Logs</h2>
-        <p className="mt-1 text-sm text-muted">Inspect recent gateway requests, newest first.</p>
+    <div className="flex flex-col gap-2 sm:h-full sm:min-h-[480px]">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <SearchInput
+          aria-label="Search requests"
+          placeholder="Search model, request ID, error"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          className="w-full sm:w-auto sm:min-w-52 sm:flex-[2]"
+        />
+        <FilterSelect
+          label="Outcome"
+          any="Any outcome"
+          value={filters.outcome}
+          options={OUTCOMES.map((value) => ({ value, label: outcomeLabels[value] }))}
+          onChange={(value) => update({ outcome: value as LogFilters["outcome"] })}
+        />
+        <FilterSelect
+          label="Status"
+          any="Any status"
+          value={filters.status}
+          options={STATUS_CLASSES.map((value) => ({ value, label: value }))}
+          onChange={(value) => update({ status: value as LogFilters["status"] })}
+        />
+        <FilterSelect
+          label="Model"
+          any="Any model"
+          value={filters.model}
+          options={models.map((value) => ({ value, label: value }))}
+          onChange={(model) => update({ model })}
+        />
+        <FilterSelect
+          label="Key"
+          any="Any key"
+          value={filters.key_id}
+          options={keys.map((key) => ({ value: key.id, label: key.name }))}
+          onChange={(value) => update({ key_id: value ? Number(value) : undefined })}
+        />
+        {isGlobalAdmin() || teams.length > 1 ? (
+          <FilterSelect
+            label="Team"
+            any="Any team"
+            value={filters.team_id}
+            options={teams.map((team) => ({ value: team.id, label: team.name }))}
+            onChange={(value) => update({ team_id: value ? Number(value) : undefined })}
+          />
+        ) : null}
+        <FilterSelect
+          label="Time"
+          any="Any time"
+          value={filters.window}
+          options={WINDOWS.map((value) => ({ value, label: `Last ${value}` }))}
+          onChange={(value) => update({ window: value as LogFilters["window"], since: undefined, until: undefined })}
+        />
+        <Button
+          aria-pressed={Boolean(live)}
+          onClick={() => update({ live: live ? undefined : true })}
+          className={cn(live && "border-frost bg-frost/10 text-frost hover:bg-frost/20")}
+        >
+          {live && !inspecting ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
+          {live && inspecting ? "Live, paused" : "Live"}
+        </Button>
       </div>
-      <Card>
-        <CardHeader>
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-            <div>
-              <CardTitle>Requests</CardTitle>
-              <CardDescription>Filter by model, status class, key, or team.</CardDescription>
+
+      {chips.length ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {chips.map((chip) => (
+            <button
+              key={chip.label}
+              type="button"
+              aria-label={`Remove filter: ${chip.label}`}
+              onClick={() => update(chip.clear)}
+              className="inline-flex h-6 max-w-full items-center gap-1 rounded border border-frost/30 bg-frost/10 px-1.5 text-meta hover:bg-frost/20"
+            >
+              <span className="truncate">{chip.label}</span>
+              <X className="size-3 shrink-0" aria-hidden="true" />
+            </button>
+          ))}
+          <Button size="sm" variant="ghost" className="h-6" onClick={() => update(NO_FILTERS)}>
+            Reset filters
+          </Button>
+        </div>
+      ) : null}
+
+      <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-md border border-border bg-surface px-3 py-1.5">
+        <dl className="flex flex-wrap gap-x-5 gap-y-1">
+          {figures.map((figure) => (
+            <div key={figure.label}>
+              <dt className="text-meta text-muted">{figure.label}</dt>{" "}
+              <dd className="font-semibold tabular-nums">{snapshot.isPending ? "…" : figure.value}</dd>
             </div>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <Input
-                type="search"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search requests"
-                aria-label="Search request logs"
-                className="sm:w-64"
+          ))}
+        </dl>
+        <div className="min-w-40 flex-1">
+          <OutcomeChart buckets={bucketRange(matched, filters)} filters={filters} height={40} compact />
+        </div>
+      </div>
+
+      {live && inspecting && fresh > 0 ? (
+        <Button className="shrink-0 border-frost bg-frost/10 text-frost hover:bg-frost/20" onClick={close}>
+          {fresh >= 50 ? "50+ new requests" : plural(fresh, "new request")} — Resume
+        </Button>
+      ) : null}
+
+      <div className="flex min-h-0 flex-1 gap-3">
+        <DataTable
+          label="Requests"
+          className={cn("flex-1 sm:overflow-y-auto", tableQuery.isPlaceholderData && "opacity-60")}
+          columns={columns}
+          rows={rows}
+          rowKey={(log) => log.id}
+          rowLabel={(log) => `request ${log.request_id || log.id}`}
+          selected={selectedId}
+          onRowClick={(log) => update({ log: log.id }, inspecting)}
+          loading={tableQuery.isPending}
+          error={tableQuery.error}
+          onRetry={() => void tableQuery.refetch()}
+          summary={`Showing ${formatNumber(rows.length)} of ${formatNumber(Math.max(rows.length, stats.total))}, newest first`}
+          more={{ available: hasNextPage, loading: isFetchingNextPage, load: () => void fetchNextPage() }}
+          empty={
+            filtered ? (
+              <EmptyState
+                title="No requests match these filters"
+                description={`${plural(all.length, "request")} retained in total.`}
+                action={<Button onClick={() => update(NO_FILTERS)}>Reset filters</Button>}
               />
-              <Select value={model} onChange={(event) => setModel(event.target.value)} aria-label="Filter by model">
-                <option value="all">All models</option>
-                {models.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </Select>
-            </div>
+            ) : (
+              <EmptyState
+                title="No requests yet"
+                description="Requests appear here as soon as a virtual key is used."
+                action={
+                  <Link to="/playground" className={buttonClass("primary")}>
+                    Send one from the Playground
+                  </Link>
+                }
+              />
+            )
+          }
+        />
+        <InspectorDrawer
+          docked
+          open={inspecting}
+          onClose={close}
+          title={selected?.request_id || `Request #${selectedId}`}
+          subtitle={selected ? formatFull(selected.timestamp) : null}
+          actions={selected ? <CopyButton text={selected.request_id || String(selected.id)} label="Request ID" size="icon" variant="ghost" /> : null}
+        >
+          <div data-log-inspector>
+            {selected ? (
+              <LogInspector log={selected} apiKey={keyOf(selected.key_id)} team={teamOf(selected.team_id)} />
+            ) : detail.error ? (
+              detail.error instanceof Error && "status" in detail.error && detail.error.status === 404 ? (
+                <EmptyState title="This request is not available" description="It may have aged out of the retained history, or belong to a key you cannot see." />
+              ) : (
+                <ErrorState error={detail.error} onRetry={() => void detail.refetch()} />
+              )
+            ) : (
+              <p role="status" className="py-8 text-center text-muted">Loading request…</p>
+            )}
           </div>
-          <div className="flex flex-wrap gap-2 pt-2" aria-label="HTTP status filters">
-            {statusFilters.map((filter) => (
-              <Button
-                key={filter.value}
-                type="button"
-                size="sm"
-                variant={status === filter.value ? "secondary" : "ghost"}
-                aria-pressed={status === filter.value}
-                onClick={() => setStatus(filter.value)}
-              >
-                {filter.label}
-              </Button>
-            ))}
-          </div>
-        </CardHeader>
-        <CardContent>
-          {logsQuery.isPending ? (
-            <div className="py-12 text-center text-sm text-muted">Loading request logs…</div>
-          ) : logsQuery.isError ? (
-            <div className="py-12 text-center text-sm text-danger">{errorMessage(logsQuery.error)}</div>
-          ) : filtered.length === 0 ? (
-            <div className="py-12 text-center text-sm text-muted">No requests match these filters.</div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[1000px] text-left text-sm">
-                <thead className="border-b border-border text-xs uppercase tracking-wide text-muted">
-                  <tr>
-                    <th className="py-3 pr-4 font-medium">Time</th>
-                    <th className="py-3 pr-4 font-medium">Model</th>
-                    <th className="py-3 pr-4 font-medium">Key</th>
-                    <th className="py-3 pr-4 font-medium">Team</th>
-                    <th className="py-3 pr-4 font-medium">Status</th>
-                    <th className="py-3 pr-4 font-medium">Prompt</th>
-                    <th className="py-3 pr-4 font-medium">Completion</th>
-                    <th className="py-3 font-medium">Total</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {filtered.map((log) => (
-                    <tr key={log.id}>
-                      <td className="py-4 pr-4 whitespace-nowrap text-muted">{formatTimestamp(log.timestamp)}</td>
-                      <td className="py-4 pr-4">
-                        <Badge variant="info" className="font-mono">
-                          {log.model}
-                        </Badge>
-                      </td>
-                      <td className="py-4 pr-4 text-foreground">{keyName(log.key_id)}</td>
-                      <td className="py-4 pr-4 text-muted">{teamName(log.team_id)}</td>
-                      <td className="py-4 pr-4">
-                        <Badge variant={log.status >= 500 ? "danger" : log.status >= 400 ? "warn" : log.status >= 200 ? "success" : "muted"}>
-                          {log.status}
-                        </Badge>
-                      </td>
-                      <td className="py-4 pr-4 tabular-nums text-muted">{formatNumber(log.prompt_tokens)}</td>
-                      <td className="py-4 pr-4 tabular-nums text-muted">{formatNumber(log.completion_tokens)}</td>
-                      <td className="py-4 tabular-nums text-foreground">{formatNumber(log.total_tokens)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+        </InspectorDrawer>
+      </div>
     </div>
   );
 }

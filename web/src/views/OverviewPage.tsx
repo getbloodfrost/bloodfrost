@@ -1,223 +1,364 @@
-import { useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
-import { Copy, FileText, Key, Mail, Plus, Server } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { toast } from "@/components/ui/toast";
+import { useEffect, useState, type JSX, type ReactNode } from "react";
+import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
+import { Check, Mail, Plus, X } from "lucide-react";
+import { CreateKeyDialog, SecretRevealDialog } from "@/components/KeyForms";
+import { MetricStrip, OutcomeChart, ScopeBadge } from "@/components/Metrics";
+import { Mono, OutcomeBadge } from "@/components/ui/badge";
+import { Button, buttonClass } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, SectionHeader } from "@/components/ui/card";
+import { DataTable } from "@/components/ui/data-table";
+import { EmptyState, ErrorState, Quota, Skeleton } from "@/components/ui/feedback";
+import { Segmented } from "@/components/ui/tabs";
 import { useAuth } from "@/lib/auth";
-import {
-  useInvitations,
-  useKeys,
-  useLogs,
-  useModels,
-  useTeams,
-  useUsage,
-  useUsers,
-} from "@/lib/queries";
-import { copyText, formatCompact, formatNumber } from "@/lib/utils";
-import type { KeySecretResponse } from "@/types";
+import { bucketLogs, filterLogs, hasLatency, keyPressure, keyStatus, outcomeOf, summarize, WINDOWS, windowSpec } from "@/lib/metrics";
+import { useHealthMutation, useHealthResults, useKeys, useLogSnapshot, useProviders, useTeams, useTimeseries } from "@/lib/queries";
+import { cn, formatClock, formatCompact, formatFull, formatMs, formatNumber, formatPercent, plural, readLocal, writeLocal } from "@/lib/utils";
+import type { KeySecretResponse, WindowId } from "@/types";
 import { InviteUserDialog } from "@/views/UsersInvitesPage";
-import { CreateKeyDialog, SecretRevealDialog } from "@/views/KeysPage";
 
-function KpiCard({ label, value, description }: { label: string; value: string; description: string }) {
+const route = getRouteApi("/");
+
+type SetupState = "" | "active" | "done";
+
+function setupKey(userId: number | undefined): string {
+  return `bf_setup_${userId ?? 0}`;
+}
+
+function SetupChecklist({ onCreateKey }: { onCreateKey: () => void }): JSX.Element | null {
+  const { user, isGlobalAdmin } = useAuth();
+  const admin = isGlobalAdmin();
+  const providers = useProviders().data;
+  const teams = useTeams().data;
+  const keys = useKeys().data;
+  const logs = useLogSnapshot().data;
+  const health = useHealthResults();
+  const probe = useHealthMutation();
+  const [state, setState] = useState<SetupState>(() => readLocal(setupKey(user?.id)) as SetupState);
+
+  const ready = Boolean(providers && teams && keys && logs);
+  const served = logs?.some((log) => outcomeOf(log) === "served") ?? false;
+  const fresh = ready && (!teams?.length || !keys?.some((key) => keyStatus(key) === "active") || !served);
+  const save = (next: SetupState) => {
+    writeLocal(setupKey(user?.id), next);
+    setState(next);
+  };
+  useEffect(() => {
+    if (fresh && state === "") save("active");
+  });
+
+  if (!ready || state === "done" || (!fresh && state !== "active")) return null;
+
+  const checks = Object.values(health);
+  const reachable = served || checks.some((check) => check.status === "reachable");
+  const failed = !reachable && checks.length > 0;
+  const steps: Array<{ label: string; done: boolean; note?: string; action?: ReactNode }> = [
+    admin
+      ? {
+          label: "Reach an upstream",
+          done: reachable,
+          note: failed ? "No upstream answered. Check its address on Models & Providers." : undefined,
+          action: (
+            <Button size="sm" disabled={probe.isPending} onClick={() => probe.mutate("all")}>
+              {probe.isPending ? "Testing…" : failed ? "Test again" : "Test connection"}
+            </Button>
+          ),
+        }
+      : { label: "Upstream configured", done: Boolean(providers?.upstreams.length) },
+    {
+      label: admin ? "Create a team" : "Join a team",
+      done: Boolean(teams?.length),
+      note: admin ? undefined : "A global administrator adds you",
+      action: admin ? (
+        <Link to="/teams" search={{ create: true }} className={buttonClass("secondary", "sm")}>
+          Create team
+        </Link>
+      ) : null,
+    },
+    {
+      label: "Create a virtual key",
+      done: Boolean(keys?.length),
+      action: teams?.length ? (
+        <Button size="sm" onClick={onCreateKey}>
+          Create key
+        </Button>
+      ) : null,
+    },
+    {
+      label: "Send a request",
+      done: served,
+      action: keys?.length ? (
+        <Link to="/playground" className={buttonClass("secondary", "sm")}>
+          Open Playground
+        </Link>
+      ) : null,
+    },
+    {
+      label: "Find it in the logs",
+      done: false,
+      action: logs?.length ? (
+        <Link to="/logs" search={{ log: logs[0].id }} onClick={() => save("done")} className={buttonClass("secondary", "sm")}>
+          Open logs
+        </Link>
+      ) : null,
+    },
+  ];
+  const next = steps.findIndex((step) => !step.done);
+
   return (
     <Card>
-      <CardContent className="p-5">
-        <div className="text-xs font-medium uppercase tracking-wide text-muted">{label}</div>
-        <div className="mt-2 text-2xl font-semibold tabular-nums text-foreground">{value}</div>
-        <div className="mt-1 text-xs text-muted">{description}</div>
-      </CardContent>
+      <CardHeader
+        title="Set up your gateway"
+        description={`${steps.filter((step) => step.done).length} of ${steps.length} done`}
+        actions={
+          <Button variant="ghost" size="icon" aria-label="Dismiss setup checklist" onClick={() => save("done")}>
+            <X aria-hidden="true" />
+          </Button>
+        }
+      />
+      <ol className="grid gap-px bg-border sm:grid-cols-2 lg:grid-cols-5">
+        {steps.map((step, i) => (
+          <li key={step.label} aria-current={i === next ? "step" : undefined} className="flex flex-col gap-1.5 bg-surface px-4 py-2.5 last:rounded-br-md first:rounded-bl-md">
+            <span className="flex items-center gap-2 text-table font-medium">
+              <span
+                className={cn(
+                  "grid size-5 shrink-0 place-items-center rounded-full border text-meta",
+                  step.done ? "border-frost bg-frost/15 text-frost" : i === next ? "border-frost text-frost" : "border-border text-muted",
+                )}
+              >
+                {step.done ? <Check className="size-3" aria-label="Done" /> : i + 1}
+              </span>
+              <span className={step.done ? "text-muted" : undefined}>{step.label}</span>
+            </span>
+            {step.done ? null : (
+              <>
+                {step.note ? <span className="text-meta text-muted">{step.note}</span> : null}
+                {step.action ? <span>{step.action}</span> : null}
+              </>
+            )}
+          </li>
+        ))}
+      </ol>
     </Card>
   );
 }
 
-interface UsageRow {
-  label: string;
-  value: number;
-}
-
-function TokenChart({ rows }: { rows: UsageRow[] }) {
-  if (rows.length === 0) {
-    return <div className="py-10 text-center text-sm text-muted">No token usage has been recorded yet.</div>;
-  }
-  const visibleRows = rows.slice(0, 8);
-  const max = Math.max(1, ...visibleRows.map((row) => row.value));
-  return (
-    <div className="space-y-4">
-      {visibleRows.map((row) => {
-        const width = row.value > 0 ? Math.max(3, Math.round((row.value / max) * 100)) : 0;
-        return (
-          <div key={row.label} className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
-            <div className="min-w-0">
-              <div className="mb-1 flex justify-between gap-3 text-xs">
-                <span className="truncate text-foreground" title={row.label}>
-                  {row.label}
-                </span>
-                <span className="tabular-nums text-muted">{formatCompact(row.value)}</span>
-              </div>
-              <div className="h-2 overflow-hidden rounded-full bg-hover" aria-hidden="true">
-                <div className="h-full rounded-full bg-frost" style={{ width: `${width}%` }} />
-              </div>
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-export function OverviewPage() {
-  const { user, isGlobalAdmin } = useAuth();
+export function OverviewPage(): JSX.Element {
+  const { isGlobalAdmin } = useAuth();
   const admin = isGlobalAdmin();
   const navigate = useNavigate();
-  const keysQuery = useKeys();
-  const teamsQuery = useTeams();
-  const usageQuery = useUsage();
-  const logsQuery = useLogs();
-  const modelsQuery = useModels();
-  const invitationsQuery = useInvitations(admin);
-  const usersQuery = useUsers(admin);
+  const window: WindowId = route.useSearch().window ?? "24h";
+  const seriesQuery = useTimeseries({ window });
+  const logsQuery = useLogSnapshot();
+  const keysQuery = useKeys({ live: true });
   const [createOpen, setCreateOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [secret, setSecret] = useState<KeySecretResponse | null>(null);
 
+  const series = seriesQuery.data;
+  const all = logsQuery.data ?? [];
   const keys = keysQuery.data ?? [];
-  const teams = teamsQuery.data ?? [];
-  const usage = usageQuery.data ?? [];
-  const logs = logsQuery.data ?? [];
-  const models = modelsQuery.data ?? [];
-  const invitations = invitationsQuery.data ?? [];
-  const users = usersQuery.data ?? [];
-  const activeKeys = keys.filter((key) => !key.revoked).length;
-  const totalRequests = usage.reduce((sum, item) => sum + item.requests, 0);
-  const promptTokens = usage.reduce((sum, item) => sum + item.prompt_tokens, 0);
-  const completionTokens = usage.reduce((sum, item) => sum + item.completion_tokens, 0);
-  const totalTokens = usage.reduce((sum, item) => sum + item.total_tokens, 0);
-  const pendingInvitations = invitations.filter((item) => item.status === "pending").length;
-  const accessibleModels = new Set(teams.flatMap((team) => team.allowed_models)).size;
+  const keyName = new Map(keys.map((key) => [key.id, key.name]));
+  const { step, count, label } = windowSpec[window];
+  const start = series?.buckets[0]?.timestamp ?? 0;
+  const buckets = series ? bucketLogs(all, start, step, count) : [];
+  const stats = summarize(filterLogs(all, { since: start }));
+  const summary = series?.summary;
+  const sampled = series?.buckets.some((bucket) => bucket.latency_samples > 0);
+  const loading = seriesQuery.isPending || logsQuery.isPending;
+  const show = (value: string) => (loading ? <Skeleton className="my-1.5 w-14" /> : value);
 
-  const modelRows: UsageRow[] = logs.length > 0
-    ? Array.from(
-        logs.reduce((map, log) => {
-          map.set(log.model, (map.get(log.model) ?? 0) + log.total_tokens);
-          return map;
-        }, new Map<string, number>()),
-        ([label, value]) => ({ label, value }),
-      ).sort((a, b) => b.value - a.value)
-    : usage
-        .map((item) => ({
-          label: keys.find((key) => key.id === item.key_id)?.name ?? "Virtual key",
-          value: item.total_tokens,
-        }))
-        .sort((a, b) => b.value - a.value);
-
-  const modelNames = Array.from(
-    new Set([...models.map((model) => model.id), ...teams.flatMap((team) => team.allowed_models)]),
-  ).sort();
-  const baseUrl = window.location.origin + "/v1";
-
-  const copyBaseUrl = async () => {
-    const copied = await copyText(baseUrl);
-    toast(copied ? "Gateway URL copied" : "Copy unavailable", copied ? "success" : "error");
-  };
+  const byTokens = [...(series?.by_model ?? [])].sort((a, b) => b.total_tokens - a.total_tokens || b.requests - a.requests);
+  const topTokens = Math.max(1, ...byTokens.map((item) => item.total_tokens));
+  const pressed = keys
+    .filter((key) => keyStatus(key) === "active" && keyPressure(key) >= 0.75)
+    .sort((a, b) => keyPressure(b) - keyPressure(a));
+  const failure = seriesQuery.error ?? logsQuery.error;
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-semibold tracking-tight">Overview</h2>
-        <p className="mt-1 text-sm text-muted">
-          A live view of gateway access, usage, and routing{user ? ` · ${user.email}` : ""}.
-        </p>
-      </div>
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
-        <KpiCard label="Active Keys" value={formatNumber(activeKeys)} description={`${keys.length} total keys`} />
-        <KpiCard label="Teams" value={formatNumber(teams.length)} description={`${accessibleModels} accessible models`} />
-        <KpiCard
-          label="Total Requests"
-          value={formatNumber(totalRequests)}
-          description="Across accessible virtual keys"
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          label="Time window"
+          value={window}
+          options={WINDOWS.map((value) => ({ value, label: value }))}
+          onChange={(value) => void navigate({ to: "/", search: { window: value }, replace: true })}
         />
-        <KpiCard
-          label="Total Tokens"
-          value={formatCompact(totalTokens)}
-          description={`${formatNumber(promptTokens)} prompt + ${formatNumber(completionTokens)} completion`}
-        />
-        {admin && (
-          <KpiCard
-            label="Pending Invitations"
-            value={formatNumber(pendingInvitations)}
-            description={`${users.length} total users`}
-          />
-        )}
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <Button variant="primary" onClick={() => setCreateOpen(true)}>
-          <Plus className="mr-2 h-4 w-4" aria-hidden="true" />
-          Create Virtual Key
-        </Button>
-        {admin && (
-          <Button variant="secondary" onClick={() => setInviteOpen(true)}>
-            <Mail className="mr-2 h-4 w-4" aria-hidden="true" />
-            Invite User
+        <ScopeBadge series={series} />
+        <span className="flex-1" />
+        {admin ? (
+          <Button onClick={() => setInviteOpen(true)}>
+            <Mail aria-hidden="true" />
+            Invite user
           </Button>
-        )}
-        <Button variant="ghost" onClick={() => void navigate({ to: "/providers" })}>
-          <Server className="mr-2 h-4 w-4" aria-hidden="true" />
-          Explore Providers
-        </Button>
-        <Button variant="ghost" onClick={() => void navigate({ to: "/logs" })}>
-          <FileText className="mr-2 h-4 w-4" aria-hidden="true" />
-          View Request Logs
+        ) : null}
+        <Button variant="primary" onClick={() => setCreateOpen(true)}>
+          <Plus aria-hidden="true" />
+          Create key
         </Button>
       </div>
-      <div className="grid gap-6 lg:grid-cols-2">
+
+      <SetupChecklist onCreateKey={() => setCreateOpen(true)} />
+
+      {failure ? (
         <Card>
-          <CardHeader>
-            <CardTitle>Token Usage by Model</CardTitle>
-            <CardDescription>Total tokens grouped from the latest request logs.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <TokenChart rows={modelRows} />
-          </CardContent>
+          <ErrorState
+            error={failure}
+            onRetry={() => {
+              void seriesQuery.refetch();
+              void logsQuery.refetch();
+            }}
+          />
         </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Gateway Quickstart</CardTitle>
-            <CardDescription>Use this base URL with a virtual key and an allowed model.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div>
-              <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted">Base URL</div>
-              <code className="block break-all rounded-md border border-border bg-canvas p-3 font-mono text-sm text-frost">
-                {baseUrl}
-              </code>
-              <Button variant="secondary" size="sm" className="mt-3" onClick={() => void copyBaseUrl()}>
-                <Copy className="mr-2 h-4 w-4" aria-hidden="true" />
-                Copy
-              </Button>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {modelNames.length > 0 ? (
-                modelNames.map((model) => (
-                  <Badge key={model} variant="info" className="font-mono">
-                    {model}
-                  </Badge>
-                ))
+      ) : (
+        <>
+          <MetricStrip
+            metrics={[
+              { label: "Requests", value: show(formatNumber(summary?.requests ?? 0)), note: label },
+              {
+                label: "Upstream reliability",
+                value: show(stats.reliability === null ? "—" : formatPercent(stats.reliability)),
+                note: stats.reliability === null ? "No upstream calls" : plural(stats.counts.failed, "upstream failure"),
+                tone: stats.counts.failed && (stats.reliability ?? 1) < 0.95 ? "danger" : undefined,
+              },
+              { label: "Policy blocks", value: show(formatNumber(stats.counts.blocked)), note: "403 and 429, not failures" },
+              {
+                label: "P95 latency",
+                value: show(sampled && summary ? formatMs(summary.latency_p95_ms) : "—"),
+                note: sampled && summary ? `P50 ${formatMs(summary.latency_p50_ms)}` : "No samples",
+              },
+              {
+                label: "Total tokens",
+                value: show(formatCompact(summary?.total_tokens ?? 0)),
+                note: `${formatCompact(summary?.prompt_tokens ?? 0)} prompt · ${formatCompact(summary?.completion_tokens ?? 0)} completion`,
+              },
+            ]}
+          />
+
+          <div className="grid gap-3 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+            <Card>
+              <CardHeader title="Requests by outcome" description="Select a bar to open its requests" />
+              <CardContent>
+                <OutcomeChart buckets={buckets} />
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader
+                title="Tokens by model"
+                actions={
+                  <Link to="/analytics" search={{ window }} className="text-table text-frost hover:underline">
+                    Analytics
+                  </Link>
+                }
+              />
+              {byTokens.length ? (
+                <ul className="space-y-2.5 p-4">
+                  {byTokens.slice(0, 6).map((item) => (
+                    <li key={item.model}>
+                      <Link to="/analytics" search={{ window, model: item.model }} className="group block rounded-sm">
+                        <span className="flex items-baseline justify-between gap-3">
+                          <Mono className="truncate group-hover:text-frost">{item.model || "(none)"}</Mono>
+                          <span className="shrink-0 text-meta tabular-nums text-muted">
+                            {formatCompact(item.total_tokens)} · {plural(item.requests, "request")}
+                          </span>
+                        </span>
+                        <span className="mt-1 block h-1.5 overflow-hidden rounded-full bg-hover" aria-hidden="true">
+                          <span
+                            className="block h-full rounded-full bg-[var(--chart-served)]"
+                            style={{ width: `${(item.total_tokens / topTokens) * 100}%` }}
+                          />
+                        </span>
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
               ) : (
-                <span className="text-sm text-muted">No models are configured yet.</span>
+                <EmptyState title="No token usage" description="Models appear here after their first request in this window." />
               )}
-            </div>
-            <Button variant="primary" onClick={() => setCreateOpen(true)}>
-              <Key className="mr-2 h-4 w-4" aria-hidden="true" />
-              Create a bfrost_ Virtual Key
-            </Button>
-          </CardContent>
-        </Card>
+            </Card>
+          </div>
+        </>
+      )}
+
+      <div className="grid gap-3 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <section className="min-w-0">
+          <SectionHeader
+            title="Recent requests"
+            actions={
+              <Link to="/logs" className="text-table text-frost hover:underline">
+                All logs
+              </Link>
+            }
+          />
+          <DataTable
+            label="Recent requests"
+            rows={all.slice(0, 8)}
+            rowKey={(log) => log.id}
+            rowLabel={(log) => `request ${log.request_id || log.id}`}
+            onRowClick={(log) => void navigate({ to: "/logs", search: { log: log.id } })}
+            loading={logsQuery.isPending}
+            error={logsQuery.error}
+            empty={
+              <EmptyState
+                title="No requests yet"
+                description="Send one from the Playground or point an OpenAI client at this gateway."
+                action={
+                  <Link to="/playground" className={buttonClass()}>
+                    Open Playground
+                  </Link>
+                }
+              />
+            }
+            columns={[
+              { id: "time", header: "Time", className: "w-24", cell: (log) => <span title={formatFull(log.timestamp)} className="font-mono tabular-nums">{formatClock(log.timestamp)}</span> },
+              { id: "outcome", header: "Outcome", className: "w-36", cell: (log) => <OutcomeBadge log={log} /> },
+              { id: "model", header: "Model", cell: (log) => <Mono>{log.model || log.endpoint}</Mono> },
+              { id: "key", header: "Key", className: "hidden @2xl:table-cell", cell: (log) => keyName.get(log.key_id) ?? `#${log.key_id}` },
+              { id: "latency", header: "Latency", numeric: true, className: "w-24", cell: (log) => (hasLatency(log) ? formatMs(log.latency_ms) : "—") },
+              { id: "tokens", header: "Tokens", numeric: true, className: "w-20", cell: (log) => (log.usage_known ? formatCompact(log.total_tokens) : "—") },
+            ]}
+          />
+        </section>
+        <section className="min-w-0">
+          <SectionHeader
+            title="Keys nearing limits"
+            actions={
+              <Link to="/keys" className="text-table text-frost hover:underline">
+                All keys
+              </Link>
+            }
+          />
+          <Card>
+            {pressed.length ? (
+              <ul className="divide-y divide-border">
+                {pressed.slice(0, 5).map((key) => (
+                  <li key={key.id}>
+                    <Link to="/keys" search={{ key: key.id }} className="block px-4 py-2.5 hover:bg-hover/50">
+                      <span className="mb-1 flex justify-between gap-2">
+                        <span className="truncate font-medium">{key.name}</span>
+                        <Mono className="text-muted">{key.key_prefix}</Mono>
+                      </span>
+                      <span className="grid gap-1.5">
+                        {key.max_requests && key.requests / key.max_requests >= 0.75 ? <Quota used={key.requests} cap={key.max_requests} unit="requests" showUnit /> : null}
+                        {key.max_tokens && key.total_tokens / key.max_tokens >= 0.75 ? <Quota used={key.total_tokens} cap={key.max_tokens} unit="tokens" showUnit /> : null}
+                        {key.rpm_limit && key.rpm_used / key.rpm_limit >= 0.75 ? <Quota used={key.rpm_used} cap={key.rpm_limit} unit="requests this minute" showUnit /> : null}
+                      </span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <EmptyState
+                title={keys.length ? "All keys are below 75%" : "No keys yet"}
+                description={keys.length ? "Keys appear here before they run into a budget or rate limit." : "Create a key to start tracking its limits."}
+              />
+            )}
+          </Card>
+        </section>
       </div>
+
       <CreateKeyDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={setSecret} />
       <SecretRevealDialog secret={secret} onClose={() => setSecret(null)} />
-      {admin && <InviteUserDialog open={inviteOpen} onOpenChange={setInviteOpen} />}
+      {admin ? <InviteUserDialog open={inviteOpen} onOpenChange={setInviteOpen} /> : null}
     </div>
   );
 }

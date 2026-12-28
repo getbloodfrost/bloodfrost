@@ -2,39 +2,51 @@ import type * as React from "react";
 import type { JSX } from "react";
 import { cn } from "../../lib/utils";
 
-export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElement>): JSX.Element {
-  return (
-    <div
-      className={cn("rounded-xl border border-border bg-card text-foreground shadow-sm", className)}
-      {...props}
-    />
-  );
+export function Card({ className, ...props }: React.HTMLAttributes<HTMLElement>): JSX.Element {
+  return <section className={cn("min-w-0 rounded-md border border-border bg-surface", className)} {...props} />;
 }
 
 export function CardHeader({
-  className,
-  ...props
-}: React.HTMLAttributes<HTMLDivElement>): JSX.Element {
-  return <div className={cn("flex flex-col gap-1.5 p-5 sm:p-6", className)} {...props} />;
+  title,
+  description,
+  actions,
+}: {
+  title: React.ReactNode;
+  description?: React.ReactNode;
+  actions?: React.ReactNode;
+}): JSX.Element {
+  return (
+    <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-border px-4 py-2">
+      <div className="min-w-0">
+        <h2 className="text-body font-semibold">{title}</h2>
+        {description ? <p className="text-meta text-muted">{description}</p> : null}
+      </div>
+      {actions}
+    </div>
+  );
 }
 
-export function CardTitle({
-  className,
-  ...props
-}: React.HTMLAttributes<HTMLHeadingElement>): JSX.Element {
-  return <h3 className={cn("text-lg font-semibold leading-none tracking-tight", className)} {...props} />;
+export function CardContent({ className, ...props }: React.HTMLAttributes<HTMLDivElement>): JSX.Element {
+  return <div className={cn("p-4", className)} {...props} />;
 }
 
-export function CardDescription({
-  className,
-  ...props
-}: React.HTMLAttributes<HTMLParagraphElement>): JSX.Element {
-  return <p className={cn("text-sm text-muted", className)} {...props} />;
-}
-
-export function CardContent({
-  className,
-  ...props
-}: React.HTMLAttributes<HTMLDivElement>): JSX.Element {
-  return <div className={cn("p-5 pt-0 sm:p-6 sm:pt-0", className)} {...props} />;
+/** Heading for a framed table that sits directly on the canvas. */
+export function SectionHeader({
+  title,
+  description,
+  actions,
+}: {
+  title: string;
+  description?: React.ReactNode;
+  actions?: React.ReactNode;
+}): JSX.Element {
+  return (
+    <div className="mb-2 flex flex-wrap items-end justify-between gap-2">
+      <div className="min-w-0">
+        <h2 className="text-body font-semibold">{title}</h2>
+        {description ? <p className="text-meta text-muted">{description}</p> : null}
+      </div>
+      {actions}
+    </div>
+  );
 }

@@ -1,165 +1,177 @@
-import { useState } from "react";
-import { Badge } from "@/components/ui/badge";
+import { useEffect, useRef, useState, type JSX } from "react";
+import { getRouteApi, useNavigate } from "@tanstack/react-router";
+import { Badge, Mono, type BadgeVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { errorMessage } from "@/lib/api";
-import { useAuth } from "@/lib/auth";
+import { DataTable } from "@/components/ui/data-table";
+import { InspectorDrawer } from "@/components/ui/drawer";
+import { EmptyState } from "@/components/ui/feedback";
+import { SearchInput, Select } from "@/components/ui/input";
 import { useAuditLogs } from "@/lib/queries";
-import { formatTimestamp } from "@/lib/utils";
+import { formatAgo, formatFull, formatNumber } from "@/lib/utils";
 import type { AuditLog } from "@/types";
 
-type Category = "all" | "auth" | "users" | "teams" | "keys";
-type AuditEntry = AuditLog & { id?: number; timestamp?: number; created_at?: number };
+const route = getRouteApi("/audit");
 
-function categoryFor(action: string): Exclude<Category, "all"> | "other" {
-  const value = action.toLowerCase();
-  if (
-    value.includes("invit") ||
-    value.includes("auth") ||
-    value.includes("login") ||
-    value.includes("logout") ||
-    value.includes("signup") ||
-    value.includes("bootstrap") ||
-    value.includes("password")
-  ) {
-    return "auth";
-  }
-  if (value.includes("user")) return "users";
-  if (value.includes("team")) return "teams";
-  if (value.includes("key")) return "keys";
-  return "other";
+const ACTIONS = [
+  "invitation.accept",
+  "invitation.create",
+  "invitation.revoke",
+  "key.create",
+  "key.revoke",
+  "key.rotate",
+  "key.update",
+  "team.create",
+  "team.member.add",
+  "team.member.remove",
+  "team.member.update",
+  "team.update",
+  "user.create",
+  "user.password_change",
+  "user.signup",
+  "user.status",
+];
+
+function actionTone(entry: AuditLog): BadgeVariant {
+  if (/revoke|remove/.test(entry.action) || entry.detail === "disabled") return "danger";
+  return /create|add|accept|signup/.test(entry.action) ? "frost" : "muted";
 }
 
-export function AuditPage() {
-  const { isGlobalAdmin } = useAuth();
-  const admin = isGlobalAdmin();
-  const auditQuery = useAuditLogs(admin);
-  const [search, setSearch] = useState("");
-  const [category, setCategory] = useState<Category>("all");
+function ActionBadge({ entry }: { entry: AuditLog }): JSX.Element {
+  return (
+    <Badge variant={actionTone(entry)} className="font-mono">
+      {entry.action}
+    </Badge>
+  );
+}
 
-  if (!admin) {
-    return (
-      <Card>
-        <CardContent className="py-12 text-center text-sm text-muted">Administrator access is required.</CardContent>
-      </Card>
-    );
-  }
+function Target({ entry }: { entry: AuditLog }): JSX.Element {
+  const label = entry.target_label || entry.target;
+  return (
+    <span title={label}>
+      {label}
+      {label === entry.target ? null : <Mono className="text-muted"> {entry.target}</Mono>}
+    </span>
+  );
+}
 
-  const entries = [...(auditQuery.data ?? [])].reverse() as AuditEntry[];
-  entries.sort((a, b) => {
-    const aTime = a.timestamp ?? a.created_at ?? a.id ?? 0;
-    const bTime = b.timestamp ?? b.created_at ?? b.id ?? 0;
-    return bTime - aTime;
-  });
-  const query = search.trim().toLowerCase();
-  const filtered = entries.filter((entry) => {
-    const actionCategory = categoryFor(entry.action);
-    const matchesCategory = category === "all" || actionCategory === category;
-    const matchesSearch =
-      !query ||
-      entry.actor.toLowerCase().includes(query) ||
-      entry.action.toLowerCase().includes(query) ||
-      entry.target.toLowerCase().includes(query) ||
-      entry.detail.toLowerCase().includes(query);
-    return matchesCategory && matchesSearch;
-  });
-  const filters: Array<{ value: Category; label: string }> = [
-    { value: "all", label: "All" },
-    { value: "auth", label: "Auth & Invites" },
-    { value: "users", label: "Users" },
-    { value: "teams", label: "Teams" },
-    { value: "keys", label: "Keys" },
-  ];
+export function AuditPage(): JSX.Element {
+  const search = route.useSearch();
+  const navigate = useNavigate();
+  const auditQuery = useAuditLogs({ action: search.action, search: search.search });
+  const pages = auditQuery.data?.pages ?? [];
+  const rows = pages.flatMap((page) => page.audit_logs);
+  const matched = pages.at(-1)?.total_matched ?? 0;
+  const entry = rows.find((row) => row.id === search.entry);
+  const filtered = Boolean(search.action || search.search);
+
+  const update = (patch: { search?: string; action?: string; entry?: number }) =>
+    void navigate({ to: "/audit", search: (prev) => ({ ...prev, ...patch }), replace: true });
+  const reset = () => {
+    setDraft("");
+    update({ search: undefined, action: undefined });
+  };
+
+  const [draft, setDraft] = useState(search.search ?? "");
+  const apply = useRef(update);
+  apply.current = update;
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const next = draft.trim() || undefined;
+      if (next !== search.search) apply.current({ search: next });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [draft, search.search]);
+
+  const facts: Array<[string, JSX.Element | string]> = entry
+    ? [
+        ["Time", `${formatFull(entry.timestamp)}${entry.timestamp ? ` (${formatAgo(entry.timestamp)})` : ""}`],
+        ["Actor", entry.actor],
+        ["Action", entry.action],
+        ["Target", entry.target_label || entry.target],
+        ["Target ID", entry.target],
+        ["Detail", entry.detail || "—"],
+        ["Entry", `#${entry.id}`],
+      ]
+    : [];
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-semibold tracking-tight">Audit Logs</h2>
-        <p className="mt-1 text-sm text-muted">Administrative and authentication activity, newest first.</p>
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <SearchInput
+          aria-label="Search audit logs"
+          placeholder="Search actor, target, detail"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          className="min-w-48 flex-1 sm:max-w-72"
+        />
+        <Select aria-label="Action" value={search.action ?? ""} onChange={(event) => update({ action: event.target.value || undefined })} wrapperClassName="w-52">
+          <option value="">Any action</option>
+          {ACTIONS.map((action) => (
+            <option key={action} value={action}>
+              {action}
+            </option>
+          ))}
+        </Select>
+        {filtered ? (
+          <Button size="sm" variant="ghost" onClick={reset}>
+            Reset filters
+          </Button>
+        ) : null}
       </div>
-      <Card>
-        <CardHeader>
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-            <div>
-              <CardTitle>Audit Events</CardTitle>
-              <CardDescription>Search actor, action, target, or detail.</CardDescription>
-            </div>
-            <Input
-              type="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search audit logs"
-              aria-label="Search audit logs"
-              className="max-w-sm"
-            />
-          </div>
-          <div className="flex flex-wrap gap-2 pt-2" aria-label="Audit category filters">
-            {filters.map((filter) => (
-              <Button
-                key={filter.value}
-                type="button"
-                size="sm"
-                variant={category === filter.value ? "secondary" : "ghost"}
-                aria-pressed={category === filter.value}
-                onClick={() => setCategory(filter.value)}
-              >
-                {filter.label}
-              </Button>
-            ))}
-          </div>
-        </CardHeader>
-        <CardContent>
-          {auditQuery.isPending ? (
-            <div className="py-12 text-center text-sm text-muted">Loading audit logs…</div>
-          ) : auditQuery.isError ? (
-            <div className="py-12 text-center text-sm text-danger">{errorMessage(auditQuery.error)}</div>
-          ) : filtered.length === 0 ? (
-            <div className="py-12 text-center text-sm text-muted">No audit events match these filters.</div>
+
+      <DataTable
+        label="Audit logs"
+        className={auditQuery.isPlaceholderData ? "opacity-60" : undefined}
+        loading={auditQuery.isPending}
+        error={auditQuery.error}
+        onRetry={() => void auditQuery.refetch()}
+        rows={rows}
+        rowKey={(row) => row.id}
+        rowLabel={(row) => `audit entry ${row.id}, ${row.action}`}
+        selected={search.entry}
+        onRowClick={(row) => update({ entry: row.id })}
+        summary={`Showing ${formatNumber(rows.length)} of ${formatNumber(matched)}, newest first`}
+        more={{ available: auditQuery.hasNextPage, loading: auditQuery.isFetchingNextPage, load: () => void auditQuery.fetchNextPage() }}
+        empty={
+          filtered ? (
+            <EmptyState title="No entries match these filters" action={<Button onClick={reset}>Reset filters</Button>} />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[900px] text-left text-sm">
-                <thead className="border-b border-border text-xs uppercase tracking-wide text-muted">
-                  <tr>
-                    <th className="py-3 pr-4 font-medium">Time</th>
-                    <th className="py-3 pr-4 font-medium">Actor</th>
-                    <th className="py-3 pr-4 font-medium">Action</th>
-                    <th className="py-3 pr-4 font-medium">Target</th>
-                    <th className="py-3 font-medium">Detail</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {filtered.map((entry, index) => (
-                    <tr key={`${entry.action}-${entry.target}-${index}`} className="align-top">
-                      <td className="py-4 pr-4 whitespace-nowrap text-muted">
-                        {formatTimestamp(entry.timestamp ?? entry.created_at ?? 0)}
-                      </td>
-                      <td className="py-4 pr-4 text-foreground">{entry.actor}</td>
-                      <td className="py-4 pr-4">
-                        <Badge
-                          variant={
-                            categoryFor(entry.action) === "keys"
-                              ? "warn"
-                              : categoryFor(entry.action) === "users"
-                                ? "admin"
-                                : categoryFor(entry.action) === "teams"
-                                  ? "info"
-                                  : "muted"
-                          }
-                        >
-                          {entry.action}
-                        </Badge>
-                      </td>
-                      <td className="py-4 pr-4 font-mono text-xs text-frost">{entry.target}</td>
-                      <td className="py-4 whitespace-pre-wrap text-muted">{entry.detail}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <EmptyState title="No audit entries yet" description="Changes to users, teams, keys and invitations are recorded here." />
+          )
+        }
+        columns={[
+          {
+            id: "time",
+            header: "Time",
+            className: "w-48 @3xl:w-64",
+            cell: (row) => (
+              <span className="tabular-nums">
+                {row.timestamp ? formatFull(row.timestamp) : "Not recorded"}
+                {row.timestamp ? <span className="hidden text-muted @3xl:inline"> · {formatAgo(row.timestamp)}</span> : null}
+              </span>
+            ),
+          },
+          { id: "action", header: "Action", className: "w-44", cell: (row) => <ActionBadge entry={row} /> },
+          { id: "actor", header: "Actor", className: "hidden @3xl:table-cell", cell: (row) => <span title={row.actor}>{row.actor}</span> },
+          { id: "target", header: "Target", cell: (row) => <Target entry={row} /> },
+          { id: "detail", header: "Detail", className: "hidden @4xl:table-cell w-1/6", cell: (row) => <span className="text-muted">{row.detail || "—"}</span> },
+        ]}
+      />
+
+      <InspectorDrawer
+        open={Boolean(entry)}
+        onClose={() => update({ entry: undefined })}
+        title={entry?.action ?? "Audit entry"}
+        subtitle={entry ? formatFull(entry.timestamp) : null}
+      >
+        <dl className="divide-y divide-border">
+          {facts.map(([label, value]) => (
+            <div key={label} className="py-2 first:pt-0">
+              <dt className="text-meta text-muted">{label}</dt> <dd className="whitespace-pre-wrap break-words">{value}</dd>
             </div>
-          )}
-        </CardContent>
-      </Card>
+          ))}
+        </dl>
+      </InspectorDrawer>
     </div>
   );
 }

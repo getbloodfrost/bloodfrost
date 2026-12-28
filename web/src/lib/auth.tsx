@@ -1,7 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { api, getToken, setToken, setUnauthorizedHandler } from "./api";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useQueryClient, type Query } from "@tanstack/react-query";
+import { ApiError, api, errorMessage, getToken, setToken, setUnauthorizedHandler } from "./api";
 import { queryKeys, useAuthStatus } from "./queries";
+import { readLocal, writeLocal } from "./utils";
 import type { AuthStatus, User } from "../types";
 
 const THEME_KEY = "bf_theme";
@@ -13,39 +14,28 @@ export function detectInviteToken(): string {
     if (fromQuery) return fromQuery;
     const path = window.location.pathname || "";
     if (path.startsWith("/invite/")) {
-      const seg = decodeURIComponent(path.slice("/invite/".length).split("/")[0] || "").trim();
-      if (seg) return seg;
+      return decodeURIComponent(path.slice("/invite/".length).split("/")[0] || "").trim();
     }
   } catch {
-    // ignore
+    // A malformed escape sequence is not a usable invitation.
   }
   return "";
 }
 
 export function clearInviteUrl(): void {
-  try {
-    const url = new URL(window.location.href);
-    url.searchParams.delete("invite");
-    if (url.pathname.startsWith("/invite/")) {
-      url.pathname = "/";
-    }
-    window.history.replaceState({}, "", url.pathname + url.search + url.hash);
-  } catch {
-    // ignore
-  }
+  const url = new URL(window.location.href);
+  url.searchParams.delete("invite");
+  if (url.pathname.startsWith("/invite/")) url.pathname = "/";
+  window.history.replaceState({}, "", url.pathname + url.search + url.hash);
 }
 
-function loadTheme(): "dark" | "light" {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === "light" || saved === "dark") return saved;
-  } catch {
-    // ignore
-  }
-  return "dark";
+type Theme = "dark" | "light";
+
+function loadTheme(): Theme {
+  return readLocal(THEME_KEY) === "light" ? "light" : "dark";
 }
 
-function applyThemeClass(theme: "dark" | "light"): void {
+function applyThemeClass(theme: Theme): void {
   const root = document.documentElement;
   root.classList.remove("dark", "light");
   root.classList.add(theme);
@@ -55,9 +45,11 @@ function applyThemeClass(theme: "dark" | "light"): void {
 export interface AuthContextValue {
   user: User | null;
   booting: boolean;
+  bootError: string;
+  retryBoot: () => void;
   authStatus: AuthStatus;
   inviteToken: string;
-  theme: "dark" | "light";
+  theme: Theme;
   isGlobalAdmin: () => boolean;
   toggleTheme: () => void;
   clearInvite: () => void;
@@ -68,62 +60,64 @@ export interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+// Only the anonymous bootstrap and signup flags may outlive a session.
+function belongsToSession(query: Query): boolean {
+  return query.queryKey.join("/") !== queryKeys.authStatus.join("/");
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [user, setUser] = useState<User | null>(null);
   const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState("");
+  const [bootAttempt, setBootAttempt] = useState(0);
   const [inviteToken, setInviteToken] = useState<string>(() => detectInviteToken());
-  const [theme, setTheme] = useState<"dark" | "light">(() => loadTheme());
+  const [theme, setTheme] = useState<Theme>(() => loadTheme());
   const authStatusQuery = useAuthStatus();
-
-  const authStatus: AuthStatus = authStatusQuery.data ?? {
-    bootstrapped: true,
-    signup_enabled: false,
-  };
+  const authStatus: AuthStatus = authStatusQuery.data ?? { bootstrapped: true, signup_enabled: false };
 
   useEffect(() => {
     applyThemeClass(theme);
-    try {
-      localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // ignore
-    }
+    writeLocal(THEME_KEY, theme);
   }, [theme]);
+
+  const clearSessionCache = useCallback(() => {
+    void queryClient.cancelQueries({ predicate: belongsToSession });
+    queryClient.removeQueries({ predicate: belongsToSession });
+    queryClient.getMutationCache().clear();
+  }, [queryClient]);
 
   const resetSessionUI = useCallback(function resetSessionUI(): void {
     setToken("");
     setUser(null);
-    queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== "auth" });
-  }, [queryClient]);
+    clearSessionCache();
+  }, [clearSessionCache]);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
-      resetSessionUI();
-    });
+    setUnauthorizedHandler(resetSessionUI);
+    return () => setUnauthorizedHandler(null);
   }, [resetSessionUI]);
 
+  const startedWithInvite = useRef(Boolean(inviteToken));
   useEffect(() => {
     let active = true;
     async function boot() {
-      const initialInvite = detectInviteToken();
-      if (initialInvite) {
+      setBootError("");
+      if (startedWithInvite.current) {
+        startedWithInvite.current = false;
         setToken("");
-        if (active) {
-          setInviteToken(initialInvite);
-          setUser(null);
-          setBooting(false);
-        }
-        return;
       }
       if (!getToken()) {
-        if (active) setBooting(false);
+        setBooting(false);
         return;
       }
+      setBooting(true);
       try {
         const me = await api<User>("/api/auth/me");
         if (active) setUser(me);
-      } catch {
-        if (active) resetSessionUI();
+      } catch (err) {
+        // An outage must not sign anyone out. The 401 path already reset the session.
+        if (active && !(err instanceof ApiError && err.status === 401)) setBootError(errorMessage(err));
       } finally {
         if (active) setBooting(false);
       }
@@ -132,67 +126,65 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, [resetSessionUI]);
+  }, [bootAttempt]);
+
+  const retryBoot = useCallback(() => setBootAttempt((n) => n + 1), []);
 
   const completeSession = useCallback(
     async (token: string, knownUser?: User) => {
+      clearSessionCache();
       setToken(token);
+      const next = knownUser ?? (await api<User>("/api/auth/me"));
       setInviteToken("");
       clearInviteUrl();
-      if (knownUser) {
-        setUser(knownUser);
-      } else {
-        const me = await api<User>("/api/auth/me");
-        setUser(me);
-      }
+      setUser(next);
       void queryClient.invalidateQueries({ queryKey: queryKeys.authStatus });
     },
-    [queryClient],
+    [queryClient, clearSessionCache],
   );
 
   const clearInvite = useCallback(() => {
     setInviteToken("");
     clearInviteUrl();
-  }, []);
+    clearSessionCache();
+  }, [clearSessionCache]);
 
   const signOut = useCallback(async () => {
     try {
-      await api<Record<string, unknown>>("/api/auth/logout", { method: "POST" });
+      await api<unknown>("/api/auth/logout", { method: "POST" });
     } finally {
       resetSessionUI();
-      if (window.location.hash !== "#/overview") {
-        window.location.hash = "#/overview";
-      }
+      window.location.hash = "#/";
     }
   }, [resetSessionUI]);
 
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
-  }, []);
+  const toggleTheme = useCallback(() => setTheme((prev) => (prev === "dark" ? "light" : "dark")), []);
 
   const isGlobalAdmin = useCallback(function isGlobalAdmin(): boolean {
     return user?.role === "admin";
   }, [user]);
 
-  return (
-    <AuthContext.Provider
-      value={{
-        user,
-        booting: booting || authStatusQuery.isPending,
-        authStatus,
-        inviteToken,
-        theme,
-        isGlobalAdmin,
-        toggleTheme,
-        clearInvite,
-        completeSession,
-        resetSessionUI,
-        signOut,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
+  const pending = booting || authStatusQuery.isPending;
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      user,
+      booting: pending,
+      bootError,
+      retryBoot,
+      authStatus,
+      inviteToken,
+      theme,
+      isGlobalAdmin,
+      toggleTheme,
+      clearInvite,
+      completeSession,
+      resetSessionUI,
+      signOut,
+    }),
+    [user, pending, bootError, authStatus.bootstrapped, authStatus.signup_enabled, inviteToken, theme, isGlobalAdmin, retryBoot, toggleTheme, clearInvite, completeSession, resetSessionUI, signOut],
   );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth(): AuthContextValue {

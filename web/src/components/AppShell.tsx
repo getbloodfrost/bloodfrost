@@ -1,133 +1,121 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Dialog } from "@base-ui/react/dialog";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouterState } from "@tanstack/react-router";
-import {
-  Activity,
-  BarChart3,
-  FileText,
-  Key,
-  Lock,
-  LogOut,
-  Menu,
-  Moon,
-  RefreshCw,
-  Server,
-  Shield,
-  Sun,
-  UserPlus,
-  Users,
-  X,
-} from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { ModalDialog } from "@/components/ui/dialog";
+import { ChevronsLeft, ChevronsRight, Lock, LogOut, Menu, Moon, RefreshCw, Search, Sun, X } from "lucide-react";
+import { BrandMark } from "@/components/BrandMark";
+import { CommandPalette } from "@/components/CommandPalette";
+import { RoleBadge } from "@/components/ui/badge";
+import { Button, buttonClass } from "@/components/ui/button";
+import { DialogActions, ModalDialog, scrimClass } from "@/components/ui/dialog";
+import { FormError } from "@/components/ui/feedback";
+import { Field, Input } from "@/components/ui/input";
+import { DropdownMenu } from "@/components/ui/menu";
 import { toast } from "@/components/ui/toast";
-import { errorMessage } from "@/lib/api";
+import { Tooltip } from "@/components/ui/tooltip";
+import { ApiError, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { navGroups, navItems } from "@/lib/navigation";
 import { useChangePasswordMutation } from "@/lib/queries";
-import { cn } from "@/lib/utils";
+import { cn, readLocal, writeLocal } from "@/lib/utils";
 
-const navItems = [
-  { to: "/overview", label: "Overview", icon: Activity },
-  { to: "/keys", label: "Virtual Keys", icon: Key },
-  { to: "/teams", label: "Teams", icon: Users },
-  { to: "/users", label: "Users & Invites", icon: UserPlus, admin: true },
-  { to: "/providers", label: "Providers", icon: Server },
-  { to: "/usage", label: "Usage", icon: BarChart3 },
-  { to: "/logs", label: "Request Logs", icon: FileText },
-  { to: "/audit", label: "Audit Logs", icon: Shield, admin: true },
-] as const;
+const SIDEBAR_KEY = "bf_sidebar";
+const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K";
 
-const routeTitles: Record<string, string> = {
-  "/": "Overview",
-  "/overview": "Overview",
-  "/keys": "Virtual Keys",
-  "/teams": "Teams",
-  "/users": "Users & Invites",
-  "/providers": "Providers",
-  "/usage": "Usage",
-  "/logs": "Request Logs",
-  "/audit": "Audit Logs",
-};
-
-interface SidebarContentProps {
-  admin: boolean;
-  email: string;
-  role: "admin" | "member";
-  onNavigate: () => void;
-  onChangePassword: () => void;
-  onSignOut: () => void;
-}
-
-function BloodfrostMark() {
+function Navigation({ admin, rail = false, onNavigate }: { admin: boolean; rail?: boolean; onNavigate?: () => void }) {
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
   return (
-    <svg viewBox="0 0 64 64" className="h-8 w-8 shrink-0" aria-hidden="true">
-      <path fill="#ef4444" d="M32 2 47.2 21H27L39 36 20.4 59.25C13.3 55.2 8.5 47.7 8.5 39 8.5 33.5 10.4 29 14.4 24Z" />
-      <path fill="#cf3036" d="M27 21 39 36 20.4 59.25Z" />
-      <path fill="#93c5fd" d="M39 26H51.2C54.1 29.8 55.5 34.2 55.5 39 55.5 52 45 62.5 32 62.5 30 62.5 28 62.25 26.4 61.75L47 36Z" />
-      <path fill="#eef2f8" fillOpacity="0.6" d="M39 26H51.2L47 36Z" />
-    </svg>
+    <nav aria-label="Main navigation" className="flex-1 overflow-y-auto overflow-x-hidden px-2 py-3">
+      {navGroups.map((group) => (
+        <div key={group.label} className="mb-3">
+          {rail ? (
+            <div className="mx-2 mb-2 border-t border-border first:border-0" />
+          ) : (
+            <div className="px-2 pb-1 text-meta font-medium text-muted">{group.label}</div>
+          )}
+          <ul className="space-y-0.5">
+            {group.items
+              .filter((item) => admin || !item.admin)
+              .map((item) => {
+                const Icon = item.icon;
+                const active = pathname === item.to;
+                return (
+                  <li key={item.to}>
+                    <Tooltip text={item.label} side="right" disabled={!rail}>
+                      <Link
+                        to={item.to}
+                        onClick={onNavigate}
+                        aria-current={active ? "page" : undefined}
+                        aria-label={rail ? item.label : undefined}
+                        className={cn(
+                          "relative flex h-8 items-center gap-2.5 rounded-md text-body font-medium transition-colors",
+                          rail ? "justify-center" : "px-2",
+                          active
+                            ? "bg-frost/10 text-frost before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-frost"
+                            : "text-muted hover:bg-hover hover:text-foreground",
+                        )}
+                      >
+                        <Icon className="size-4 shrink-0" aria-hidden="true" />
+                        {rail ? null : <span className="truncate">{item.label}</span>}
+                      </Link>
+                    </Tooltip>
+                  </li>
+                );
+              })}
+          </ul>
+        </div>
+      ))}
+    </nav>
   );
 }
 
-function SidebarContent({
-  admin,
-  email,
-  role,
-  onNavigate,
-  onChangePassword,
-  onSignOut,
-}: SidebarContentProps) {
+function ChangePasswordDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const changePassword = useChangePasswordMutation();
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (open) return;
+    setCurrent("");
+    setNext("");
+    setError("");
+  }, [open]);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setError("");
+    try {
+      await changePassword.mutateAsync({ current_password: current, new_password: next });
+      onOpenChange(false);
+      toast("Password updated", "success");
+    } catch (err) {
+      setError(err instanceof ApiError && err.status === 401 ? "The current password is incorrect." : errorMessage(err));
+    }
+  };
+
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex items-center gap-3 border-b border-border px-5 py-5">
-        <BloodfrostMark />
-        <div>
-          <div className="text-base font-semibold tracking-tight text-foreground">Bloodfrost</div>
-          <div className="text-xs text-muted">Admin Console</div>
-        </div>
-      </div>
-      <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4" aria-label="Main navigation">
-        {navItems
-          .filter((item) => admin || !("admin" in item && item.admin))
-          .map((item) => {
-            const Icon = item.icon;
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                onClick={onNavigate}
-                className="flex items-center gap-3 rounded-md px-3 py-2 text-sm text-muted transition-colors hover:bg-hover hover:text-foreground"
-                activeProps={{ className: "bg-hover text-frost", "aria-current": "page" }}
-              >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
-      </nav>
-      <div className="border-t border-border p-4">
-        <div className="mb-3 min-w-0">
-          <div className="truncate text-sm text-foreground" title={email}>
-            {email}
-          </div>
-          <Badge variant={role === "admin" ? "admin" : "member"} className="mt-2">
-            {role === "admin" ? "Global admin" : "Member"}
-          </Badge>
-        </div>
-        <div className="flex flex-col gap-2">
-          <Button variant="ghost" size="sm" onClick={onChangePassword} className="justify-start">
-            <Lock className="mr-2 h-4 w-4" aria-hidden="true" />
-            Change Password
+    <ModalDialog open={open} onOpenChange={onOpenChange} title="Change password">
+      <form className="space-y-3" onSubmit={(event) => void submit(event)}>
+        <FormError message={error} />
+        <Field label="Current password">
+          {(field) => (
+            <Input {...field} type="password" autoComplete="current-password" required value={current} onChange={(e) => setCurrent(e.target.value)} />
+          )}
+        </Field>
+        <Field label="New password" hint="At least 8 characters">
+          {(field) => (
+            <Input {...field} type="password" autoComplete="new-password" minLength={8} required value={next} onChange={(e) => setNext(e.target.value)} />
+          )}
+        </Field>
+        <DialogActions>
+          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button type="submit" variant="primary" disabled={changePassword.isPending}>
+            {changePassword.isPending ? "Updating…" : "Update password"}
           </Button>
-          <Button variant="ghost" size="sm" onClick={onSignOut} className="justify-start text-danger">
-            <LogOut className="mr-2 h-4 w-4" aria-hidden="true" />
-            Sign Out
-          </Button>
-        </div>
-      </div>
-    </div>
+        </DialogActions>
+      </form>
+    </ModalDialog>
   );
 }
 
@@ -135,158 +123,173 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { user, isGlobalAdmin, signOut, theme, toggleTheme } = useAuth();
   const queryClient = useQueryClient();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const [rail, setRail] = useState(() => readLocal(SIDEBAR_KEY) === "rail");
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
-  const [currentPassword, setCurrentPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const changePassword = useChangePasswordMutation();
+  const [refreshing, setRefreshing] = useState(false);
+  const main = useRef<HTMLElement>(null);
   const admin = isGlobalAdmin();
   const email = user?.email ?? "";
-  const role = user?.role ?? "member";
+  const page = navItems.find((item) => item.to === pathname);
+
+  useEffect(() => {
+    document.title = `${page?.tab ?? page?.label ?? "Not found"} · Bloodfrost`;
+    main.current?.scrollTo(0, 0);
+  }, [page, pathname]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const toggleRail = () => {
+    setRail(!rail);
+    writeLocal(SIDEBAR_KEY, rail ? "full" : "rail");
+  };
 
   const refresh = async () => {
     setRefreshing(true);
-    try {
-      await queryClient.invalidateQueries();
-      toast("Dashboard refreshed", "success");
-    } catch (err) {
-      toast(errorMessage(err), "error");
-    } finally {
-      setRefreshing(false);
-    }
+    await queryClient.invalidateQueries().catch(() => undefined);
+    setRefreshing(false);
   };
 
-  const submitPassword = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    try {
-      await changePassword.mutateAsync({ current_password: currentPassword, new_password: newPassword });
-      setPasswordOpen(false);
-      setCurrentPassword("");
-      setNewPassword("");
-      toast("Password updated", "success");
-    } catch (err) {
-      toast(errorMessage(err), "error");
-    }
-  };
-
-  const sidebarProps: SidebarContentProps = {
-    admin,
-    email,
-    role,
-    onNavigate: () => setMobileOpen(false),
-    onChangePassword: () => setPasswordOpen(true),
-    onSignOut: () => {
-      void signOut().catch((err: unknown) => toast(errorMessage(err), "error"));
-    },
-  };
+  const brand = (
+    <span className="flex min-w-0 items-center gap-2.5">
+      <BrandMark />
+      <span className="truncate text-body font-semibold">Bloodfrost</span>
+    </span>
+  );
 
   return (
-    <div className="flex min-h-screen bg-canvas text-foreground">
-      {mobileOpen && (
-        <button
-          type="button"
-          aria-label="Close navigation"
-          className="fixed inset-0 z-40 bg-black/60 min-[860px]:hidden"
-          onClick={() => setMobileOpen(false)}
-        />
-      )}
+    <div className="flex h-dvh overflow-hidden">
+      <a
+        href="#main"
+        onClick={(event) => {
+          event.preventDefault();
+          main.current?.focus();
+        }}
+        className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-[80] focus:rounded-md focus:bg-elevated focus:px-3 focus:py-2"
+      >
+        Skip to content
+      </a>
+
       <aside
         className={cn(
-          "fixed inset-y-0 left-0 z-50 flex w-72 shrink-0 flex-col border-r border-border bg-sidebar transition-transform min-[860px]:sticky min-[860px]:top-0 min-[860px]:z-10 min-[860px]:h-screen min-[860px]:translate-x-0",
-          mobileOpen ? "translate-x-0" : "-translate-x-full",
+          "hidden shrink-0 flex-col border-r border-border bg-surface transition-[width] min-[860px]:flex",
+          rail ? "w-14" : "w-56",
         )}
       >
-        <button
-          type="button"
-          aria-label="Close navigation"
-          className="absolute right-3 top-3 rounded-md p-2 text-muted hover:bg-hover hover:text-foreground min-[860px]:hidden"
-          onClick={() => setMobileOpen(false)}
-        >
-          <X className="h-5 w-5" aria-hidden="true" />
-        </button>
-        <SidebarContent {...sidebarProps} />
+        <div className={cn("flex h-12 shrink-0 items-center border-b border-border", rail ? "justify-center" : "px-4")}>
+          {rail ? <BrandMark /> : brand}
+        </div>
+        <Navigation admin={admin} rail={rail} />
+        <div className="border-t border-border p-2">
+          <Tooltip text="Expand sidebar" side="right" disabled={!rail}>
+            <button
+              type="button"
+              onClick={toggleRail}
+              aria-label={rail ? "Expand sidebar" : "Collapse sidebar"}
+              aria-expanded={!rail}
+              className={buttonClass("ghost", rail ? "icon" : "md", rail ? "w-full" : "w-full justify-start px-2")}
+            >
+              {rail ? <ChevronsRight aria-hidden="true" /> : <ChevronsLeft aria-hidden="true" />}
+              {rail ? null : "Collapse"}
+            </button>
+          </Tooltip>
+        </div>
       </aside>
-      <div className="min-w-0 flex-1">
-        <header className="sticky top-0 z-30 flex h-16 items-center gap-3 border-b border-border bg-canvas/95 px-4 backdrop-blur sm:px-6">
+
+      <Dialog.Root open={mobileOpen} onOpenChange={setMobileOpen}>
+        <Dialog.Portal>
+          <Dialog.Backdrop className={scrimClass} />
+          <Dialog.Popup className="fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col border-r border-border bg-surface outline-none">
+            <div className="flex h-12 shrink-0 items-center justify-between border-b border-border pl-4 pr-2">
+              <Dialog.Title render={<div />}>{brand}</Dialog.Title>
+              <Dialog.Close type="button" aria-label="Close navigation" className={buttonClass("ghost", "icon")}>
+                <X aria-hidden="true" />
+              </Dialog.Close>
+            </div>
+            <Navigation admin={admin} onNavigate={() => setMobileOpen(false)} />
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-12 shrink-0 items-center gap-1.5 border-b border-border bg-surface px-3 sm:px-4">
           <Button
             variant="ghost"
             size="icon"
-            className="min-[860px]:hidden"
+            className="-ml-1 min-[860px]:hidden"
             aria-label="Open navigation"
             onClick={() => setMobileOpen(true)}
           >
-            <Menu className="h-5 w-5" aria-hidden="true" />
+            <Menu aria-hidden="true" />
           </Button>
-          <div className="min-w-0 flex-1">
-            <h1 className="truncate text-lg font-semibold">{routeTitles[pathname] ?? "Admin Console"}</h1>
-            <p className="hidden text-xs text-muted sm:block">Gateway administration and observability</p>
-          </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => void refresh()}
-            disabled={refreshing}
-            aria-label="Refresh dashboard"
+          <h1 className="min-w-0 flex-1 truncate text-title font-semibold">{page?.label ?? "Not found"}</h1>
+          <button
+            type="button"
+            aria-label="Search the console"
+            aria-keyshortcuts="Meta+K Control+K"
+            onClick={() => setPaletteOpen(true)}
+            className={buttonClass("ghost", "md", "gap-2 px-2 sm:border sm:border-border sm:bg-canvas")}
           >
-            <RefreshCw className={cn("mr-2 h-4 w-4", refreshing && "animate-spin")} aria-hidden="true" />
-            <span className="hidden sm:inline">Refresh</span>
-          </Button>
+            <Search aria-hidden="true" />
+            <span className="hidden sm:inline">Search</span>
+            <kbd className="hidden rounded border border-border px-1 font-sans text-meta sm:inline">{shortcutLabel}</kbd>
+          </button>
+          <Tooltip text="Refresh data">
+            <Button variant="ghost" size="icon" aria-label="Refresh data" disabled={refreshing} onClick={() => void refresh()}>
+              <RefreshCw className={cn(refreshing && "animate-spin")} aria-hidden="true" />
+            </Button>
+          </Tooltip>
           <Button
             variant="ghost"
             size="icon"
             onClick={toggleTheme}
             aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
           >
-            {theme === "dark" ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
+            {theme === "dark" ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
           </Button>
+          <DropdownMenu
+            label="Account menu"
+            triggerClassName="grid size-7 shrink-0 place-items-center rounded-full border border-frost/40 bg-frost/10 text-meta font-semibold uppercase text-frost hover:bg-frost/20"
+            trigger={email.slice(0, 1) || "?"}
+            header={
+              <div className="mb-1 flex items-center justify-between gap-3 border-b border-border px-2 pb-2 pt-1">
+                <span className="min-w-0 truncate text-table" title={email}>
+                  {email}
+                </span>
+                <RoleBadge role={user?.role ?? "member"} />
+              </div>
+            }
+            actions={[
+              { label: "Change password", icon: <Lock aria-hidden="true" />, onSelect: () => setPasswordOpen(true) },
+              {
+                label: "Sign out",
+                icon: <LogOut aria-hidden="true" />,
+                onSelect: () => {
+                  signOut().catch(() =>
+                    toast("Signed out here, but the server could not be told. The session ends within 24 hours.", "error"),
+                  );
+                },
+              },
+            ]}
+          />
         </header>
-        <main className="p-4 sm:p-6 lg:p-8">{children}</main>
+        <main ref={main} id="main" tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto p-3 outline-none sm:p-4">
+          {children}
+        </main>
       </div>
-      <ModalDialog
-        open={passwordOpen}
-        onOpenChange={(open) => {
-          setPasswordOpen(open);
-          if (!open) {
-            setCurrentPassword("");
-            setNewPassword("");
-          }
-        }}
-        title="Change Password"
-        description="Update the password for your current Bloodfrost account."
-      >
-        <form className="space-y-4" onSubmit={(event) => void submitPassword(event)}>
-          <label className="block space-y-1 text-sm">
-            <span className="text-muted">Current password</span>
-            <Input
-              type="password"
-              autoComplete="current-password"
-              required
-              value={currentPassword}
-              onChange={(event) => setCurrentPassword(event.target.value)}
-            />
-          </label>
-          <label className="block space-y-1 text-sm">
-            <span className="text-muted">New password</span>
-            <Input
-              type="password"
-              autoComplete="new-password"
-              minLength={8}
-              required
-              value={newPassword}
-              onChange={(event) => setNewPassword(event.target.value)}
-            />
-          </label>
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="secondary" onClick={() => setPasswordOpen(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" variant="primary" disabled={changePassword.isPending}>
-              {changePassword.isPending ? "Updating…" : "Update Password"}
-            </Button>
-          </div>
-        </form>
-      </ModalDialog>
+
+      <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+      <ChangePasswordDialog open={passwordOpen} onOpenChange={setPasswordOpen} />
     </div>
   );
 }

@@ -3,6 +3,9 @@ import type { JSX } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
 import { cn } from "../../lib/utils";
+import { buttonClass } from "./button";
+
+export const scrimClass = "fixed inset-0 z-50 bg-[var(--scrim)]";
 
 export interface ModalDialogProps {
   open: boolean;
@@ -10,6 +13,8 @@ export interface ModalDialogProps {
   title: string;
   description?: string;
   wide?: boolean;
+  /** Keeps the dialog open on outside clicks and Escape, for content that cannot be shown again. */
+  sticky?: boolean;
   children: React.ReactNode;
 }
 
@@ -19,34 +24,47 @@ export function ModalDialog({
   title,
   description,
   wide = false,
+  sticky = false,
   children,
 }: ModalDialogProps): JSX.Element {
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root
+      open={open}
+      disablePointerDismissal={sticky}
+      onOpenChange={(next, details) => {
+        if (sticky && details.reason === "escape-key") {
+          details.cancel();
+          return;
+        }
+        onOpenChange(next);
+      }}
+    >
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm" />
+        <Dialog.Backdrop className={scrimClass} />
         <Dialog.Popup
           className={cn(
-            "fixed left-1/2 top-1/2 z-50 max-h-[85vh] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border border-border bg-popover p-6 text-foreground shadow-2xl",
-            wide ? "max-w-2xl" : "max-w-lg",
+            "fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-md border border-border bg-elevated text-foreground",
+            wide ? "max-w-2xl" : "max-w-md",
           )}
         >
-          <Dialog.Close
-            type="button"
-            aria-label="Close dialog"
-            className="absolute right-4 top-4 inline-flex h-8 w-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </Dialog.Close>
-          <Dialog.Title className="pr-8 text-lg font-semibold">{title}</Dialog.Title>
-          {description ? (
-            <Dialog.Description className="mt-1 pr-8 text-sm text-muted">
-              {description}
-            </Dialog.Description>
-          ) : null}
-          <div className="mt-5">{children}</div>
+          <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
+            <div className="min-w-0">
+              <Dialog.Title className="truncate text-title font-semibold">{title}</Dialog.Title>
+              {description ? (
+                <Dialog.Description className="text-table text-muted">{description}</Dialog.Description>
+              ) : null}
+            </div>
+            <Dialog.Close type="button" aria-label="Close dialog" className={buttonClass("ghost", "icon", "-mr-2 -mt-1")}>
+              <X aria-hidden="true" />
+            </Dialog.Close>
+          </div>
+          <div className="min-h-0 overflow-y-auto p-4">{children}</div>
         </Dialog.Popup>
       </Dialog.Portal>
     </Dialog.Root>
   );
+}
+
+export function DialogActions({ children }: { children: React.ReactNode }): JSX.Element {
+  return <div className="flex flex-wrap justify-end gap-2 pt-1">{children}</div>;
 }

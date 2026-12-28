@@ -31,16 +31,37 @@ export interface Team {
 
 export interface VirtualKey {
   id: number;
+  key_id: number;
   team_id: number;
   owner_user_id: number;
   name: string;
+  key_prefix: string;
   revoked: boolean;
+  created_at: number;
+  last_used_at: number;
+  expires_at: number;
+  allowed_models: string[];
   requests: number;
   max_requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
   total_tokens: number;
   max_tokens: number;
   rpm_limit: number;
+  rpm_used: number;
+  rpm_reset_at: number;
 }
+
+export interface KeyPolicy {
+  max_requests: number;
+  max_tokens: number;
+  rpm_limit: number;
+  expires_at: number;
+  allowed_models: string[];
+}
+
+export type KeyCreate = KeyPolicy & { team_id: number; name: string };
+export type KeyPatch = Partial<KeyPolicy & { name: string }>;
 
 export interface KeySecretResponse {
   id: number;
@@ -79,72 +100,140 @@ export interface PublicInviteInfo {
   expires_at: number;
 }
 
-export interface UsageEntry {
-  key_id: number;
-  team_id: number;
-  requests: number;
-  max_requests: number;
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-  max_tokens: number;
-  rpm_limit: number;
-}
-
 export interface RequestLog {
   id: number;
+  request_id: string;
+  metadata_version: number;
+  timestamp: number;
   key_id: number;
   team_id: number;
+  endpoint: string;
   model: string;
+  upstream: string;
+  upstream_model: string;
+  provider: string;
+  stream: boolean;
+  attempts: number;
+  failovers: number;
+  cache_status: string;
+  latency_ms: number;
   status: number;
+  outcome: string;
+  error_code: string;
+  usage_known: boolean;
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
-  timestamp: number;
+}
+
+export interface LogPage {
+  logs: RequestLog[];
+  next_before_id: number | null;
+  has_more: boolean;
+  total_matched: number;
+  total_retained: number;
+  retention_limit: number;
 }
 
 export interface AuditLog {
+  id: number;
+  timestamp: number;
   actor: string;
   action: string;
   target: string;
+  target_label: string;
   detail: string;
+}
+
+export interface AuditPageResponse {
+  audit_logs: AuditLog[];
+  next_before_id: number | null;
+  has_more: boolean;
+  total_matched: number;
+}
+
+export type WindowId = "1h" | "24h" | "7d" | "30d";
+
+export interface UsageBucket {
+  timestamp: number;
+  requests: number;
+  errors: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  latency_avg_ms: number;
+  latency_samples: number;
+}
+
+export interface ModelUsage {
+  model: string;
+  requests: number;
+  errors: number;
+  total_tokens: number;
+  latency_avg_ms: number;
+  latency_samples: number;
+}
+
+export interface TimeSeries {
+  window: WindowId;
+  bucket_seconds: number;
+  coverage_start: number;
+  retention_limit: number;
+  partial: boolean;
+  summary: {
+    requests: number;
+    errors: number;
+    error_rate: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    latency_avg_ms: number;
+    latency_p50_ms: number;
+    latency_p95_ms: number;
+    failovers: number;
+  };
+  by_model: ModelUsage[];
+  buckets: UsageBucket[];
 }
 
 export interface UpstreamInfo {
   name: string;
-  addr?: string;
-  provider?: string;
-  tls?: boolean;
-  base_path?: string;
-}
-
-export interface RouteTargetInfo {
-  upstream: string;
-  model: string;
+  addr: string;
+  provider: string;
+  tls: boolean;
+  auth_declared: boolean;
+  auth_configured: boolean;
 }
 
 export interface RouteInfo {
   model: string;
-  targets: RouteTargetInfo[];
+  targets: Array<{ upstream: string; model: string }>;
+}
+
+export interface McpServerInfo {
+  name: string;
+  prefix: string;
+  endpoint: string;
+  enabled: boolean;
 }
 
 export interface ProvidersDocument {
+  zero_log: boolean;
   upstreams: UpstreamInfo[];
   routes: RouteInfo[];
-  mcp_servers?: Array<{ name: string; addr: string; prefix?: string; path?: string }>;
+  mcp_servers: McpServerInfo[];
+}
+
+export interface HealthCheck {
+  name: string;
+  status: "reachable" | "unreachable";
+  latency_ms: number;
+  checked_at: number;
+  check: "tcp" | "tls";
+  error_code: string;
 }
 
 export interface ModelItem {
   id: string;
   object: string;
 }
-
-export type ViewId =
-  | "overview"
-  | "keys"
-  | "teams"
-  | "users"
-  | "providers"
-  | "usage"
-  | "logs"
-  | "audit";

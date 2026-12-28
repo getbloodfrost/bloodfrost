@@ -1,5 +1,9 @@
 import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
+import { extendTailwindMerge } from "tailwind-merge";
+
+const twMerge = extendTailwindMerge({
+  extend: { classGroups: { "font-size": [{ text: ["title", "body", "table", "meta"] }] } },
+});
 
 export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
@@ -12,9 +16,12 @@ export async function copyText(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
-      // Fall through to textarea fallback for plain origins
+      // Fall through to the textarea path used on plain HTTP origins.
     }
   }
+  const previous = document.activeElement;
+  // Modal focus traps reject focus outside the dialog, so stay inside it.
+  const host = previous?.closest('[role="dialog"], [role="alertdialog"]') ?? document.body;
   const ta = document.createElement("textarea");
   ta.value = text;
   ta.readOnly = true;
@@ -22,8 +29,8 @@ export async function copyText(text: string): Promise<boolean> {
   ta.style.position = "fixed";
   ta.style.left = "-9999px";
   ta.style.top = "0";
-  document.body.appendChild(ta);
-  ta.focus();
+  host.appendChild(ta);
+  ta.focus({ preventScroll: true });
   ta.select();
   let ok = false;
   try {
@@ -31,37 +38,132 @@ export async function copyText(text: string): Promise<boolean> {
   } catch {
     ok = false;
   }
-  document.body.removeChild(ta);
+  ta.remove();
+  if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
   return ok;
 }
 
+const numberFormat = new Intl.NumberFormat();
+const compactFormat = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+
 export function formatNumber(n: number): string {
-  return new Intl.NumberFormat(undefined).format(n || 0);
+  return numberFormat.format(n || 0);
 }
 
 export function formatCompact(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(n || 0);
+  return n < 10_000 ? formatNumber(n) : compactFormat.format(n);
+}
+
+export function formatMs(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+}
+
+export function formatPercent(ratio: number): string {
+  const value = ratio * 100;
+  if (value > 99.9 && value < 100) return "99.9%";
+  if (value > 0 && value < 0.1) return "<0.1%";
+  return `${value.toFixed(value === 0 || value === 100 ? 0 : 1)}%`;
+}
+
+export function plural(count: number, noun: string, many = `${noun}s`): string {
+  return `${formatNumber(count)} ${count === 1 ? noun : many}`;
+}
+
+export function nowSecs(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function format(epochSecs: number, options: Intl.DateTimeFormatOptions): string {
+  if (!epochSecs) return "—";
+  return new Date(epochSecs * 1000).toLocaleString(undefined, { hourCycle: "h23", ...options });
+}
+
+export function formatClock(epochSecs: number): string {
+  return format(epochSecs, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 export function formatTimestamp(epochSecs: number): string {
-  if (!epochSecs) return "—";
-  return new Date(epochSecs * 1000).toLocaleString(undefined, {
+  return format(epochSecs, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+export function formatFull(epochSecs: number): string {
+  return format(epochSecs, {
+    year: "numeric",
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    second: "2-digit",
   });
 }
 
+export function formatDay(epochSecs: number): string {
+  return format(epochSecs, { month: "short", day: "numeric" });
+}
+
+export function formatHour(epochSecs: number): string {
+  return format(epochSecs, { hour: "2-digit", minute: "2-digit" });
+}
+
+function span(secs: number, round = Math.floor): string {
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${round(secs / 60)}m`;
+  if (secs < 86400) return `${round(secs / 3600)}h`;
+  return `${round(secs / 86400)}d`;
+}
+
+export function formatAgo(epochSecs: number, empty = "—"): string {
+  if (!epochSecs) return empty;
+  const secs = nowSecs() - epochSecs;
+  return secs < 5 ? "just now" : `${span(secs)} ago`;
+}
+
 export function formatExpiry(epochSecs: number): string {
-  if (!epochSecs) return "No expiry";
-  const diff = epochSecs - Math.floor(Date.now() / 1000);
-  if (diff <= 0) return "Expired";
-  if (diff < 3600) return `in ${Math.max(1, Math.round(diff / 60))}m`;
-  if (diff < 86400) return `in ${Math.round(diff / 3600)}h`;
-  return `in ${Math.round(diff / 86400)}d`;
+  if (!epochSecs) return "Never";
+  const secs = epochSecs - nowSecs();
+  return secs <= 0 ? "Expired" : `in ${span(secs, Math.round)}`;
+}
+
+export function toDatetimeLocal(epochSecs: number): string {
+  if (!epochSecs) return "";
+  const date = new Date(epochSecs * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+// Text cells that a spreadsheet would run as a formula get a leading apostrophe.
+function csvCell(value: string | number): string {
+  const text = typeof value === "string" && /^[=+\-@\t\r]/.test(value) ? `'${value}` : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+export function downloadCsv(filename: string, header: string[], rows: Array<Array<string | number>>): void {
+  const body = [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n");
+  const url = URL.createObjectURL(new Blob([body, "\r\n"], { type: "text/csv;charset=utf-8" }));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function readLocal(key: string): string {
+  try {
+    return localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function writeLocal(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Preferences are optional.
+  }
 }
 
 export function passwordStrength(pw: string): {
@@ -70,13 +172,12 @@ export function passwordStrength(pw: string): {
   tone: "muted" | "danger" | "warn" | "info" | "success";
 } {
   if (!pw) return { score: 0, label: "Enter at least 8 characters", tone: "muted" };
-  let score = 0;
-  if (pw.length >= 8) score++;
+  if (pw.length < 8) return { score: 1, label: "Too short (minimum 8 characters)", tone: "danger" };
+  let score = 1;
   if (pw.length >= 12) score++;
   if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
   if (/\d/.test(pw) || /[^A-Za-z0-9]/.test(pw)) score++;
-  if (pw.length < 8) return { score: 1, label: "Too short (minimum 8 characters)", tone: "danger" };
-  if (score <= 2) return { score: 2, label: "Fair — add length or symbols", tone: "warn" };
+  if (score <= 2) return { score: 2, label: "Fair: add length or symbols", tone: "warn" };
   if (score === 3) return { score: 3, label: "Good password", tone: "info" };
   return { score: 4, label: "Strong password", tone: "success" };
 }
