@@ -752,7 +752,7 @@ priv fn forward_target(client: std.os.Fd, mut poller: std.sys.Poller, target: Re
     let .Some(prepared) = prepare_outbound_body(mode, body, public_model, target.model) else {
         return .Retry
     }
-    let outbound = if mode is .Passthrough && reports_stream_usage_on_request(target.provider, effective_client_path) {
+    let outbound = if reports_stream_usage_on_request(target.provider, effective_client_path) {
         request_stream_usage(prepared)
     } else {
         prepared

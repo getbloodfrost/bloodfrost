@@ -417,6 +417,7 @@ priv struct OpenAiToAnthropicSse {
     stop_reason: str,
     input_tokens: u64,
     output_tokens: u64,
+    total_tokens: u64 = 0,
     saw_usage: bool,
     line_buf: Vec<u8>,
 }
@@ -489,6 +490,11 @@ priv fn emit_anthropic_finish(mut tr: OpenAiToAnthropicSse, mut out: str) {
     delta.push(std.json.encode(tr.stop_reason.clone()))
     delta.push(",\"stop_sequence\":null},\"usage\":{\"output_tokens\":")
     delta.push_u64(tr.output_tokens)
+    // OpenAI can report prompt usage only after the text has streamed.
+    if tr.saw_usage {
+        delta.push(",\"input_tokens\":")
+        delta.push_u64(tr.input_tokens)
+    }
     delta.push("}}")
     emit_anthropic_sse_event(mut out, "message_delta", delta)
     emit_anthropic_sse_event(mut out, "message_stop", "{\"type\":\"message_stop\"}")
@@ -523,6 +529,7 @@ priv fn process_openai_sse_line(mut tr: OpenAiToAnthropicSse, line: str, mut out
     if usage_from_json(payload) is .Some(u) {
         tr.input_tokens = u.prompt_tokens
         tr.output_tokens = u.completion_tokens
+        tr.total_tokens = u.total_tokens
         tr.saw_usage = true
     }
     ensure_anthropic_started(mut tr, mut out)
@@ -647,7 +654,7 @@ priv fn openai_to_anthropic_sse_usage(tr: OpenAiToAnthropicSse) -> Option<TokenU
     .Some(TokenUsage {
         prompt_tokens: tr.input_tokens,
         completion_tokens: tr.output_tokens,
-        total_tokens: tr.input_tokens + tr.output_tokens,
+        total_tokens: tr.total_tokens,
     })
 }
 

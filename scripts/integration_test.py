@@ -807,6 +807,23 @@ def test_console_v2(binary: Path) -> None:
             audit = api("GET", "/api/governance/audit-logs?limit=1&action=key.update&search=mine", headers=ah)
             expect(audit["total_matched"] == 1 and audit["audit_logs"][0]["target_label"] == "mine", "bad audit filter")
 
+            messages = dict(model="chat", messages=payload["messages"], max_tokens=64, stream=True)
+            with send_request("/v1/messages", kh, messages) as caller, up.accept()[0] as peer:
+                peer.settimeout(TIMEOUT)
+                request = json.loads(read_upstream_request(peer, CHAT_LINE, addr.encode()))
+                expect(request.get("stream_options") == {"include_usage": True}, "translated stream omitted usage")
+                peer.sendall(SSE_HEAD + SSE_CHUNK_1)
+                first = recv_until(caller, b"event: content_block_delta")
+                expect(b"event: message_start" in first, "translated stream buffered")
+                peer.sendall(tail)
+                peer.shutdown(socket.SHUT_WR)
+                translated = first + recv_all(caller)
+                expect(b'event: message_stop' in translated and b'"input_tokens":18' in translated
+                       and b'"output_tokens":42' in translated, "translated usage missing")
+            logged = api("GET", "/api/governance/logs?limit=1", headers=mh)["logs"][0]
+            assert logged["endpoint"] == "/v1/messages" and logged["usage_known"]
+            assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (18, 42, 60)
+
             rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "docs__search", "arguments": {}}}
             for status in (503, 200):
                 with send_request("/mcp", kh, rpc) as caller, up.accept()[0] as peer:
