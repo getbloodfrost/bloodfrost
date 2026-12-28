@@ -3,6 +3,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageSquare } from "lucide-react";
 import { ModelPicker } from "@/components/ModelPicker";
 import { SnippetTabs } from "@/components/Snippets";
+import { VirtualKeysInfoTooltip } from "@/components/VirtualKeysInfoTooltip";
 import { Button, buttonClass } from "@/components/ui/button";
 import { SearchCombobox } from "@/components/ui/combobox";
 import { DialogActions, ModalDialog } from "@/components/ui/dialog";
@@ -165,7 +166,12 @@ export function CreateKeyDialog({
   onCreated: (result: KeySecretResponse) => void;
 }): JSX.Element {
   return (
-    <ModalDialog open={open} onOpenChange={onOpenChange} title="Create virtual key">
+    <ModalDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Create virtual key"
+      titleAccessory={<VirtualKeysInfoTooltip />}
+    >
       <CreateKeyForm onClose={() => onOpenChange(false)} onCreated={onCreated} />
     </ModalDialog>
   );

@@ -20,7 +20,7 @@ export function Tooltip({
       <BaseTooltip.Trigger render={children} />
       <BaseTooltip.Portal>
         <BaseTooltip.Positioner side={side} sideOffset={6} className="z-[70]">
-          <BaseTooltip.Popup className="max-w-64 rounded border border-border bg-elevated px-2 py-1 text-meta text-foreground">
+          <BaseTooltip.Popup role="tooltip" className="max-w-64 rounded border border-border bg-elevated px-2 py-1 text-meta text-foreground">
             {text}
           </BaseTooltip.Popup>
         </BaseTooltip.Positioner>

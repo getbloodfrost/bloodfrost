@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouterState } from "@tanstack/react-router";
 import { ChevronsLeft, ChevronsRight, Fingerprint, Lock, LogOut, Menu, Moon, RefreshCw, Search, Sun, X } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
+import { VirtualKeysInfoTooltip } from "@/components/VirtualKeysInfoTooltip";
 import { PasskeysDialog } from "@/components/PasskeysDialog";
 import { CommandPalette } from "@/components/CommandPalette";
 import { RoleBadge } from "@/components/ui/badge";
@@ -259,7 +260,10 @@ export function AppShell({ children }: { children: ReactNode }) {
           >
             <Menu aria-hidden="true" />
           </Button>
-          <h1 className="min-w-0 flex-1 truncate text-title font-semibold">{page?.label ?? "Not found"}</h1>
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <h1 className="min-w-0 truncate text-title font-semibold">{page?.label ?? "Not found"}</h1>
+            {page?.to === "/keys" ? <VirtualKeysInfoTooltip /> : null}
+          </div>
           <button
             type="button"
             aria-label="Search the console"

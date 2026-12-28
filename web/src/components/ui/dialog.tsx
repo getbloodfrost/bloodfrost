@@ -11,6 +11,7 @@ export interface ModalDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
+  titleAccessory?: React.ReactNode;
   description?: string;
   wide?: boolean;
   /** Keeps the dialog open on outside clicks and Escape, for content that cannot be shown again. */
@@ -22,6 +23,7 @@ export function ModalDialog({
   open,
   onOpenChange,
   title,
+  titleAccessory,
   description,
   wide = false,
   sticky = false,
@@ -49,7 +51,10 @@ export function ModalDialog({
         >
           <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
             <div className="min-w-0">
-              <Dialog.Title className="truncate text-title font-semibold">{title}</Dialog.Title>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Dialog.Title className="min-w-0 truncate text-title font-semibold">{title}</Dialog.Title>
+                {titleAccessory}
+              </div>
               {description ? (
                 <Dialog.Description className="text-table text-muted">{description}</Dialog.Description>
               ) : null}
