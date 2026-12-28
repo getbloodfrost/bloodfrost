@@ -14,35 +14,35 @@ priv fn signed_client() -> str {
 }
 
 priv fn signed_auth() -> Vec<u8> {
-    web_bytes("7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPesBAAAABQ")
+    web_bytes("7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPesFAAAABQ")
 }
 
 priv fn attestation_7() -> str {
-    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViH7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPetBAAAAAQAAAAAAAAAAAAAAAAAAAAAAA2tleaUBAgMmIAEhWCApDOwmYtmVjGMZ0HhbfWiWHWN18XL1wxH6xCaumt2UuSJYIIaYt7oq1739XgAPlt7QVWg9jZYjU6OEk9vtzrRPOLhB"
+    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViH7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPetFAAAAAQAAAAAAAAAAAAAAAAAAAAAAA2tleaUBAgMmIAEhWCCF_xJV9qSxcIZJyfXM6tJuWs5KFKuBu9JWmdQHUgf0VCJYIPKCkWzApIn2fU3XbC3meUYHiczi8oJV1gHyUGxKdVsF"
 }
 
 priv fn signature_7() -> str {
-    "MEUCIQCyoZPj_vHaq4oPNPdkEjpHH-l54uQ8ZPbEqcdU-PDs_wIgPPZ6ZxeoAbH136Kbv9FBlkYphbr-xiH7QNI-4LkEoWk"
+    "MEUCIC8JAakFCpVgJg6wGSJ1GUtEnJ_XIiQ-nRGw2HHJlv5ZAiEAiuycliI8VuaZAQI5K_MqCaYXPKK9K9gcEFrDcQIdYsc"
 }
 
 priv fn attestation_8() -> str {
-    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVhk7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPetBAAAAAQAAAAAAAAAAAAAAAAAAAAAAA2tleaQBAQMnIAYhWCDC15cuk3UfsAo0oiREPurphmkGumD0wBkxVRCoqJa7qg"
+    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVhk7i3dURBVs-gbjaWenfwVTiHYVJU-pmHpyDaijSmoPetFAAAAAQAAAAAAAAAAAAAAAAAAAAAAA2tleaQBAQMnIAYhWCDtbbjRnLMA_phn_NDEimJLhHChc2A9qJKdECuHrnJksw"
 }
 
 priv fn signature_8() -> str {
-    "FcvLvxC2VlCoxZgyk0PkQM9H1fmpEuJBUi37aSbMcO3jOTY06O5IkSuufQdCy47YSWESn5t14OFy0L6elEEQDw"
+    "_fdHa9Grwgmgx6jhBKCuYXaNjgaek-aayN12pGFGDwa2btTKSt6FqdOEpfMMuDVIloeksZbHY_GYNj22vs_ZAA"
 }
 
 priv fn attestation_257() -> str {
-    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVkBSu4t3VEQVbPoG42lnp38FU4h2FSVPqZh6cg2oo0pqD3rQQAAAAEAAAAAAAAAAAAAAAAAAAAAAANrZXmkAQMDOQEAIFkBALDMWVHrfcNeepWPU4gAjDuwlUJ5DMK1UjJ3NwE_rwX7I6UePbECyWLbZ4AUTbMjs5nvoGPQklxEGJJ65oUA3lYPKKHjAhW7vq9TYmaE1q9i4gW2P56aedLoUVYW-jCyAfzB8Q9ezltpnqWPSEob2kzQMJ7CTxYyd82Ib75NISDRAuAPDtzw542abnxqYM28ZWNYL1n2p6TcdpezBFaMvbXnSw7yyf5KBBVS16k9_5AiuUOZEFLtbuQ-YufIWujeS_xMWsB2OMZwJxrm6ERy9Vno5-pwMMLQMI-pYG0gmAK0h3Uui541H2XxMC2nS6BO2f_8Yo_4n3dbvjrJUfkHKnchQwEAAQ"
+    "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVkBSu4t3VEQVbPoG42lnp38FU4h2FSVPqZh6cg2oo0pqD3rRQAAAAEAAAAAAAAAAAAAAAAAAAAAAANrZXmkAQMDOQEAIFkBAJvDGVrZkWaPBYb--FXD7X5CfkR4mtr_sLV0SgWQOpAoVKT_Sf9SXTxtgkowSxeJCv49oOsEk6SuJ_1M7uHoCelH7JTu1fNZfNQsdQuGRb_euMSAbI622b3xeP9dhzI3mvTdM8vmeQ8ANMPdvqPV7kxmtDWW2XvfeL5awc2UYG3UZ3UEb6pL7UWvaJgazGkNSH4bqwfMzWaUrEm8zBFvFj55riS7Ith4tQc4aCkOXDkqJgVobydWoq-YAtfr68NE-VyRG_tjwo-1WN6l7cFVkyJBxa8yb5iC6LfwclWklCY2_jqwjIm-AUFJ4QSHbQh6TI5DOEaGYnY5xTuSaBIZCDshQwEAAQ"
 }
 
 priv fn signature_257() -> str {
-    "Ne_R1OteMgbpgcW-zQXsAMwY4OR4MexwULsZmr9d5PaOIS3RzJoKkD3hfB0195au5MuOyNEpCEinUCqN6JGg4RY7Jxh91ZRzTMwqpRbKZHUyAbCJxvlZG1wJAcnaK4Dt44F0bupAAhqF8OCHzA537CT01o6238Q51lWlSwIhsAUi2jSruAc6Ebs5vmYAY8cFN_u3TaiLhAuyUxg64byrgdLT1GpskgLikwbPXOX45C7kzWpwLLT5ZU6eF_RJFfOYBzjgyHL45UUZZWj1lSr6IFkignNgWAUiTFrhzCfK6dcNrgph_vSzSUQV6y3988JKXiFgx6oBCvX0zdbYglDsxQ"
+    "O7GufCZT5-XCv7ZmwjnnPqwvAOHCMmVfFNCvDzoNWVdGTlAoZFDxrY2I54KYpLtIVQaLL15VU_K6ecyj0tC7FFITOAO2s2m-gtKpDwynPpoIkRiOx8M-iapjEyr0xL4RuaqvxeLLnCSX8vv3Z1oZvMFtYkxfsHhVVmv8WlMUpI0l8Wjwz5lI6eR44Bd_PFWhCSqdtZBPq3zyf9lJ0BVQF-5uf5gWviReYYTksJ_heC-6627ctJEhp_zobcyNrAfMSz60TsYF4RwWIYzMhimiI_Fb5ej1yWDnRqP_HvjiTkA8wL22Vj8dmiPWP72TXRfyj33xULUXoEf_OEc3UHVuHw"
 }
 
 priv fn check_proof(attestation: str, signed: str, alg: i64) {
-    let .Some(key) = attested_key(web_bytes(attestation), web_fixture()) ?? .None else { assert false; return }
+    let .Some(key) = attested_key((attestation_data(web_bytes(attestation)) ?? .None) ?? [], web_fixture()) ?? .None else { assert false; return }
     assert key.alg == alg && key.credential_id == b64url("key") && key.sign_count == 1
     let .Some(public) = cose_key(web_bytes(key.public_key_cose)) ?? .None else { assert false; return }
     let signature = web_bytes(signed)
@@ -73,12 +73,12 @@ test "WebAuthn RP and client data checks reject origin confusion and missing use
     challenge.challenge = "other"
     assert !verify_client(signed_client(), challenge, "webauthn.get")
     challenge.rp_id = "other.example.test"
-    assert !(attested_key(web_bytes(attestation_7()), challenge) ?? .None).is_some()
+    assert !(attested_key((attestation_data(web_bytes(attestation_7())) ?? .None) ?? [], challenge) ?? .None).is_some()
     let auth = signed_auth()
     assert !auth_flags(auth, challenge.rp_id, false).is_some()
-    auth[32] = 0u8
+    auth[32] = 4u8
     assert !auth_flags(auth, "auth.example.test", false).is_some()
-    auth[32] = 17u8
+    auth[32] = 21u8
     assert !auth_flags(auth, "auth.example.test", false).is_some()
     assert !auth_flags(auth[0..36], "auth.example.test", false).is_some()
     assert !valid_extensions(auth, false)
@@ -160,6 +160,62 @@ test "WebAuthn consumes failed and successful challenges and audits counter roll
             assert edit_passkey(dir, admin, id, false, r#"{"name":"Other"}"#)?.contains("403 Forbidden")
             assert edit_passkey(dir, member, id, false, r#"{"name":"Other"}"#)?.contains("Other")
             assert edit_passkey(dir, admin, id, true, "")?.contains("200 OK")
+            assert load_state(dir)?.passkeys.is_empty()
+        })?
+    }
+}
+
+test "user presence alone is insufficient for either ceremony" {
+    let data = signed_auth()
+    data[32] = 1u8
+    assert !auth_flags(data, "auth.example.test", false).is_some()
+    data[32] = 65u8
+    assert !auth_flags(data, "auth.example.test", true).is_some()
+}
+
+test "anonymous challenge saturation leaves registration available" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("challenge_budget", { dir =>
+            let state = console_fixture()
+            for _ in 0..512 { state.webauthn_challenges.push(web_fixture()) }
+            save_state(dir, state)?
+            let headers = "Host: localhost\r\nCookie: bf_session=member"
+            assert passkey_options(dir, headers, "{}", false)?.contains("429 Too Many Requests")
+            assert passkey_options(dir, headers, "{}", true)?.contains("200 OK")
+        })?
+    }
+}
+
+test "login options window frees only requests that aged out" {
+    let window = std.sync.Shared.new_mutex(LoginWindow {})
+    defer std.sync.Shared.release_mutex(move window)
+    assert allow_login_options(window, 100)
+    for _ in 0..59 { assert allow_login_options(window, 120) }
+    assert !allow_login_options(window, 159)
+    assert allow_login_options(window, 160)
+    assert !allow_login_options(window, 161)
+    assert allow_login_options(window, 180)
+}
+
+test "registration refuses a missing UV bit and consumes the challenge" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("registration_uv", { dir =>
+            let state = console_fixture()
+            let challenge = web_fixture()
+            challenge.kind = "register"
+            challenge.user_id = 2
+            state.webauthn_challenges.push(challenge)
+            save_state(dir, state)?
+            let headers = "Host: auth.example.test\r\nX-Forwarded-Proto: https\r\nCookie: bf_session=member"
+            let client = b64url(r#"{"type":"webauthn.create","challenge":"nonce","origin":"https://auth.example.test"}"#)
+            let raw = web_bytes(attestation_7())
+            // The final field in this fixture is its CBOR byte string of authenticator data.
+            let .Some(data) = attestation_data(raw) ?? .None else { assert false; return }
+            raw[raw.len() - data.len() + 32] = 65u8
+            let attestation = b64url(raw)
+            let proof = "{\"challenge_id\":\"request\",\"response\":{\"clientDataJSON\":\"$client\",\"attestationObject\":\"$attestation\"}}"
+            assert verify_passkey(dir, headers, proof, true)?.contains("user_verification_required")
+            assert load_state(dir)?.webauthn_challenges.is_empty()
             assert load_state(dir)?.passkeys.is_empty()
         })?
     }

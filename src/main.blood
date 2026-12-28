@@ -155,25 +155,27 @@ priv fn serve_stateful(cfg: GatewayConfig)
     defer std.sync.Shared.release_mutex(move cache)
     let metrics = new_gateway_metrics()
     defer std.sync.Shared.release_mutex(move metrics)
+    let window = std.sync.Shared.new_mutex(LoginWindow {})
+    defer std.sync.Shared.release_mutex(move window)
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("$port\n")?
     let _ = all {
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
-        accept_loop_stateful(listener, cfg, cache, metrics),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
+        accept_loop_stateful(listener, cfg, cache, metrics, window),
     }
 }
 
@@ -199,13 +201,14 @@ priv fn accept_loop_stateful(
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let client = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => continue
         }
-        handle_client_stateful(move client, cfg, cache, metrics) catch {
+        handle_client_stateful(move client, cfg, cache, metrics, window) catch {
             std.sys.IoError { .. } => continue
         }
     }
@@ -386,6 +389,7 @@ priv fn handle_client_stateful(
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError } {
     metrics_inc_active(metrics)
     defer metrics_dec_active(metrics)
@@ -487,6 +491,11 @@ priv fn handle_client_stateful(
         return
     }
     if path.starts_with("/api/") {
+        if method == "POST" && strip_query(path) == "/api/auth/passkey/login/options"
+            && csrf_allowed(method, header) && !allow_login_options(window, now_epoch_secs()) {
+            std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limited", "Too many passkey requests. Try again in a minute."))?
+            return
+        }
         if management_response(cfg.state_dir, ManagementRequest {
             request_line: request_line.clone(),
             header_block: header.clone(),

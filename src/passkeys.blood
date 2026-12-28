@@ -111,26 +111,32 @@ priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> st
             result.push(",\"rp\":{\"id\":$domain,\"name\":\"Bloodfrost\"}")
             result.push(",\"user\":{\"id\":\"$user_handle\",\"name\":$label,\"displayName\":$label}")
             result.push(",\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-257}]")
-            result.push(",\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"userVerification\":\"preferred\"},\"attestation\":\"none\"")
+            result.push(",\"authenticatorSelection\":{\"residentKey\":\"required\",\"userVerification\":\"required\"},\"attestation\":\"none\"")
             result.push(",\"excludeCredentials\":")
             result.push(credential_list(state, actor.id, rp))
         } else {
-            result.push(",\"rpId\":$domain,\"userVerification\":\"preferred\"")
+            result.push(",\"rpId\":$domain,\"userVerification\":\"required\"")
             if !email.is_empty() {
                 for user in state.users {
                     if user.email == email && !user.disabled { user_id = user.id }
                 }
-                result.push(",\"allowCredentials\":")
-                result.push(credential_list(state, user_id, rp))
+                // Keep account scope server-side. Even a nonempty credential list
+                // would identify addresses with registered passkeys.
+                result.push(",\"allowCredentials\":[]")
             }
         }
         // Bound unauthenticated state growth without evicting live challenges.
-        if state.webauthn_challenges.len() >= 512 {
+        let kind = if register { "register" } else { "authenticate" }
+        let pending = 0u64
+        for challenge in state.webauthn_challenges {
+            if challenge.kind == kind { pending += 1 }
+        }
+        if pending >= 512 {
             return json_error("429 Too Many Requests", "challenge_limit", "Too many pending requests. Try again later.")
         }
         state.webauthn_challenges.push(WebAuthnChallenge {
             id: id.clone(), challenge: nonce.clone(), user_id: user_id, rp_id: rp.clone(),
-            kind: if register { "register" } else { "authenticate" }, origin: request_origin(headers),
+            kind: kind, origin: request_origin(headers),
             expires_at: now + 300u64, scoped: !email.is_empty(),
         })
         result.push("}")
@@ -154,7 +160,9 @@ priv fn register_passkey(mut state: GatewayState, challenge: WebAuthnChallenge, 
     let client = web_bytes(web_field(response, "clientDataJSON"))
     if !verify_client(client, challenge, "webauthn.create") { return passkey_error() }
     let attestation = web_bytes(web_field(response, "attestationObject"))
-    let .Some(key) = attested_key(attestation, challenge) ?? .None else { return passkey_error() }
+    let .Some(data) = attestation_data(attestation) ?? .None else { return passkey_error() }
+    if (data[32] & 4u8) == 0 { return verification_required() }
+    let .Some(key) = attested_key(data, challenge) ?? .None else { return passkey_error() }
     for existing in state.passkeys {
         if existing.credential_id == key.credential_id {
             return json_error("409 Conflict", "duplicate_passkey", "This passkey is already registered.")
@@ -195,6 +203,7 @@ priv fn authenticate_passkey(mut state: GatewayState, challenge: WebAuthnChallen
     let client = web_bytes(web_field(response, "clientDataJSON"))
     if !verify_client(client, challenge, "webauthn.get") { return unauthorized() }
     let auth = web_bytes(web_field(response, "authenticatorData"))
+    if auth.len() >= 37 && (auth[32] & 4u8) == 0 { return verification_required() }
     let .Some(flags) = auth_flags(auth, challenge.rp_id, false) else { return unauthorized() }
     if !valid_extensions(auth[37..], flags.extensions) { return unauthorized() }
     for i in 0..state.passkeys.len() {
@@ -252,4 +261,21 @@ priv fn verify_passkey(dir: str, headers: str, body: str, register: bool) -> str
             authenticate_passkey(mut state, challenge, doc.root(), PasskeyLogin { token: token.clone(), secure: secure_request(headers) })
         }
     })?
+}
+
+priv fn verification_required() -> str {
+    json_error("400 Bad Request", "user_verification_required", "Verify your identity on the authenticator.")
+}
+
+priv struct LoginWindow {
+    timestamps: Vec<u64> = [],
+}
+
+priv fn allow_login_options(window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>, now: u64) -> bool {
+    std.sync.Shared.with_mutex(window, { mut recent =>
+        recent.timestamps.retain({ stamp => stamp + 60 > now })
+        if recent.timestamps.len() >= 60 { return false }
+        recent.timestamps.push(now)
+        true
+    })
 }

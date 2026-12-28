@@ -51,7 +51,7 @@ priv struct AuthFlags {
 priv fn auth_flags(data: [u8], rp: str, register: bool) -> Option<AuthFlags> {
     if data.len() < 37 || !std.crypto.ct_eq(data[0..32], std.crypto.sha256(rp)) { return .None }
     let flags = data[32]
-    if (flags & 1u8) == 0 || ((flags & 64u8) != 0) != register { return .None }
+    if (flags & 5u8) != 5u8 || ((flags & 64u8) != 0) != register { return .None }
     let eligible = (flags & 8u8) != 0
     let backed_up = (flags & 16u8) != 0
     if backed_up && !eligible { return .None }
@@ -136,7 +136,7 @@ priv fn valid_signature(key: CoseKey, auth: [u8], client: [u8], signature: [u8])
     true
 }
 
-priv fn attested_key(raw: [u8], challenge: WebAuthnChallenge) -> Option<PasskeyCredential> fails { cbor.Error } {
+priv fn attestation_data(raw: [u8]) -> Option<Vec<u8>> fails { cbor.Error } {
     let d = cbor.Decoder.standard(raw)?
     let .Some(size) = d.map(raw)? else { return .None }
     if size != 3 { return .None }
@@ -152,6 +152,10 @@ priv fn attested_key(raw: [u8], challenge: WebAuthnChallenge) -> Option<PasskeyC
     }
     d.expect_end()?
     if fmt != "none" || !empty_statement || data.len() < 55 { return .None }
+    .Some(data)
+}
+
+priv fn attested_key(data: [u8], challenge: WebAuthnChallenge) -> Option<PasskeyCredential> fails { cbor.Error } {
     let .Some(flags) = auth_flags(data, challenge.rp_id, true) else { return .None }
     // Skip the 16-byte AAGUID. The ID length is an unsigned big-endian word.
     let length = std.bytes.load_u16_be(data, 53).to_u64()
