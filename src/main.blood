@@ -249,6 +249,11 @@ priv fn accept_loop_stateful(
                     continue
                 }
             }
+            // Darwin clients inherit O_NONBLOCK from the listener.
+            if (try std.sys.Net.set_nonblocking(client, false)) is .Err(_) {
+                std.sys.Net.close_quiet(move client)
+                continue
+            }
             handle_client_stateful(move client, cfg, cache, metrics, window, store, history) catch {
                 std.sys.IoError { .. } => continue
             }
