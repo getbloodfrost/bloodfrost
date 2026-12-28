@@ -1,10 +1,13 @@
 import json
+import os
 import pathlib
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 
-from tools.extract_bifrost import extract_bifrost_bundle
+from tools.extract_bifrost import _connect_ro, extract_bifrost_bundle
 
 
 def _create_sample_config_db(path: pathlib.Path) -> None:
@@ -226,6 +229,67 @@ class ExtractBifrostTests(unittest.TestCase):
             self.assertIn("local", bundle["providers"])
             self.assertEqual(len(bundle["governance"]["virtual_keys"]), 1)
             self.assertIn("mcp", bundle)
+
+    def test_sqlite_uri_preserves_special_characters_and_enforces_read_only(self) -> None:
+        filenames = (
+            "query?mode=rw.db",
+            "fragment#mode=rw.db",
+            "percent%20.db",
+            "foo?mode=rw#bar%20.db",
+        )
+        for filename in filenames:
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as tmp:
+                path = pathlib.Path(tmp) / filename
+                _create_sample_logs_db(path)
+
+                conn = _connect_ro(path)
+                try:
+                    count = conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0]
+                    self.assertEqual(count, 5)
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                        conn.execute("CREATE TABLE write_attempt (id INTEGER)")
+                finally:
+                    conn.close()
+
+    def test_out_rejects_aliases_of_input_files(self) -> None:
+        script = pathlib.Path(__file__).with_name("extract_bifrost.py").resolve()
+        for alias_kind in ("same path", "symlink", "hardlink"):
+            with self.subTest(alias_kind=alias_kind), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                input_path = root / "config.json"
+                original = b'{"providers": {"local": {"keys": []}}}\n'
+                input_path.write_bytes(original)
+                if alias_kind == "same path":
+                    out_path = input_path
+                elif alias_kind == "symlink":
+                    out_path = root / "out.json"
+                    out_path.symlink_to(input_path)
+                else:
+                    out_path = root / "out.json"
+                    os.link(input_path, out_path)
+
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(script),
+                        "--config-json",
+                        str(input_path),
+                        "--out",
+                        str(out_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+                self.assertNotEqual(
+                    result.returncode,
+                    0,
+                    msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+                )
+                self.assertIn("--out", result.stderr)
+                self.assertIn("input", result.stderr)
+                self.assertEqual(input_path.read_bytes(), original)
 
 
 if __name__ == "__main__":
