@@ -12,6 +12,9 @@ priv struct CacheConfig {
 }
 
 priv struct CacheEntry {
+    upstream: str = "",
+    upstream_model: str = "",
+    provider: str = "",
     key: str,
     content_type: str,
     body: str,
@@ -260,16 +263,12 @@ priv fn cache_put(mut cache: ResponseCache, move entry: CacheEntry, now_secs: u6
     if entry.status != 200 { return false }
     if entry.body.len() > cache.config.max_entry_bytes { return false }
     cache_prune_expired(mut cache, now_secs)
-    let expires_at = saturating_add_u64(now_secs, cache.config.ttl_secs)
+    entry.expires_at = saturating_add_u64(now_secs, cache.config.ttl_secs)
     cache.tick += 1
-    let tick = cache.tick
+    entry.last_access = cache.tick
     for i in 0..cache.entries.len() {
         if cache.entries[i].key == entry.key {
-            cache.entries[i].content_type = entry.content_type
-            cache.entries[i].body = entry.body
-            cache.entries[i].status = entry.status
-            cache.entries[i].expires_at = expires_at
-            cache.entries[i].last_access = tick
+            cache.entries[i] = move entry
             return true
         }
     }
@@ -287,15 +286,7 @@ priv fn cache_put(mut cache: ResponseCache, move entry: CacheEntry, now_secs: u6
         }
         cache.evictions += 1
     }
-    let stored = CacheEntry {
-        key: entry.key,
-        content_type: entry.content_type,
-        body: entry.body,
-        status: entry.status,
-        expires_at: expires_at,
-        last_access: tick,
-    }
-    cache.entries.push(move stored)
+    cache.entries.push(move entry)
     true
 }
 
@@ -312,262 +303,79 @@ priv fn inject_cache_header(raw_headers: str, cache_status: str) -> str {
     out
 }
 
-priv struct UpstreamHttpHeaders {
-    status: u64,
-    content_type: str,
-    content_length: Option<u64>,
-    chunked: bool,
-    is_sse: bool,
+// Retain the wire prefix only until we can commit to caching or streaming.
+// A zero limit selects ordinary forwarding without buffering.
+priv struct CacheCandidate {
+    limit: u64 = 0,
+    body: Option<str> = .None,
+    content_type: str = "",
 }
 
-priv fn parse_upstream_http_headers(header_text: str) -> UpstreamHttpHeaders {
-    let status = 0u64
-    let content_type = "application/json"
-    let content_length: Option<u64> = .None
-    let chunked = false
-    let is_sse = false
-    let first = true
-    for line in header_text.split("\r\n") {
-        if first {
-            first = false
-            let bytes = std.bytes.of_str(line)
-            status = http_status(bytes.view_of(), bytes.len())
-            continue
-        }
-        let .Ok(field) = try line.split_once(":") else { continue }
-        let name = field.before.trim()
-        let value = field.after.trim()
-        if std.text.eq_ignore_ascii_case(name, "content-type") {
-            content_type = value.clone()
-            let lower = std.text.ascii_lower_str(value)
-            if lower.contains("text/event-stream") {
-                is_sse = true
-            }
-        } else if std.text.eq_ignore_ascii_case(name, "content-length") {
-            let parsed_len: Option<u64> = try std.num.parse_u64(value)
-            if parsed_len is .Some(n) {
-                content_length = .Some(n)
-            }
-        } else if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
-            let lower = std.text.ascii_lower_str(value)
-            if lower.contains("chunked") {
-                chunked = true
-            }
-        }
-    }
-    UpstreamHttpHeaders {
-        status: status,
-        content_type: content_type,
-        content_length: content_length,
-        chunked: chunked,
-        is_sse: is_sse,
-    }
-}
-
-priv fn decode_chunked_bytes(raw: [u8], max_bytes: u64) -> Option<std.bytes.Bytes> {
-    let out = std.bytes.Bytes.new()
-    let pos = 0u64
+priv fn fetch_upstream_bounded(
+    client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller,
+    move incoming: std.bytes.Bytes, mut candidate: CacheCandidate, mut capture: UsageCapture,
+) -> (UpstreamConn, AttemptResult)
+    needs { std.sys.Net, std.sys.Poll } {
+    let events = Vec.new<std.sys.PollEvent>()
+    let response = new_response_framer()
+    let line = std.bytes.Bytes.new()
+    let decoded = std.bytes.Bytes.new()
+    let start = 0u64
+    let body_start = 0u64
+    let done = false
     loop {
-        let crlf = std.bytes.find(raw, pos, raw.len(), "\r\n")
-        if crlf == raw.len() { return .None }
-        let .Some(size) = chunk_size(raw, pos, crlf) else { return .None }
-        pos = crlf + 2
-        if size == 0 {
-            return .Some(out)
-        }
-        if size > max_bytes || out.len() > max_bytes - size { return .None }
-        if pos + size + 2 > raw.len() { return .None }
-        out.push_bytes(raw[pos..pos + size])
-        if raw[pos + size] != '\r' || raw[pos + size + 1] != '\n' { return .None }
-        pos += size + 2
-    }
-}
-
-priv struct UpstreamFetch {
-    retryable: bool,
-    ok: bool,
-    status: u64,
-    content_type: str,
-    body: str,
-    raw_passthrough: Option<std.bytes.Bytes>,
-}
-
-priv fn fetch_upstream_bounded(target: (str, str), path: str, body: str, public_model: str, max_entry_bytes: u64) -> UpstreamFetch
-    needs { std.sys.Net } {
-    let upstream = target.0.clone()
-    let address = std.sys.SocketAddr.parse(upstream) catch {
-        std.Malformed { .. } => return UpstreamFetch {
-            retryable: true,
-            ok: false,
-            status: 502,
-            content_type: "application/json",
-            body: "",
-            raw_passthrough: .None,
-        }
-    }
-    let peer = std.sys.Net.connect(address, tcp_timeout()) catch {
-        std.sys.IoError { .. } => return UpstreamFetch {
-            retryable: true,
-            ok: false,
-            status: 502,
-            content_type: "application/json",
-            body: "",
-            raw_passthrough: .None,
-        }
-    }
-    defer std.sys.Net.close_quiet(move peer)
-
-    let outbound = rewrite_model_field(body, public_model, target.1)
-    let head = "POST $path HTTP/1.1\r\nHost: $upstream\r\nContent-Type: application/json\r\nContent-Length: ${outbound.len()}\r\nConnection: close\r\n\r\n"
-    std.sys.Net.send(peer, head) catch {
-        std.sys.IoError { .. } => return UpstreamFetch {
-            retryable: true,
-            ok: false,
-            status: 502,
-            content_type: "application/json",
-            body: "",
-            raw_passthrough: .None,
-        }
-    }
-    std.sys.Net.send(peer, outbound) catch {
-        std.sys.IoError { .. } => return UpstreamFetch {
-            retryable: true,
-            ok: false,
-            status: 502,
-            content_type: "application/json",
-            body: "",
-            raw_passthrough: .None,
-        }
-    }
-
-    let incoming = std.bytes.Bytes.new()
-    let header_end = loop {
-        let raw = incoming.view_of()
-        let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
-        if end != raw.len() { break end }
-        if raw.len() > MAX_LINE {
-            return UpstreamFetch {
-                retryable: false,
-                ok: false,
-                status: 502,
-                content_type: "application/json",
-                body: "",
-                raw_passthrough: .None,
+        if start < incoming.len() {
+            done = consume_decoded_body(mut response, mut line, mut decoded, incoming.view_range(start, incoming.len()))
+            start = incoming.len()
+            if !valid_buffered_framing(response) { return (conn, .Retry) }
+            if body_start == 0 && response.state != HEADERS {
+                let raw = incoming.view_of()
+                let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+                if end == raw.len() || end > MAX_LINE || response.status == 0 { return (conn, .Retry) }
+                body_start = end + 4
+            }
+            if body_start == 0 {
+                if incoming.len() > MAX_LINE { return (conn, .Retry) }
+            } else if done || response.status != 200 || response.is_sse ||
+                response.length > candidate.limit || incoming.len() - body_start > candidate.limit {
+                break
             }
         }
-        let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
-            std.sys.IoError { .. } => return UpstreamFetch {
-                retryable: true,
-                ok: false,
-                status: 502,
-                content_type: "application/json",
-                body: "",
-                raw_passthrough: .None,
-            }
-        }
-        if n == 0 {
-            return UpstreamFetch {
-                retryable: true,
-                ok: false,
-                status: 502,
-                content_type: "application/json",
-                body: "",
-                raw_passthrough: .None,
+        let ready = poll_peer_or_client(client, conn, mut poller, mut events)
+        if ready == 0 { continue }
+        if ready == 2 { return (conn, .Stop) }
+        let (next_conn, status) = upstream_recv(move conn, mut incoming)
+        conn = next_conn
+        match status {
+            .Blocked | .Data { .. } => continue,
+            .Error => return (conn, .Retry),
+            .Eof => {
+                if body_start == 0 || response.state != UNFRAMED { return (conn, .Retry) }
+                done = true
+                break
             }
         }
     }
 
-    let raw_hdr = incoming.view_of()
-    let header_text = std.text.from_utf8_slice(raw_hdr[0..header_end]) catch {
-        std.Malformed { .. } => return UpstreamFetch {
-            retryable: false,
-            ok: false,
-            status: 502,
-            content_type: "application/json",
-            body: "",
-            raw_passthrough: .None,
-        }
+    let headers = std.text.from_utf8_slice(incoming.view_range(0, body_start - 4)) catch {
+        std.Malformed { .. } => return (conn, .Retry)
     }
-    let parsed = parse_upstream_http_headers(header_text)
-    if parsed.status == 502 || parsed.status == 503 || parsed.status == 504 {
-        return UpstreamFetch {
-            retryable: true,
-            ok: false,
-            status: parsed.status,
-            content_type: parsed.content_type,
-            body: "",
-            raw_passthrough: .None,
+    if done && response.status == 200 && !response.is_sse && decoded.len() <= candidate.limit {
+        let text: Option<str> = try std.text.from_utf8_slice(decoded.view_of())
+        if text is .Some(body) {
+            candidate.content_type = request_header(headers, "content-type")
+            candidate.body = .Some(body)
+            capture.status = response.status
+            return (conn, .Done)
         }
     }
 
-    let body_start = header_end + 4
-    let read_limit = saturating_add_u64(max_entry_bytes, 65536)
-    if parsed.content_length is .Some(cl) {
-        while incoming.len() - body_start < cl && incoming.len() - body_start <= read_limit {
-            let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
-                std.sys.IoError { .. } => break
-            }
-            if n == 0 { break }
-        }
-    } else {
-        while incoming.len() - body_start <= read_limit {
-            let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
-                std.sys.IoError { .. } => break
-            }
-            if n == 0 { break }
-        }
-    }
-
-    let raw_all = incoming.view_of()
-    let raw_body_slice = raw_all[body_start..raw_all.len()]
-    let decoded_opt: Option<str> = if parsed.chunked {
-        if decode_chunked_bytes(raw_body_slice, max_entry_bytes) is .Some(decoded) {
-            try std.text.from_utf8_slice(decoded.view_of())
-        } else {
-            .None
-        }
-    } else if raw_body_slice.len() <= max_entry_bytes {
-        try std.text.from_utf8_slice(raw_body_slice)
-    } else {
-        .None
-    }
-
-    let .Some(decoded_body) = decoded_opt else {
-        let passthrough = std.bytes.Bytes.new()
-        passthrough.push_str(inject_cache_header(header_text, "MISS"))
-        passthrough.push_bytes(raw_body_slice)
-        return UpstreamFetch {
-            retryable: false,
-            ok: true,
-            status: parsed.status,
-            content_type: parsed.content_type,
-            body: "",
-            raw_passthrough: .Some(passthrough),
-        }
-    }
-
-    if parsed.is_sse || parsed.status != 200 {
-        let passthrough = std.bytes.Bytes.new()
-        passthrough.push_str(inject_cache_header(header_text, "MISS"))
-        passthrough.push_bytes(raw_body_slice)
-        return UpstreamFetch {
-            retryable: false,
-            ok: true,
-            status: parsed.status,
-            content_type: parsed.content_type,
-            body: decoded_body,
-            raw_passthrough: .Some(passthrough),
-        }
-    }
-
-    UpstreamFetch {
-        retryable: false,
-        ok: true,
-        status: parsed.status,
-        content_type: parsed.content_type,
-        body: decoded_body,
-        raw_passthrough: .None,
-    }
+    // Replay the prefix through the same HTTP framer as the remaining reads.
+    // Once the first byte is sent, this attempt must never fall back or emit a 502.
+    let initial = std.bytes.Bytes.new()
+    initial.push_str(inject_cache_header(headers, "MISS"))
+    initial.push_bytes(incoming.view_range(body_start, incoming.len()))
+    stream_response_passthrough(client, move conn, mut poller, initial, mut capture)
 }
 
 priv struct CacheForwardRequest {
@@ -591,7 +399,8 @@ priv fn targets_support_plain_cache(targets: Vec<ResolvedTarget>, path: str) -> 
     if path == "/v1/messages" { return false }
     for i in 0..targets.len() {
         let t = targets[i]
-        if t.tls || t.addr.starts_with("https://") || t.provider != "openai_compat" || !t.api_key.is_empty() || !t.base_path.is_empty() {
+        let .Some(ep) = resolve_target_endpoint(t) else { return false }
+        if ep.tls || !ep.base_path.is_empty() || t.provider != "openai_compat" || !t.api_key.is_empty() {
             return false
         }
     }
@@ -607,56 +416,43 @@ priv fn forward_with_cache(
 ) -> ForwardOutcome
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config })
-    if request.bypass || !targets_support_plain_cache(targets, request.path) || !cache_policy_allows(cfg, request.header_block, request.body) {
-        return forward(client, targets, request.body, request.model, request.path)
-    }
-    let .Some(key) = scoped_cache_key(request) else {
-        return forward(client, targets, request.body, request.model, request.path)
-    }
-    let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, key.clone(), now_secs) })
-    if hit is .Some(entry) {
-        let response = cached_http_response(entry.clone(), "HIT")
-        std.sys.Net.send(client, response) catch {
-            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: entry.status, usage: .None, failovers: 0, cache: .Hit }
-        }
-        return ForwardOutcome { forwarded: true, status: entry.status, usage: .None, failovers: 0, cache: .Hit }
-    }
-    let failovers = 0u64
-    for i in 0..targets.len() {
-        let fetched = fetch_upstream_bounded((targets[i].addr.clone(), targets[i].model.clone()), request.path, request.body, request.model, cfg.max_entry_bytes)
-        if fetched.retryable && i + 1 < targets.len() {
-            failovers += 1
-            continue
-        }
-        if !fetched.ok {
-            break
-        }
-        let usage = extract_usage(fetched.body)
-        if fetched.raw_passthrough is .Some(raw_bytes) {
-            std.sys.Net.send(client, raw_bytes.view_of()) catch {
-                std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: fetched.status, usage: usage, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
+    let key: Option<str> = if !request.bypass && cache_policy_allows(cfg, request.header_block, request.body) &&
+        targets_support_plain_cache(targets, request.path) { scoped_cache_key(request) } else { .None }
+    let candidate = CacheCandidate {}
+    if key is .Some(cache_key) {
+        let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, cache_key.clone(), now_secs) })
+        if hit is .Some(entry) {
+            let response = cached_http_response(entry, "HIT")
+            let sent = try std.sys.Net.send(client, response)
+            return ForwardOutcome {
+                forwarded: sent.is_ok(), status: entry.status, usage: .None, failovers: 0, cache: .Hit,
+                upstream: entry.upstream, upstream_model: entry.upstream_model, provider: entry.provider,
             }
-            return ForwardOutcome { forwarded: true, status: fetched.status, usage: usage, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
         }
-        let entry = CacheEntry {
-            key: key.clone(),
-            content_type: fetched.content_type.clone(),
-            body: fetched.body.clone(),
-            status: fetched.status,
-            expires_at: 0,
-            last_access: 0,
-        }
-        let _ = std.sync.Shared.with_mutex(cache, { mut c => cache_put(mut c, move entry.clone(), now_secs) })
-        let response = cached_http_response(entry, "MISS")
-        std.sys.Net.send(client, response) catch {
-            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: fetched.status, usage: usage, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
-        }
-        return ForwardOutcome { forwarded: true, status: fetched.status, usage: usage, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
+        candidate.limit = cfg.max_entry_bytes
     }
-    reply(client, "502 Bad Gateway") catch {
-        std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: 502, usage: .None, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
+    let result = forward(client, targets, request.body, request.model, request.path, mut candidate)
+    if result.attempts > 0 && result.failovers < targets.len() {
+        let target = targets[result.failovers]
+        result.upstream = target.name.clone()
+        result.upstream_model = target.model.clone()
+        result.provider = target.provider.clone()
     }
-    ForwardOutcome { forwarded: true, status: 502, usage: .None, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
+    let .Some(cache_key) = key else { return result }
+    result.cache = .Miss
+    let .Some(body) = candidate.body else { return result }
+    result.usage = extract_usage(body)
+    let entry = CacheEntry {
+        key: cache_key, content_type: candidate.content_type, body: body,
+        status: result.status, expires_at: 0, last_access: 0,
+        upstream: result.upstream.clone(), upstream_model: result.upstream_model.clone(), provider: result.provider.clone(),
+    }
+    let response = cached_http_response(entry, "MISS")
+    let _ = std.sync.Shared.with_mutex(cache, { mut c => cache_put(mut c, move entry, now_secs) })
+    std.sys.Net.send(client, response) catch {
+        std.sys.IoError { .. } => { result.forwarded = false }
+    }
+    result
 }
 
 test "canonical JSON produces identical cache keys across key order and whitespace" {
@@ -817,6 +613,17 @@ test "cached HTTP response includes exact framing and X-Bloodfrost-Cache header"
     assert miss.contains("X-Bloodfrost-Cache: MISS\r\n")
 }
 
+priv fn decode_chunked_bytes(raw: [u8], max_bytes: u64) -> Option<std.bytes.Bytes> {
+    let response = new_response_framer()
+    response.chunked = true
+    finish_headers(mut response)
+    let line = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let done = consume_decoded_body(mut response, mut line, mut body, raw)
+    if !done || body.len() > max_bytes { return .None }
+    .Some(body)
+}
+
 test "chunked body decoder reconstructs payload and rejects oversized chunks" {
     let chunked = std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
     let .Some(decoded) = decode_chunked_bytes(chunked.view_of(), 64) else {
@@ -825,4 +632,32 @@ test "chunked body decoder reconstructs payload and rejects oversized chunks" {
     }
     assert std.text.from_utf8_slice(decoded.view_of())? == "hello world"
     assert decode_chunked_bytes(chunked.view_of(), 8).is_none()
+}
+
+test "chunked decoding requires a complete trailer section" {
+    let short = std.bytes.of_str("2\r\n{}\r\n0\r\n")
+    assert decode_chunked_bytes(short.view_of(), 2).is_none()
+    let trailer = std.bytes.of_str("2\r\n{}\r\n0\r\nX-End: yes\r\n")
+    assert decode_chunked_bytes(trailer.view_of(), 2).is_none()
+    let full = std.bytes.of_str("2\r\n{}\r\n0\r\nX-End: yes\r\n\r\n")
+    assert decode_chunked_bytes(full.view_of(), 2).is_some()
+}
+
+test "plain cache eligibility checks the resolved URL path and transport" {
+    let t = ResolvedTarget {
+        name: "test", addr: "http://localhost:8000", provider: "openai_compat",
+        model: "model", api_key: "", api_key_env: "", tls: false, base_path: "",
+        anthropic_version: "", api_version: "",
+    }
+    let path = "/v1/chat/completions"
+    assert targets_support_plain_cache([t.clone()], path)
+    t.addr = "localhost:8000"
+    assert targets_support_plain_cache([t.clone()], path)
+    t.addr = "http://localhost:8000/prefix"
+    assert !targets_support_plain_cache([t.clone()], path)
+    t.addr = "https://localhost"
+    assert !targets_support_plain_cache([t.clone()], path)
+    t.addr = "localhost:8000"
+    t.api_key = "configured"
+    assert !targets_support_plain_cache([t.clone()], path)
 }

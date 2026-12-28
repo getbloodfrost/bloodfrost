@@ -371,7 +371,7 @@ priv fn mcp_rpc_error(body: str) -> bool {
 }
 
 priv fn mcp_exchange(server: McpServerDef, body: str, mut trace: McpTelemetry) -> Option<str>
-    needs { std.sys.Net } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let status = 502u64
     trace.attempts += 1
     let response = mcp_http_post(server.addr, mcp_effective_path(server), body, mut status)
@@ -388,17 +388,21 @@ priv fn mcp_exchange(server: McpServerDef, body: str, mut trace: McpTelemetry) -
     response
 }
 
+priv fn mcp_endpoint(addr: str) -> Option<ParsedEndpoint> {
+    let .Some(ep) = parse_endpoint(addr, false) else { return .None }
+    if ep.tls || !ep.base_path.is_empty() { return .None }
+    .Some(ep)
+}
+
 priv fn mcp_http_post(addr: str, path: str, body: str, mut status: u64) -> Option<str>
-    needs { std.sys.Net } {
-    let address = std.sys.SocketAddr.parse(addr) catch {
-        std.Malformed { .. } => return .None
-    }
-    let peer = std.sys.Net.connect(address, tcp_timeout()) catch {
-        std.sys.IoError { .. } => return .None
-    }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let .Some(ep) = mcp_endpoint(addr) else { return .None }
+    let timer = std.time.Timer.start()
+    let .Some(peer) = connect_tcp(resolve_socket_addrs(ep.host, ep.port), timer, UPSTREAM_CONNECT_TIMEOUT_MS) else { return .None }
     defer std.sys.Net.close_quiet(move peer)
 
-    let head = "POST $path HTTP/1.1\r\nHost: $addr\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let host = endpoint_host_header(ep)
+    let head = "POST $path HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
     std.sys.Net.send(peer, head) catch {
         std.sys.IoError { .. } => return .None
     }
@@ -406,58 +410,38 @@ priv fn mcp_http_post(addr: str, path: str, body: str, mut status: u64) -> Optio
         std.sys.IoError { .. } => return .None
     }
 
+    let response = new_response_framer()
+    let line = std.bytes.Bytes.new()
     let incoming = std.bytes.Bytes.new()
-    let header_end = loop {
-        let raw = incoming.view_of()
-        let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
-        if end != raw.len() { break end }
-        if raw.len() > MAX_LINE { return .None }
+    let decoded = std.bytes.Bytes.new()
+    let received = 0u64
+    loop {
         let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
             std.sys.IoError { .. } => return .None
         }
-        if n == 0 { return .None }
+        if n == 0 {
+            if response.state != UNFRAMED { return .None }
+            break
+        }
+        received += n
+        let done = consume_decoded_body(mut response, mut line, mut decoded, incoming.view_of())
+        incoming.clear()
+        if !valid_buffered_framing(response) || decoded.len() > MCP_MAX_RESPONSE_BYTES ||
+            response.length > MCP_MAX_RESPONSE_BYTES || received > MCP_MAX_RESPONSE_BYTES + MAX_LINE { return .None }
+        if response.state == HEADERS {
+            if received > MAX_LINE { return .None }
+            continue
+        }
+        if response.status < 200 || response.status >= 300 {
+            if response.status > 0 { status = response.status }
+            return .None
+        }
+        if done { break }
     }
-
-    let raw_hdr = incoming.view_of()
-    let header_text = std.text.from_utf8_slice(raw_hdr[0..header_end]) catch {
+    let text = std.text.from_utf8_slice(decoded.view_of()) catch {
         std.Malformed { .. } => return .None
     }
-    let parsed = parse_upstream_http_headers(header_text)
-    if parsed.status > 0 { status = parsed.status }
-    if parsed.status < 200 || parsed.status >= 300 { return .None }
-
-    let body_start = header_end + 4
-    let read_limit = saturating_add_u64(MCP_MAX_RESPONSE_BYTES, 65536)
-    if parsed.content_length is .Some(cl) {
-        if cl > MCP_MAX_RESPONSE_BYTES { return .None }
-        while incoming.len() - body_start < cl {
-            let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
-                std.sys.IoError { .. } => return .None
-            }
-            if n == 0 { break }
-        }
-    } else {
-        while incoming.len() - body_start <= read_limit {
-            let n = std.sys.Net.recv_upto(peer, mut incoming, 4096) catch {
-                std.sys.IoError { .. } => break
-            }
-            if n == 0 { break }
-        }
-    }
-
-    let raw_all = incoming.view_of()
-    let raw_body = raw_all[body_start..raw_all.len()]
-    if parsed.chunked {
-        let .Some(decoded) = decode_chunked_bytes(raw_body, MCP_MAX_RESPONSE_BYTES) else { return .None }
-        let text = std.text.from_utf8_slice(decoded.view_of()) catch {
-            std.Malformed { .. } => return .None
-        }
-        return .Some(text)
-    }
-    if raw_body.len() > MCP_MAX_RESPONSE_BYTES { return .None }
-    let text = std.text.from_utf8_slice(raw_body) catch {
-        std.Malformed { .. } => return .None
-    }
+    status = response.status
     .Some(text)
 }
 
@@ -468,7 +452,7 @@ priv fn mcp_authenticate(dir: str, header_block: str) -> (u64, u64, McpTeamConte
 }
 
 priv fn mcp_dispatch(servers: Vec<McpServerDef>, ctx: McpTeamContext, body: str, mut trace: McpTelemetry) -> (str, str)
-    needs { std.sys.Net } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let parsed = parse_jsonrpc_request(body)
     if parsed is .Err { id_raw, code, message } {
         return ("invalid", json_response("200 OK", jsonrpc_error_body(id_raw, code, message)))
@@ -521,7 +505,7 @@ priv fn mcp_dispatch(servers: Vec<McpServerDef>, ctx: McpTeamContext, body: str,
 }
 
 priv fn handle_mcp_stateless(cfg: GatewayConfig, body: str) -> str
-    needs { std.sys.Net } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let ctx = McpTeamContext {
         team_id: 0,
         team_name: "",
@@ -550,7 +534,7 @@ priv fn mcp_admission(servers: Vec<McpServerDef>, body: str) -> AdmissionRequest
 }
 
 priv fn handle_mcp_stateful(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, cfg: GatewayConfig, header: str, body: str) -> str
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns } {
     let request = mcp_admission(cfg.file_config.mcp_servers, body)
     let access = hot_admit(store, cfg.state_dir, header, request)
     if access.status != 200 { return admission_error(access) }
@@ -871,4 +855,15 @@ test "MCP virtual-key auth validates key, team scoping, and budgets against stor
             assert !mcp_server_allowed_for_team(fs, ctx)
         })?
     }
+}
+
+test "MCP endpoints accept HTTP and DNS but reject TLS and embedded paths" {
+    let file = FileGatewayConfig { mcp_servers: [McpServerDef { name: "docs", addr: "http://127.0.0.1:9101" }] }
+    assert validate_file_config(file)
+    file.mcp_servers[0].addr = "localhost:9101"
+    assert validate_file_config(file)
+    file.mcp_servers[0].addr = "https://localhost:9101"
+    assert !validate_file_config(file)
+    file.mcp_servers[0].addr = "http://localhost:9101/path"
+    assert !validate_file_config(file)
 }

@@ -133,6 +133,7 @@ def read_upstream_request(
         expect(lk not in hdrs, f"duplicate header {lk!r}")
         hdrs[lk] = v.strip()
     cl = int(hdrs[b"content-length"])
+    expect(hdrs.get(b"host") == expected_host, f"wrong upstream Host: {hdrs.get(b'host')!r}")
     if verify_sanitized:
         expected = {
             b"host": expected_host,
@@ -802,6 +803,8 @@ def test_console_v2(binary: Path) -> None:
             expect(logs["total_matched"] == logs["total_retained"] == 4 and logs["has_more"], "bad log totals")
             hit, streamed = logs["logs"]
             expect(hit["cache_status"] == "hit" and hit["attempts"] == 0, "incorrect cache attribution")
+            expect((hit["upstream"], hit["upstream_model"], hit["provider"]) == ("local", "resolved", "openai_compat"),
+                   "cache hit lost original target after failover")
             expect(streamed["endpoint"] == path and streamed["stream"] and streamed["usage_known"], "bad SSE metadata")
             expect((streamed["prompt_tokens"], streamed["completion_tokens"], streamed["total_tokens"]) == (18, 42, 60),
                    "streamed tokens not logged")
@@ -1195,7 +1198,154 @@ def test_retention(binary: Path) -> None:
             assert http_json(port, "GET", series, headers=ah)[2]["retention_limit"] == 8
 
 
+@contextlib.contextmanager
+def cache_gateway(binary: Path, host: str = "127.0.0.1", *, mcp_server=False):
+    with tempfile.TemporaryDirectory() as td, socket.socket() as up:
+        up.bind(LOCALHOST)
+        up.listen(8)
+        up.settimeout(TIMEOUT)
+        addr = f"{host}:{up.getsockname()[1]}"
+        cfg = Path(td) / "gateway.json"
+        cfg.write_text(json.dumps({
+            "cache_max_entries": 5, "cache_default_enabled": True,
+            "upstreams": [{"name": "local", "addr": addr}],
+            "routes": [{"model": "chat", "targets": [{"upstream": "local", "model": "resolved"}]}],
+            "mcp_servers": [{"name": "docs", "addr": addr}] if mcp_server else [],
+        }))
+        with start_gateway(binary, ["--config", str(cfg)]) as (port, _):
+            @contextlib.contextmanager
+            def exchange(mcp=False):
+                path = "/mcp" if mcp else "/v1/chat/completions"
+                payload = ({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "docs__search", "arguments": {}}}
+                           if mcp else {"model": "chat", "temperature": 0})
+                body = json.dumps(payload).encode()
+                with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as caller:
+                    caller.sendall(f"POST {path} HTTP/1.1\r\nHost: local\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                    if up not in select.select([up, caller], [], [], TIMEOUT)[0]:
+                        raise AssertionError(f"{path} skipped upstream: {recv_all(caller)[:180]!r}")
+                    with up.accept()[0] as peer:
+                        peer.settimeout(TIMEOUT)
+                        host_header = addr.removeprefix("http://").encode()
+                        request = read_upstream_request(peer, f"POST {path} HTTP/1.1".encode(), host_header, not mcp)
+                        if not mcp:
+                            expect(json.loads(request)["model"] == "resolved", "model was not rewritten")
+                        yield caller, peer
+
+            yield port, exchange
+
+
+def test_cache_large(binary: Path) -> None:
+    suffix = b'","usage":{"total_tokens":13}}'
+    prefix = b'{"content":"'
+    body = prefix + b"x" * (2**21 - len(prefix) - len(suffix)) + suffix
+    with cache_gateway(binary) as (port, exchange):
+        for framing in ("length", "chunked", "close"):
+            with exchange() as (caller, peer):
+                head = b"HTTP/1.1 200 OK\r\n"
+                wire = body
+                if framing == "length":
+                    head += f"Content-Length: {len(body)}\r\n".encode()
+                elif framing == "chunked":
+                    head += b"Transfer-Encoding: chunked\r\n"
+                    wire = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+                else:
+                    head += b"Connection: close\r\n"
+                # Drain concurrently even when TCP buffers are smaller than the payload.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    response = pool.submit(recv_all, caller, 3 * 2**20)
+                    peer.sendall(head + b"\r\n" + wire)
+                    if framing == "close":
+                        peer.shutdown(socket.SHUT_WR)
+                    status, headers, received = parse_http(response.result())
+                expect(status == 200 and headers.get("x-bloodfrost-cache") == "MISS", "expected large miss")
+                expect(received == wire, f"{framing}: got {len(received)} of {len(wire)} bytes")
+                if framing == "length":
+                    expect(int(headers["content-length"]) == len(received), "wrong large Content-Length")
+                    expect(json.loads(received)["usage"]["total_tokens"] == 13, "invalid response JSON")
+                if framing == "chunked":
+                    expect(headers["transfer-encoding"] == "chunked", "missing chunked header")
+        expect(b"bloodfrost_tokens_total 39\n" in http_raw(port, "GET", "/metrics")[2], "lost large response usage")
+        with exchange() as (caller, peer):
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            expect(parse_http(recv_all(caller))[1]["x-bloodfrost-cache"] == "MISS", "large response cached")
+
+
+def test_cache_incomplete(binary: Path, framing: bytes) -> None:
+    with cache_gateway(binary) as (_, exchange):
+        for _ in range(2):
+            with exchange() as (caller, peer):
+                peer.sendall(b"HTTP/1.1 200 OK\r\n" + framing)
+                peer.shutdown(socket.SHUT_WR)
+                status, _, body = parse_http(recv_all(caller))
+                expect(status == 502, f"incomplete response returned {status} {body!r}")
+
+
+def test_cache_boundaries(binary: Path) -> None:
+    with cache_gateway(binary) as (port, exchange):
+        for header in (b"Connection: close", b"Content-Length: 1000", b"Transfer-Encoding: chunked"):
+            with exchange() as (caller, peer):
+                partial = b"2\r\n{}\r\n" if header.startswith(b"Transfer") else b"{}"
+                peer.sendall(b"HTTP/1.1 200 OK\r\n" + header + b"\r\n\r\n" + partial)
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                peer.close()
+                expect(parse_http(recv_all(caller))[0] == 502, f"accepted reset during {header!r}")
+        with exchange() as (caller, peer):
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra")
+            status, headers, body = parse_http(recv_all(caller))
+            expect(status == 200 and headers["content-length"] == "2" and body == b"{}", "read beyond declared length")
+        _, headers, body = http_raw(port, "POST", "/v1/chat/completions", {"model": "chat", "temperature": 0})
+        expect(headers["x-bloodfrost-cache"] == "HIT" and body == b"{}", "cached bytes outside declared body")
+
+
+def test_cache_streaming(binary: Path) -> None:
+    with cache_gateway(binary) as (_, exchange):
+        for head in (SSE_HEAD, b"HTTP/1.1 503 Busy\r\nConnection: close\r\n\r\n"):
+            with exchange() as (caller, peer):
+                peer.sendall(head + SSE_CHUNK_1)
+                status, headers, body = parse_http(recv_until(caller, b"\n\n"))
+                expect(status == int(head.split()[1]) and headers.get("x-bloodfrost-cache") == "MISS", "bad streaming status")
+                expect(body == SSE_CHUNK_1, "missing first bytes")
+                peer.sendall(SSE_CHUNK_2)
+                peer.shutdown(socket.SHUT_WR)
+                expect(recv_all(caller) == SSE_CHUNK_2, "lost streaming tail")
+
+
+def test_cache_address(binary: Path, host: str) -> None:
+    with cache_gateway(binary, host) as (port, exchange):
+        with exchange() as (caller, peer):
+            peer.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+            status, headers, body = parse_http(recv_all(caller))
+            expect(status == 200 and headers["x-bloodfrost-cache"] == "MISS" and body == b"{}", "bad miss")
+        status, headers, body = http_raw(port, "POST", "/v1/chat/completions", {"model": "chat", "temperature": 0})
+        expect(status == 200 and headers["x-bloodfrost-cache"] == "HIT" and body == b"{}", "bad hit")
+
+
+def test_mcp_address(binary: Path, host: str, truncated=False) -> None:
+    with cache_gateway(binary, host, mcp_server=True) as (_, exchange), exchange(mcp=True) as (caller, peer):
+        body = b'{"jsonrpc":"2.0","id":1,"result":{"content":[]}}'
+        length = 1000 if truncated else len(body)
+        peer.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode() + body)
+        peer.shutdown(socket.SHUT_WR)
+        result = json.loads(parse_http(recv_all(caller))[2])
+        if truncated:
+            expect(result.get("error", {}).get("code") == -32603, f"accepted short MCP result: {result}")
+        else:
+            expect(result.get("result") == {"content": []}, f"bad MCP response: {result}")
+
+
 TESTS = (
+    ("cache_large", test_cache_large),
+    ("cache_short", lambda b: test_cache_incomplete(b, b'Content-Length: 1000\r\n\r\n{"ok":true}')),
+    ("cache_short_chunked", lambda b: test_cache_incomplete(b, b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n")),
+    ("cache_missing_zero", lambda b: test_cache_incomplete(b, b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n")),
+    ("cache_boundaries", test_cache_boundaries),
+    ("cache_streaming", test_cache_streaming),
+    ("cache_http", lambda b: test_cache_address(b, "http://127.0.0.1")),
+    ("cache_dns", lambda b: test_cache_address(b, "localhost")),
+    ("mcp_http", lambda b: test_mcp_address(b, "http://127.0.0.1")),
+    ("mcp_dns", lambda b: test_mcp_address(b, "localhost")),
+    ("mcp_short", lambda b: test_mcp_address(b, "127.0.0.1", truncated=True)),
     ("hardening", test_hardening),
     ("hot_store", test_hot_store),
     ("drain_and_recovery", test_drain_and_recovery),

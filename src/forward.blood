@@ -70,11 +70,32 @@ priv fn push_usage_byte(mut capture: UsageCapture, c: u8) {
     }
 }
 
+// A long single-line completion may start before the retained tail. Parse
+// the final usage member with the JSON parser, including the enclosing end
+// brace. Locate it as bytes because the tail may begin inside a UTF-8 rune.
+priv fn trailing_usage(bytes: [u8]) -> Option<TokenUsage> {
+    let pos = 0u64
+    let last = bytes.len()
+    while pos < bytes.len() {
+        let found = std.bytes.find(bytes, pos, bytes.len(), "\"usage\"")
+        if found == bytes.len() { break }
+        last = found
+        pos = found + 7
+    }
+    if last == bytes.len() { return .None }
+    let suffix = std.text.from_utf8_slice(bytes[last..bytes.len()]) catch {
+        std.Malformed { .. } => return .None
+    }
+    usage_from_json("{$suffix")
+}
+
 priv fn finish_usage_capture(mut capture: UsageCapture) {
     if !capture.line_overflow && usage_from_bytes(capture.line.view_of(), capture.latest) is .Some(usage) {
         capture.latest = .Some(usage)
     } else if capture.latest.is_none() && usage_from_bytes(capture.tail.view_of(), .None) is .Some(usage) {
         capture.latest = .Some(usage)
+    } else if capture.latest.is_none() && capture.tail.len() >= USAGE_TAIL {
+        capture.latest = trailing_usage(capture.tail.view_of())
     }
 }
 
@@ -304,6 +325,7 @@ priv fn parse_header(mut response: Response, bytes: [u8], end: u64) {
 
 priv fn append_line(mut response: Response, mut line: std.bytes.Bytes, c: u8) -> bool {
     if line.len() >= MAX_LINE {
+        response.invalid = true
         response.state = UNFRAMED
         line.clear()
         return false
@@ -364,6 +386,13 @@ priv fn consume(mut response: Response, mut line: std.bytes.Bytes, mut capture: 
         if response.state == DONE { return (i + 1, true) }
     }
     (data.len(), false)
+}
+
+// Only a genuinely close-delimited response may complete on clean EOF.
+// The passthrough framer also enters UNFRAMED for malformed chunk syntax.
+priv fn valid_buffered_framing(response: Response) -> bool {
+    !response.invalid && !(response.has_te && (!response.chunked || response.has_length)) &&
+        !(response.state == UNFRAMED && (response.chunked || response.first_line))
 }
 
 priv fn consume_decoded_body(mut response: Response, mut line: std.bytes.Bytes, mut out_body: std.bytes.Bytes, data: [u8]) -> bool {
@@ -470,8 +499,10 @@ priv enum TranslateMode {
 @derive(Copy)
 priv enum CacheStatus { Hit, Miss, Bypass }
 
-@derive(Copy)
 priv struct ForwardOutcome {
+    upstream: str = "",
+    upstream_model: str = "",
+    provider: str = "",
     cache: CacheStatus = .Bypass,
     attempts: u64 = 0,
     forwarded: bool,
@@ -592,7 +623,10 @@ priv fn stream_response_passthrough(client: std.os.Fd, move conn: UpstreamConn, 
         conn = next_conn
         match status {
             .Blocked => continue,
-            .Eof => return (conn, .Done),
+            .Eof => {
+                if response.state != UNFRAMED || !valid_buffered_framing(response) { return (conn, .Stop) }
+                return (conn, .Done)
+            }
             .Error => return (conn, .Stop),
             .Data { .. } => {
                 let bytes = incoming.view_range(start, incoming.len())
@@ -745,7 +779,11 @@ priv fn prepare_outbound_body(mode: TranslateMode, body: str, public_model: str,
     }
 }
 
-priv fn forward_target(client: std.os.Fd, mut poller: std.sys.Poller, target: ResolvedTarget, body: str, public_model: str, client_path: str, has_fallback: bool, mut capture: UsageCapture) -> AttemptResult
+priv fn forward_target(
+    client: std.os.Fd, mut poller: std.sys.Poller, target: ResolvedTarget,
+    body: str, public_model: str, client_path: str, has_fallback: bool,
+    mut capture: UsageCapture, mut candidate: CacheCandidate,
+) -> AttemptResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let .Some(ep) = resolve_target_endpoint(target) else { return .Retry }
     let (mode, effective_client_path) = select_translate_mode(client_path, target.provider)
@@ -804,25 +842,29 @@ priv fn forward_target(client: std.os.Fd, mut poller: std.sys.Poller, target: Re
     }
 
     let wants_stream = request_wants_stream(body)
-    let (done_conn, result) = match mode {
-        .Passthrough => stream_response_passthrough(client, move active_conn, mut poller, initial, mut capture),
-        .AnthropicToOpenAi | .OpenAiToAnthropic => stream_response_translated(
-            client,
-            move active_conn,
-            mut poller,
-            initial,
-            mode,
-            public_model,
-            wants_stream,
-            mut capture,
-        ),
+    let (done_conn, result) = if candidate.limit > 0 {
+        fetch_upstream_bounded(client, move active_conn, mut poller, move initial, mut candidate, mut capture)
+    } else {
+        match mode {
+            .Passthrough => stream_response_passthrough(client, move active_conn, mut poller, initial, mut capture),
+            .AnthropicToOpenAi | .OpenAiToAnthropic => stream_response_translated(
+                client,
+                move active_conn,
+                mut poller,
+                initial,
+                mode,
+                public_model,
+                wants_stream,
+                mut capture,
+            ),
+        }
     }
     upstream_poll_deregister(done_conn, mut poller)
     upstream_close(move done_conn)
     result
 }
 
-priv fn forward(client: std.os.Fd, targets: Vec<ResolvedTarget>, body: str, public_model: str, path: str) -> ForwardOutcome
+priv fn forward(client: std.os.Fd, targets: Vec<ResolvedTarget>, body: str, public_model: str, path: str, mut candidate: CacheCandidate) -> ForwardOutcome
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let capture = new_usage_capture()
     let failovers = 0u64
@@ -841,7 +883,7 @@ priv fn forward(client: std.os.Fd, targets: Vec<ResolvedTarget>, body: str, publ
         }
         for i in 0..targets.len() {
             let has_fallback = i + 1 < targets.len()
-            let result = forward_target(client, mut poller, targets[i], body, public_model, path, has_fallback, mut capture)
+            let result = forward_target(client, mut poller, targets[i], body, public_model, path, has_fallback, mut capture, mut candidate)
             if result is .Done {
                 return ForwardOutcome { forwarded: true, status: capture.status, usage: capture.latest, failovers: failovers, attempts: failovers + 1 }
             }
@@ -939,4 +981,38 @@ test "usage capture reads the final vLLM chunk after null usage chunks" {
     assert usage.prompt_tokens == 18
     assert usage.completion_tokens == 42
     assert usage.total_tokens == 60
+}
+
+test "oversized JSON captures trailing usage without retaining the completion" {
+    let capture = new_usage_capture()
+    let prefix = std.bytes.of_str("{\"content\":\"")
+    for c in prefix.view_of() { push_usage_byte(mut capture, c) }
+    for _ in 0..MAX_USAGE_LINE + 1 { push_usage_byte(mut capture, 'x') }
+    let suffix = std.bytes.of_str("\", \"usage\" : {\"prompt_tokens\":8,\"completion_tokens\":5}}")
+    for c in suffix.view_of() { push_usage_byte(mut capture, c) }
+    finish_usage_capture(mut capture)
+    assert capture.tail.len() <= USAGE_TAIL * 2
+    assert (capture.latest ?? TokenUsage {}).total_tokens == 13
+}
+
+test "buffered responses stop at the declared length and reject malformed framing" {
+    let line = std.bytes.Bytes.new()
+    let decoded = std.bytes.Bytes.new()
+    let response = new_response_framer()
+    let first = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n12")
+    assert !consume_decoded_body(mut response, mut line, mut decoded, first.view_of())
+    assert response.state == LENGTH && response.remaining == 2
+    let last = std.bytes.of_str("34extra")
+    assert consume_decoded_body(mut response, mut line, mut decoded, last.view_of())
+    assert std.text.from_utf8_slice(decoded.view_of())? == "1234"
+    for wire in [
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}!\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 2\r\n\r\n{}",
+    ] {
+        response = new_response_framer()
+        let bytes = std.bytes.of_str(wire)
+        let _ = consume_decoded_body(mut response, mut line, mut decoded, bytes.view_of())
+        assert !valid_buffered_framing(response)
+    }
 }
