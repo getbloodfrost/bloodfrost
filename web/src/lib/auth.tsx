@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
-import { ApiError, api, errorMessage, advanceSession, setUnauthorizedHandler } from "./api";
+import { ApiError, api, errorMessage, advanceSession, isAborted, setUnauthorizedHandler } from "./api";
 import { queryKeys, useAuthStatus } from "./queries";
 import { readLocal, writeLocal } from "./utils";
 import type { AuthStatus, User } from "../types";
@@ -146,7 +146,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (active && current === bootRequest.current) setUser(me);
       } catch (err) {
         // An outage must not sign anyone out. The 401 path already reset the session.
-        if (active && !(err instanceof ApiError && err.status === 401)) setBootError(errorMessage(err));
+        // It also aborts requests in flight, which is not an outage either.
+        if (active && !isAborted(err) && !(err instanceof ApiError && err.status === 401)) setBootError(errorMessage(err));
       } finally {
         if (active) setBooting(false);
       }
