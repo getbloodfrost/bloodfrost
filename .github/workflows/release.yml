@@ -234,7 +234,7 @@ jobs:
           - target: linux-arm64
             runner: blacksmith-4vcpu-ubuntu-2404-arm
           - target: macos-arm64
-            runner: macos-15
+            runner: blacksmith-6vcpu-macos-15
     env:
       TERM: dumb
       BLOOD_OFFLINE: '1'
@@ -263,6 +263,7 @@ jobs:
         uses: ./.github/actions/setup-blood
         with:
           version: '0.0.25'
+          cache-mode: release
 
       - name: Fetch locked Blood packages
         working-directory: src

@@ -6,6 +6,12 @@ inputs:
     description: Exact Blood compiler version to install
     required: false
     default: '0.0.25'
+  cache-mode:
+    description: >-
+      Build mode used to key the Blood object cache (for example release or asan).
+      Leave empty to skip caching Blood packages and objects.
+    required: false
+    default: ''
 
 outputs:
   version:
@@ -80,6 +86,22 @@ runs:
           sudo apt-get install -y -qq --no-install-recommends clang
           clang --version | head -n 1
         fi
+
+    - name: Cache locked Blood packages
+      if: inputs.cache-mode != ''
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/blood/v1/pkgs
+        key: blood-pkgs-v${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/package.lock') }}
+
+    - name: Cache compiled Blood objects
+      if: inputs.cache-mode != ''
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/blood/objs
+        key: blood-objs-v${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-mode }}-${{ hashFiles('src/package.lock') }}-${{ github.sha }}
+        restore-keys: |
+          blood-objs-v${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-mode }}-${{ hashFiles('src/package.lock') }}-
 
     - name: Cache verified Blood toolchain archive
       id: cache-archive

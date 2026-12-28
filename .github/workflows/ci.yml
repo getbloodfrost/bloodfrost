@@ -130,15 +130,14 @@ jobs:
           print("OK: LICENSE matches canonical Apache-2.0 markers")
           PY
 
-  blood-gate:
-    name: Blood 0.0.25 Static, Sanitizers & Build
+  blood-static-and-tsan:
+    name: Blood 0.0.25 Static & TSan
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     env:
       TERM: dumb
       BLOOD_OFFLINE: '1'
       BLOOD_NO_VERDICT_CACHE: '1'
-      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
     steps:
       - uses: actions/checkout@v4
 
@@ -146,6 +145,7 @@ jobs:
         uses: ./.github/actions/setup-blood
         with:
           version: '0.0.25'
+          cache-mode: static
 
       - name: Fetch locked Blood packages
         working-directory: src
@@ -182,38 +182,41 @@ jobs:
               sys.exit(f"ERROR: blood lint --dead reported {dead_count} unreachable definitions")
           PY
 
-      - name: Run unit tests (dev, release, ASan, TSan)
+      - name: Run unit tests (dev, TSan)
         working-directory: src
         run: |
           set -euo pipefail
-          run_suite() {
-            local label="$1"
-            shift
-            echo "=== blood test (${label}) ==="
-            blood --json test "$@" > "${RUNNER_TEMP}/tests-${label}.json"
-            python3 - "$label" "${RUNNER_TEMP}/tests-${label}.json" <<'PY'
-          import json, pathlib, sys
-          label, path = sys.argv[1], pathlib.Path(sys.argv[2])
-          data = json.loads(path.read_text(encoding="utf-8"))
-          summary = {k: data.get(k) for k in ("ok", "executed", "skipped", "refused")}
-          print(f"{label}: {json.dumps(summary)}")
-          if not (
-              data.get("ok") is True
-              and data.get("skipped") == 0
-              and data.get("refused") == 0
-              and int(data.get("executed", 0)) >= 50
-          ):
-              for choice in data.get("choices", []):
-                  obs = choice.get("observation", {})
-                  if obs.get("stop") != "Complete":
-                      print(f"FAIL [{label}] {choice.get('name')}: {obs.get('detail')}", file=sys.stderr)
-              sys.exit(f"ERROR: blood test ({label}) failed")
-          PY
-          }
-          run_suite dev
-          run_suite release --release
-          run_suite asan --asan
-          run_suite tsan --tsan
+          python3 ../.github/scripts/blood_test.py dev
+          python3 ../.github/scripts/blood_test.py tsan --tsan
+
+  blood-release:
+    name: Blood 0.0.25 Release Build
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    env:
+      TERM: dumb
+      BLOOD_OFFLINE: '1'
+      BLOOD_NO_VERDICT_CACHE: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Blood 0.0.25
+        uses: ./.github/actions/setup-blood
+        with:
+          version: '0.0.25'
+          cache-mode: release
+
+      - name: Fetch locked Blood packages
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [[ -f package.lock ]]; then
+            env -u BLOOD_OFFLINE blood pkg fetch
+          fi
+
+      - name: Run unit tests (release)
+        working-directory: src
+        run: python3 ../.github/scripts/blood_test.py release --release
 
       - name: Compile release binary and run integration suite
         run: |
@@ -221,6 +224,36 @@ jobs:
           (cd src && BLOOD_CPU=generic blood build --release -o "${RUNNER_TEMP}/bloodfrost")
           ls -lh "${RUNNER_TEMP}/bloodfrost"
           python3 scripts/integration_test.py --binary "${RUNNER_TEMP}/bloodfrost"
+
+  blood-asan:
+    name: Blood 0.0.25 ASan
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    env:
+      TERM: dumb
+      BLOOD_OFFLINE: '1'
+      BLOOD_NO_VERDICT_CACHE: '1'
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Blood 0.0.25
+        uses: ./.github/actions/setup-blood
+        with:
+          version: '0.0.25'
+          cache-mode: asan
+
+      - name: Fetch locked Blood packages
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [[ -f package.lock ]]; then
+            env -u BLOOD_OFFLINE blood pkg fetch
+          fi
+
+      - name: Run unit tests (ASan)
+        working-directory: src
+        run: python3 ../.github/scripts/blood_test.py asan --asan
 
       - name: Compile ASan binary and run integration suite
         run: |
