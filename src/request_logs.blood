@@ -259,6 +259,17 @@ priv fn write_lines(fd: std.os.Fd, path: str, data: str)
     std.sys.Fs.sync(fd, .Stable)?
 }
 
+priv fn record_published_journal(mut h: History, path: str)
+    needs { std.sys.Fs } {
+    h.rewrite = false
+    // The journal may be unlinked while fsync completes (notably on APFS);
+    // clear the stamp so the next flush refreshes instead of resurrecting logs.
+    h.stamp = match (try std.sys.Fs.stat(path)) {
+        .Ok(stamp) => .Some(stamp),
+        .Err(_) => .None,
+    }
+}
+
 priv fn publish_history(dir: str, mut h: History, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, limit: u64)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = journal_path(dir)
@@ -278,8 +289,7 @@ priv fn publish_history(dir: str, mut h: History, store: view std.sync.Shared<st
     } else if n > 0 {
         append_batch(path, h.records, n)?
     }
-    h.stamp = .Some(std.sys.Fs.stat(path)?)
-    h.rewrite = false
+    record_published_journal(mut h, path)
 }
 
 priv fn flush_history(dir: str, history: view std.sync.Shared<std.sync.Mutex<History>>,
@@ -331,6 +341,38 @@ test "journal blank records are skipped and repaired at startup" {
             let expected = encoded.clone()
             expected.push("\n")
             assert std.sys.Fs.read_text(path)? == expected
+        })?
+    }
+}
+
+test "journal unlink after flush does not resurrect deleted records" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("request_log_unlink_after_flush", { dir =>
+            let (hot, h) = prepare_journal(dir, 10)?
+            let store = std.sync.Shared.new_mutex(move hot)
+            defer std.sync.Shared.release_mutex(move store)
+            let path = journal_path(dir)
+
+            std.sync.Shared.with_mutex(store, { mut state =>
+                enqueue(mut state, RequestLog { id: 0, key_id: 1, team_id: 1, model: "first", status: 502 })
+            })
+            publish_history(dir, mut h, store, 10)?
+            assert journal_records(path)?.len() == 1
+
+            // Simulate an unlink landing between write completion and stat.
+            std.sys.Fs.remove(path)?
+            h.rewrite = true
+            record_published_journal(mut h, path)
+            assert !h.rewrite
+            assert h.stamp.is_none()
+
+            std.sync.Shared.with_mutex(store, { mut state =>
+                enqueue(mut state, RequestLog { id: 0, key_id: 1, team_id: 1, model: "second", status: 502 })
+            })
+            publish_history(dir, mut h, store, 10)?
+            let records = journal_records(path)?
+            assert records.len() == 1
+            assert records[0].model == "second"
         })?
     }
 }
