@@ -197,7 +197,7 @@ priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
 // The shared lease remains in effect until all servers close their descriptors.
 priv fn claim_directory(dir: str, lease: std.os.Fd) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    secure_existing(lease)?
+    secure_existing(lease)
     with_private_lock(std.path.join(dir, "startup.lock"), .Exclusive, { =>
         if (try std.sys.Fs.lock(lease, .ExclusiveNonBlocking)) is .Ok(_) {
             std.sys.Fs.truncate(lease, 0)?
