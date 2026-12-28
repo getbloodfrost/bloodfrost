@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 from urllib.parse import urlsplit
 
 from benchmarks import bench
@@ -225,6 +226,16 @@ class StreamingMatrixTests(unittest.TestCase):
         self.assertEqual(result["added_ttfb_us"]["p50"], 300)
         self.assertEqual(result["added_ttfb_us"]["p95"], 210)
         self.assertEqual(result["post_burst_rss_bytes"], 1024)
+
+    def test_connection_tracking_headroom_is_checked_between_bursts(self):
+        from benchmarks import ttfb
+        with mock.patch.object(ttfb, "conntrack", side_effect=[(8500, 10000), (1000, 10000)]), \
+                mock.patch.object(ttfb.time, "sleep") as pause, contextlib.redirect_stderr(io.StringIO()):
+            ttfb.wait_for_capacity(2000)
+            pause.assert_called_once()
+        with mock.patch.object(ttfb, "conntrack", return_value=(0, 10000)):
+            with self.assertRaisesRegex(ValueError, "smaller"):
+                ttfb.wait_for_capacity(10000)
 
     def test_failure_after_startup_reaps_the_child(self):
         from benchmarks import ttfb

@@ -115,6 +115,34 @@ def bifrost(image, upstream, data):
         subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL)
 
 
+def conntrack():
+    root = Path("/proc/sys/net/netfilter")
+    try:
+        return tuple(int((root / f"nf_conntrack_{field}").read_text()) for field in ("count", "max"))
+    except (OSError, ValueError):
+        return None
+
+
+def wait_for_capacity(connections):
+    # Fresh TCP connections can remain tracked for minutes after close. Leave
+    # room for unrelated host traffic and keep any pause outside the timer.
+    deadline = time.monotonic() + 180
+    warned = False
+    while (table := conntrack()) is not None:
+        used, maximum = table
+        ceiling = maximum * 9 // 10
+        if connections > ceiling:
+            raise ValueError("use a smaller --requests or --warmup for this host's conntrack limit")
+        if used + connections <= ceiling:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("insufficient conntrack headroom for the next burst")
+        if not warned:
+            print("Waiting for loopback connections to expire before the next burst", file=sys.stderr)
+            warned = True
+        time.sleep(2)
+
+
 def run(args, temp, driver):
     rows = []
     with process([driver]) as (upstream, mock_pid):
@@ -124,6 +152,8 @@ def run(args, temp, driver):
             if args.bifrost_image:
                 targets.append("bifrost")
             for target in targets:
+                hops = 1 if target == "direct" else 2
+                wait_for_capacity(hops * (args.warmup + args.requests) + 10)
                 with contextlib.ExitStack() as stack:
                     addr, pid, token, path = upstream, mock_pid, "", "/v1/chat/completions"
                     if target == "bifrost":

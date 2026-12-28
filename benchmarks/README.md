@@ -202,6 +202,10 @@ Use the same value across runs.
   Bifrost). This is a point sample. It excludes child processes and page cache.
 * A short burst can finish before the first background flush. Repeat with
   larger request counts to exercise sustained writes and compaction.
+  Linux can track closed connections for minutes. When procfs exposes the
+  conntrack counters, the runner budgets one connection per direct attempt
+  and two per proxied attempt, leaving 10% free. It waits up to three minutes
+  between bursts for space. Reduce request counts on busy hosts.
   Check the mount with `findmnt -T /tmp` or `findmnt -T ./bench-data`.
   Tmpfs measures memory-backed persistence. SSD and NVMe results also depend
   on filesystem, sync latency, caching and competing I/O.
