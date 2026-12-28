@@ -38,12 +38,23 @@ priv fn usage_from_node(usage: std.json.DocNode) -> Option<TokenUsage> {
 }
 
 priv fn usage_from_json(payload: str) -> Option<TokenUsage> {
+    parse_usage_event(payload, .None)
+}
+
+priv fn parse_usage_event(payload: str, previous: Option<TokenUsage>) -> Option<TokenUsage> {
     let doc = std.json.Doc.parse(payload) catch {
         std.json.Bad { .. } => return .None
     }
     let root = doc.root()
     if root.get("usage") is .Some(usage) {
-        if usage_from_node(usage) is .Some(parsed) { return .Some(parsed) }
+        if usage_from_node(usage) is .Some(parsed) {
+            let merged = parsed
+            if doc_str(root, "type") == "message_delta" && merged.prompt_tokens == 0 && previous is .Some(start) {
+                merged.prompt_tokens = start.prompt_tokens
+                merged.total_tokens = merged.prompt_tokens + merged.completion_tokens
+            }
+            return .Some(merged)
+        }
     }
     if root.get("message") is .Some(msg) {
         if msg.get("usage") is .Some(usage) {
@@ -61,7 +72,7 @@ priv fn extract_usage(payload: str) -> Option<TokenUsage> {
         if trimmed.starts_with("data:") {
             saw_data = true
             let data = trimmed[5..].trim()
-            if usage_from_json(data) is .Some(usage) {
+            if parse_usage_event(data, latest) is .Some(usage) {
                 latest = .Some(usage)
             }
         }

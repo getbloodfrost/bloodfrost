@@ -393,6 +393,12 @@ pub fn is_reserved_oss_route(path: str) -> bool {
         || clean == "/v1/chat/completions"
         || clean == "/v1/embeddings"
         || clean == "/v1/messages"
+        || clean == "/mcp"
+        || clean.starts_with("/api/providers/")
+        || clean.starts_with("/api/playground/")
+        || clean.starts_with("/api/governance/")
+        || clean == "/api/virtual-keys"
+        || clean.starts_with("/api/virtual-keys/")
         || clean == "/api/providers"
         || clean == "/api/auth/bootstrap"
         || clean == "/api/auth/login"

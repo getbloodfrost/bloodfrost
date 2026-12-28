@@ -70,6 +70,7 @@ priv fn parse_endpoint(raw: str, force_tls: bool) -> Option<ParsedEndpoint> {
     let .Some((host, port)) = parse_authority(authority, default_port, !has_scheme) else {
         return .None
     }
+    if host.contains("@") || host.contains("?") || host.contains("#") { return .None }
     if host.is_empty() || host.contains("/") || host.contains(" ") || host.contains("\r") || host.contains("\n") {
         return .None
     }
@@ -115,8 +116,7 @@ priv fn resolve_socket_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr>
 
 priv fn now_ms() -> u64
     needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    if ns <= 0 { 0 } else { (ns / 1000000).to_u64() }
+    std.sys.Clock.now() / 1000000
 }
 
 priv fn random_seed_32() -> Option<[u8; 32]>
@@ -258,10 +258,19 @@ priv fn complete_tls_handshake(move fd: std.os.Fd, host: str, move roots: tls.Tr
     }
 }
 
-priv fn connect_tcp(addrs: Vec<std.sys.SocketAddr>) -> Option<std.os.Fd>
-    needs { std.sys.Net } {
+priv fn tcp_timeout() -> Option<std.os.Timespec> {
+    .Some(std.os.Timespec { sec: 3, nsec: 0 })
+}
+
+priv fn connect_tcp(addrs: Vec<std.sys.SocketAddr>, timer: std.time.Timer, timeout: u64) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Clock } {
     for i in 0..addrs.len() {
-        let fd = std.sys.Net.connect(addrs[i], .None) catch {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= timeout { break }
+        let remaining = timeout - elapsed
+        let ms = if remaining > 3000 { 3000u64 } else { remaining }
+        let limit = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1000000).to_i64() }
+        let fd = std.sys.Net.connect(addrs[i], .Some(limit)) catch {
             std.sys.IoError { .. } => continue
         }
         return .Some(fd)
@@ -271,9 +280,15 @@ priv fn connect_tcp(addrs: Vec<std.sys.SocketAddr>) -> Option<std.os.Fd>
 
 priv fn connect_upstream(ep: ParsedEndpoint) -> Option<UpstreamConn>
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    dial_endpoint(ep, TLS_HANDSHAKE_TIMEOUT_MS)
+}
+
+priv fn dial_endpoint(ep: ParsedEndpoint, timeout: u64) -> Option<UpstreamConn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let timer = std.time.Timer.start()
     let addrs = resolve_socket_addrs(ep.host, ep.port)
     if addrs.is_empty() { return .None }
-    let .Some(fd) = connect_tcp(addrs) else { return .None }
+    let .Some(fd) = connect_tcp(addrs, timer, timeout) else { return .None }
     if !ep.tls {
         return .Some(.Plain { fd: fd })
     }
@@ -287,7 +302,12 @@ priv fn connect_upstream(ep: ParsedEndpoint) -> Option<UpstreamConn>
             return .None
         }
     }
-    let .Some(stream) = complete_tls_handshake(move fd, ep.host, move roots, TLS_HANDSHAKE_TIMEOUT_MS) else {
+    let elapsed = timer.elapsed_ms()
+    if elapsed >= timeout {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let .Some(stream) = complete_tls_handshake(move fd, ep.host, move roots, timeout - elapsed) else {
         return .None
     }
     .Some(.Tls { stream: stream })

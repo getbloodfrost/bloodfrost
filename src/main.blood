@@ -29,7 +29,7 @@ priv fn request_body_limit(request_line: str) -> u64 {
     let .Some((_, path)) = request_method_and_path(request_line) else {
         return MAX_HEADER_BYTES
     }
-    if path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages" || path == "/mcp" {
+    if path == "/api/playground/chat" || path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages" || path == "/mcp" {
         return MAX_V1_BODY_BYTES
     }
     if path.starts_with("/api/") { return MAX_API_BODY_BYTES }
@@ -211,10 +211,75 @@ priv fn accept_loop_stateful(
     }
 }
 
+priv fn playground_body(body: str) -> Option<(u64, str)> {
+    let doc = std.json.Doc.parse(body) ?? return .None
+    let root = doc.root()
+    let id = doc_u64(root, "key_id")
+    let .Some(messages) = root.get("messages") else { return .None }
+    if id == 0 || !messages.is_array() || messages.len() == 0 || doc_str(root, "model").is_empty() { return .None }
+    let items = messages.elems()
+    loop {
+        let .Some(message) = items.next(messages) else { break }
+        if doc_str(message, "role").is_empty() { return .None }
+    }
+    let fields = root.fields()
+    let out = "{"
+    let seen: Vec<str> = []
+    loop {
+        let .Some(field) = fields.next(root) else { break }
+        let name = field.key_str()
+        if seen.contains(name) { return .None }
+        seen.push(name.clone())
+        if name == "key_id" { continue }
+        if name == "temperature" && !field.value.is_number() { return .None }
+        if name == "stream" && !field.value.is_bool() { return .None }
+        if name == "max_tokens" && field.value.as_u64().is_none() { return .None }
+        if name != "model" && name != "messages" && name != "temperature" && name != "stream" && name != "max_tokens" { return .None }
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(name))
+        out.push(":")
+        out.push(field.value.encode())
+    }
+    out.push("}")
+    .Some((id, out))
+}
+
+priv fn forward_admitted(
+    client: std.os.Fd, cfg: GatewayConfig, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
+    endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let timer = std.time.Timer.start()
+    let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
+    let elapsed = timer.elapsed_ms()
+    metrics_inc_failovers(metrics, result.failovers)
+    metrics_add_tokens(metrics, result.usage)
+    if request.key_id == 0 { return result }
+    let status = if result.status > 0 { result.status } else if !result.forwarded { 499u64 } else { 502u64 }
+    let entry = RequestLog {
+        id: 0, key_id: request.key_id, team_id: request.team_id,
+        model: request.model.clone(), endpoint: endpoint.clone(), status: status,
+        stream: request_wants_stream(request.body), latency_ms: elapsed,
+        attempts: result.attempts, failovers: result.failovers,
+        cache_status: match result.cache { .Hit => "hit", .Miss => "miss", .Bypass => "bypass" },
+        outcome: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
+        error_code: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_http_error" } else { "" },
+    }
+    if result.attempts > 0 && result.failovers < targets.len() {
+        let target = targets[result.failovers]
+        entry.upstream = target.name.clone()
+        entry.upstream_model = target.model.clone()
+        entry.provider = target.provider.clone()
+    }
+    let _ = persist_log(cfg.state_dir, entry, result.usage)
+    result
+}
+
 priv fn handle_v1_with_plugins(
     client: std.os.Fd,
     cfg: GatewayConfig,
     req: HookRequest,
+    admission: AdmissionRequest,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError } {
@@ -228,7 +293,8 @@ priv fn handle_v1_with_plugins(
     let principal_role = ""
     let key_id = 0u64
     let team_id = 0u64
-    match PluginHost.before_auth(req) {
+    let auth = if admission.playground_key > 0 { AuthDecision.Pass } else { PluginHost.before_auth(req) }
+    match auth {
         .Reject(rej) => {
             std.sys.Net.send(client, rejection_http_response(rej))?
             return
@@ -239,22 +305,14 @@ priv fn handle_v1_with_plugins(
             team_id = principal.team_id
         },
         .Pass => {
-            let (access, found_key_id, found_team_id) = gateway_access_details(cfg.state_dir, req.header_block, req.model)
-            if access == 0 {
-                reply(client, "401 Unauthorized")?
+            let access = admit_request(cfg.state_dir, req.header_block, admission)
+            if access.status != 200 {
+                if access.status == 429 { metrics_inc_rate_limited(metrics) }
+                std.sys.Net.send(client, admission_error(access))?
                 return
             }
-            if access == 2 {
-                reply(client, "403 Forbidden")?
-                return
-            }
-            if access == 3 {
-                metrics_inc_rate_limited(metrics)
-                std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted"))?
-                return
-            }
-            key_id = found_key_id
-            team_id = found_team_id
+            key_id = access.key_id
+            team_id = access.team_id
         },
     }
     let primary_upstream = targets[0].addr.clone()
@@ -308,29 +366,16 @@ priv fn handle_v1_with_plugins(
         std.sys.Net.send(client, rejection_http_response(rej))?
         return
     }
-    let outcome = forward_with_cache(
-        client,
-        effective_targets,
-        CacheForwardRequest {
-            path: req.path.clone(),
-            model: req.model.clone(),
-            header_block: req.header_block.clone(),
-            body: fwd.body,
-        },
-        cache,
-        now_epoch_secs(),
-    )
-    metrics_inc_failovers(metrics, outcome.failovers)
-    metrics_add_tokens(metrics, outcome.usage)
-    if outcome.forwarded && key_id > 0 {
-        let _ = record_request_with_policy(cfg.state_dir, key_id, team_id, req.model, outcome.status, outcome.usage, cfg.zero_log)
-    }
+    let outcome = forward_admitted(client, cfg, effective_targets, CacheForwardRequest {
+        path: req.path.clone(), model: req.model.clone(), header_block: req.header_block.clone(),
+        body: fwd.body, team_id: team_id, key_id: key_id, bypass: true,
+    }, admission.endpoint, cache, metrics)
     let _ = PluginHost.after_response(ResponseContext {
         path: req.path.clone(),
         upstream: routed.upstream.clone(),
         model: routed.upstream_model.clone(),
         status_code: outcome.status,
-        streaming: true,
+        streaming: admission.stream,
         principal_subject: principal_subject,
         team_id: team_id,
     }, fwd.executed)
@@ -378,12 +423,63 @@ priv fn handle_client_stateful(
             return
         }
     }
-    if method == "GET" && path == "/api/providers" {
-        if management_authorized(cfg.state_dir, header) {
-            std.sys.Net.send(client, json_response("200 OK", providers_body(cfg)))?
-        } else {
-            std.sys.Net.send(client, json_error("401 Unauthorized", "unauthorized", "authentication required"))?
+    if (method == "GET" && path == "/api/providers") || (method == "POST" && path == "/api/providers/health") {
+        let .Some(actor) = management_actor(cfg.state_dir, header) else {
+            std.sys.Net.send(client, unauthorized())?
+            return
         }
+        let file = if cfg.config_path.is_empty() { legacy_file_config(cfg) } else { cfg.file_config.clone() }
+        if method == "GET" {
+            std.sys.Net.send(client, json_response("200 OK", std.json.encode(provider_document(file, is_admin(actor.role)))))?
+        } else if !is_admin(actor.role) {
+            std.sys.Net.send(client, forbidden())?
+        } else {
+            std.sys.Net.send(client, provider_health(file, body))?
+        }
+        return
+    }
+    if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages" || path == "/api/playground/chat") {
+        let playground = path == "/api/playground/chat"
+        let (key, payload) = if playground {
+            if !management_authorized(cfg.state_dir, header) {
+                std.sys.Net.send(client, unauthorized())?
+                return
+            }
+            let .Some(parsed) = playground_body(body) else {
+                std.sys.Net.send(client, json_error("400 Bad Request", "invalid_request", "invalid playground request"))?
+                return
+            }
+            parsed
+        } else {
+            (0u64, body)
+        }
+        let model = model_name(payload) ?? ""
+        let admission = AdmissionRequest {
+            endpoint: path.clone(), model: model.clone(), stream: request_wants_stream(payload), playground_key: key,
+        }
+        let upstream_path = if playground { "/v1/chat/completions" } else { path }
+        if PluginHost.is_active() {
+            handle_v1_with_plugins(client, cfg, HookRequest {
+                method: method, path: upstream_path, header_block: header, body: payload, model: model,
+            }, admission, cache, metrics)?
+            return
+        }
+        let targets = configured_targets(cfg, model)
+        if targets.is_empty() {
+            std.sys.Net.send(client, json_error("404 Not Found", "model_not_found", "unknown model"))?
+            return
+        }
+        metrics_inc_requests(metrics)
+        let access = admit_request(cfg.state_dir, header, admission)
+        if access.status != 200 {
+            if access.status == 429 { metrics_inc_rate_limited(metrics) }
+            std.sys.Net.send(client, admission_error(access))?
+            return
+        }
+        let _ = forward_admitted(client, cfg, targets, CacheForwardRequest {
+            path: upstream_path, model: model, header_block: header, body: payload,
+            team_id: access.team_id, key_id: access.key_id,
+        }, admission.endpoint, cache, metrics)
         return
     }
     if path.starts_with("/api/") {
@@ -403,57 +499,6 @@ priv fn handle_client_stateful(
     }
     if method == "POST" && path == "/mcp" {
         std.sys.Net.send(client, handle_mcp_stateful(cfg, header, body))?
-        return
-    }
-    if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages") {
-        let model = model_name(body) ?? ""
-        if PluginHost.is_active() {
-            handle_v1_with_plugins(client, cfg, HookRequest {
-                method: method,
-                path: path,
-                header_block: header,
-                body: body,
-                model: model,
-            }, cache, metrics)?
-            return
-        }
-        let targets = configured_targets(cfg, model)
-        if targets.is_empty() {
-            reply(client, "404 Not Found")?
-            return
-        }
-        metrics_inc_requests(metrics)
-        let (access, key_id, team_id) = gateway_access_details(cfg.state_dir, header, model)
-        if access == 0 {
-            reply(client, "401 Unauthorized")?
-            return
-        }
-        if access == 2 {
-            reply(client, "403 Forbidden")?
-            return
-        }
-        if access == 3 {
-            metrics_inc_rate_limited(metrics)
-            std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted"))?
-            return
-        }
-        let outcome = forward_with_cache(
-            client,
-            targets,
-            CacheForwardRequest {
-                path: path,
-                model: model.clone(),
-                header_block: header,
-                body: body,
-            },
-            cache,
-            now_epoch_secs(),
-        )
-        metrics_inc_failovers(metrics, outcome.failovers)
-        metrics_add_tokens(metrics, outcome.usage)
-        if outcome.forwarded {
-            let _ = record_request_with_policy(cfg.state_dir, key_id, team_id, model, outcome.status, outcome.usage, cfg.zero_log)
-        }
         return
     }
     reply(client, "404 Not Found")?
@@ -532,7 +577,18 @@ priv fn handle_client(
 }
 
 priv fn model_name(body: str) -> str fails { std.json.Bad } {
-    std.json.Cursor.new(body).field("model")?.as_str()?
+    // Reject ambiguous selectors before auth, cache lookup or alias rewriting.
+    let cursor = std.json.Cursor.new(body)
+    let model: Option<str> = .None
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        if field.key_eq("model") {
+            if model.is_some() { return "" }
+            model = .Some(field.value.as_str()?)
+        }
+    }
+    if !cursor.at_end() { return "" }
+    model ?? ""
 }
 
 priv fn configured_model_aliases(cfg: GatewayConfig) -> str {

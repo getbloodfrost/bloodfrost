@@ -685,7 +685,135 @@ def test_invitations_and_signup_flow(binary: Path) -> None:
                 expect([t["name"] for t in n_teams["teams"]] == ["community"], f"signup default team join failed: {n_teams!r}")
 
 
+def test_console_v2(binary: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="bf-v2-") as td, socket.socket() as up, socket.socket() as dead:
+        up.bind(LOCALHOST)
+        up.listen(8)
+        up.settimeout(TIMEOUT)
+        dead.bind(LOCALHOST)
+        addr = f"127.0.0.1:{up.getsockname()[1]}"
+        cfg = Path(td) / "gateway.json"
+        cfg.write_text(json.dumps({
+            "state_dir": td, "zero_log": True, "cache_max_entries": 10, "cache_default_enabled": True,
+            "upstreams": [{"name": "down", "addr": f"127.0.0.1:{dead.getsockname()[1]}"},
+                          {"name": "local", "addr": addr, "api_key_env": "BF_TEST_UNSET_ENV"}],
+            "routes": [{"model": "chat", "targets": [{"upstream": n, "model": "resolved"} for n in ("down", "local")]},
+                       {"model": "other", "targets": [{"upstream": "local", "model": "other"}]}],
+            "mcp_servers": [{"name": "docs", "addr": addr}],
+        }))
+        with start_gateway(binary, ["--config", str(cfg)]) as (port, _):
+            def api(method, path, body=None, headers=None, status=200):
+                code, _, result = http_json(port, method, path, body, headers)
+                expect(code == status, f"{method} {path}: expected {status}, got {code} {result!r}")
+                return result
+
+            creds = {"email": "owner@local", "password": "test-password-1"}
+            admin = api("POST", "/api/auth/bootstrap", creds, status=201)
+            ah = {"Authorization": "Bearer " + api("POST", "/api/auth/login", creds)["token"]}
+            err = api("PUT", f"/api/users/{admin['id']}/status", {"disabled": True}, ah, 409)
+            expect(err["error"]["type"] == "last_admin", "missing lockout error")
+            creds["email"] = "friend@local"
+            user = api("POST", "/api/users", dict(creds, role="member"), ah, 201)
+            mh = {"Authorization": "Bearer " + api("POST", "/api/auth/login", creds)["token"]}
+            team = api("POST", "/api/teams", {"name": "team", "allowed_models": ["chat", "other", "mcp:docs"]}, ah, 201)
+            api("POST", f"/api/teams/{team['id']}/members", {"user_id": user["id"], "role": "member"}, ah, 201)
+            key = api("POST", "/api/virtual-keys", {"team_id": team["id"], "name": "mine"}, mh, 201)
+            kid = key["id"]
+            kh = {"Authorization": "Bearer " + key["key"]}
+            patch = f"/api/virtual-keys/{kid}"
+            api("PATCH", patch, {"max_requests": 1}, mh, 403)
+            edited = api("PATCH", patch, {"allowed_models": ["chat", "mcp:docs"], "rpm_limit": 30}, ah)
+            expect(edited["key_prefix"] == key["key"][:13] and "secret_hash" not in edited, "bad key projection")
+            providers = api("GET", "/api/providers", headers=mh)
+            expect(addr not in str(providers) and not providers["upstreams"][1]["auth_configured"], "provider leak")
+            expect(providers["upstreams"][1]["auth_declared"] and providers["zero_log"], "missing provider flags")
+            api("POST", "/api/providers/health", {}, mh, 403)
+            api("POST", "/api/providers/health", {"upstream": addr}, ah, 400)
+            checks = api("POST", "/api/providers/health", {}, ah)
+            expect([c["status"] for c in checks] == ["unreachable", "reachable"], "health statuses incorrect")
+            up.accept()[0].close()
+
+            path = "/api/playground/chat"
+            payload = {"key_id": kid, "model": "chat", "messages": [{"role": "user", "content": "private-prompt"}],
+                       "temperature": 0, "max_tokens": 10}
+            api("POST", path, payload, kh, 401)
+            api("POST", path, payload, ah, 403)
+            api("POST", path, dict(payload, model="other"), mh, 403)
+            api("POST", path, dict(payload, model="unknown"), mh, 404)
+
+            def send_request(route, headers, data):
+                body = json.dumps(data).encode()
+                caller = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+                caller.sendall((f"POST {route} HTTP/1.1\r\nHost: local\r\nAuthorization: {headers['Authorization']}\r\n"
+                                f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+                return caller
+
+            for stream in (False, True):
+                with send_request(path, mh, dict(payload, stream=stream)) as caller, up.accept()[0] as peer:
+                    peer.settimeout(TIMEOUT)
+                    request = json.loads(read_upstream_request(peer, CHAT_LINE, addr.encode()))
+                    expect(request == dict({k: v for k, v in payload.items() if k != "key_id"}, model="resolved", stream=stream),
+                           "playground forwarded the wrong fields")
+                    if stream:
+                        peer.sendall(SSE_HEAD + SSE_CHUNK_1)
+                        expect(recv_until(caller, b"\n\n") == SSE_HEAD + SSE_CHUNK_1, "playground buffered SSE")
+                        tail = b'data: {"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}\n\ndata: [DONE]\n\n'
+                        peer.sendall(tail)
+                        peer.shutdown(socket.SHUT_WR)
+                        expect(recv_all(caller) == tail, "playground altered SSE")
+                    else:
+                        reply = b'{"content":"private-reply","usage":{"prompt_tokens":4,"completion_tokens":6,"total_tokens":10}}'
+                        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                     str(len(reply)).encode() + b"\r\n\r\n" + reply)
+                        peer.shutdown(socket.SHUT_WR)
+                        expect(parse_http(recv_all(caller))[2] == reply, "playground JSON altered")
+            cached = api("POST", path, dict(payload, stream=False), mh)
+            expect(cached["content"] == "private-reply", "missing cache hit")
+            logs = api("GET", "/api/governance/logs?limit=2", headers=mh)
+            expect(logs["total_matched"] == logs["total_retained"] == 4 and logs["has_more"], "bad log totals")
+            hit, streamed = logs["logs"]
+            expect(hit["cache_status"] == "hit" and hit["attempts"] == 0, "incorrect cache attribution")
+            expect(streamed["endpoint"] == path and streamed["stream"] and streamed["usage_known"], "bad SSE metadata")
+            expect(streamed["upstream"] == "local" and streamed["upstream_model"] == "resolved" and
+                   streamed["attempts"] == 2 and streamed["failovers"] == 1, "incorrect failover metadata")
+            expect(api("GET", f"/api/governance/logs/{streamed['id']}", headers=mh) == streamed, "bad log detail")
+            page = api("GET", f"/api/governance/logs?before_id={logs['next_before_id']}", headers=mh)
+            expect([log["status"] for log in page["logs"]] == [200, 403], "incorrect second page")
+            expect(page["logs"][0]["cache_status"] == "miss", "missing cache miss")
+            usage = api("GET", "/api/governance/usage", headers=mh)["usage"][0]
+            expect(usage["total_tokens"] == 15 and usage["rpm_used"] == 3 and usage["last_used_at"], "incorrect usage")
+            series = api("GET", "/api/governance/timeseries?window=7d&model=chat", headers=mh)
+            expect(len(series["buckets"]) == 28 and series["summary"]["total_tokens"] == 15, "bad series")
+            audit = api("GET", "/api/governance/audit-logs?limit=1&action=key.update&search=mine", headers=ah)
+            expect(audit["total_matched"] == 1 and audit["audit_logs"][0]["target_label"] == "mine", "bad audit filter")
+
+            rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "docs__search", "arguments": {}}}
+            for status in (503, 200):
+                with send_request("/mcp", kh, rpc) as caller, up.accept()[0] as peer:
+                    peer.settimeout(TIMEOUT)
+                    read_upstream_request(peer, b"POST /mcp HTTP/1.1", addr.encode(), False)
+                    reply = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"private-error"}}'
+                    peer.sendall(f"HTTP/1.1 {status} Result\r\nContent-Length: {len(reply)}\r\n\r\n".encode() + reply)
+                    peer.shutdown(socket.SHUT_WR)
+                    expect("error" in json.loads(parse_http(recv_all(caller))[2]), "MCP error not relayed")
+                log = api("GET", "/api/governance/logs?limit=1", headers=mh)["logs"][0]
+                expect(log["status"] == status and log["outcome"] == "upstream_error" and log["error_code"], "bad MCP log")
+            api("PATCH", patch, {"expires_at": 1}, ah)
+            expect(api("POST", path, payload, mh, 401)["error"]["type"] == "key_expired", "expiry not enforced")
+            api("POST", "/mcp", rpc, kh, 401)
+            api("PATCH", patch, {"expires_at": 0}, ah)
+            api("PUT", f"/api/users/{user['id']}/status", {"disabled": True}, ah)
+            api("POST", "/v1/chat/completions", {"model": "chat"}, kh, 401)
+            api("POST", "/mcp", rpc, kh, 401)
+            api("DELETE", patch, headers=ah)
+            api("POST", patch + "/rotate", {}, ah, 409)
+            state = (Path(td) / "state.json").read_text()
+            for secret in ("private-prompt", "private-reply", "private-error", key["key"]):
+                expect(secret not in state, "sensitive data in state")
+
+
 TESTS = (
+    ("console_v2", test_console_v2),
     ("health_models_and_routing", test_health_models_and_routing),
     ("streaming_framing_and_rst", test_streaming_framing_and_rst),
     ("auth_rbac_keys_budgets_rewrite_and_admin", test_auth_rbac_keys_budgets_rewrite_and_admin),

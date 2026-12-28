@@ -115,6 +115,8 @@ pub struct VirtualKeyRequest {
     pub max_requests: u64 = 0,
     pub max_tokens: u64 = 0,
     pub rpm_limit: u64 = 0,
+    pub expires_at: u64 = 0,
+    pub allowed_models: Vec<str> = [],
 }
 
 priv fn allocate_id(mut state: GatewayState) -> u64 {
@@ -130,11 +132,29 @@ priv struct AuditDetails {
     detail: str,
 }
 
-priv fn add_audit(mut state: GatewayState, move audit: AuditDetails) {
+priv fn audit_label(state: GatewayState, audit: AuditDetails) -> str {
+    if audit.action.starts_with("key.") || audit.action == "team.update" { return audit.detail.clone() }
+    if audit.action == "user.status" || audit.action.starts_with("team.member.") {
+        for user in state.users {
+            if decimal(user.id) == audit.target { return user.email.clone() }
+        }
+    }
+    if audit.action == "invitation.revoke" {
+        for inv in state.invitations {
+            if decimal(inv.id) == audit.target { return inv.email.clone() }
+        }
+    }
+    audit.target.clone()
+}
+
+priv fn add_audit(mut state: GatewayState, move audit: AuditDetails) needs { std.sys.Clock } {
+    let label = audit_label(state, audit)
     let AuditDetails { actor, action, target, detail } = audit
     let id = allocate_id(mut state)
     state.audit_logs.push(AuditEntry {
         id: id,
+        timestamp: now_epoch_secs(),
+        target_label: label,
         actor: actor,
         action: action,
         target: target,
@@ -201,7 +221,7 @@ priv fn member_json(member: TeamMember) -> str {
     body
 }
 
-priv fn key_json(key: VirtualKey) -> str {
+priv fn key_json(key: VirtualKey) -> str needs { std.sys.Clock } {
     let body = "{\"id\":"
     body.push_u64(key.id)
     body.push(",\"team_id\":")
@@ -222,19 +242,28 @@ priv fn key_json(key: VirtualKey) -> str {
     body.push_u64(key.max_tokens)
     body.push(",\"rpm_limit\":")
     body.push_u64(key.rpm_limit)
-    body.push("}")
-    body
-}
-
-priv fn audit_json(entry: AuditEntry) -> str {
-    let body = "{\"actor\":"
-    body.push(std.json.encode(entry.actor.clone()))
-    body.push(",\"action\":")
-    body.push(std.json.encode(entry.action.clone()))
-    body.push(",\"target\":")
-    body.push(std.json.encode(entry.target.clone()))
-    body.push(",\"detail\":")
-    body.push(std.json.encode(entry.detail.clone()))
+    body.push(",\"key_id\":")
+    body.push_u64(key.id)
+    body.push(",\"prompt_tokens\":")
+    body.push_u64(key.prompt_tokens)
+    body.push(",\"completion_tokens\":")
+    body.push_u64(key.completion_tokens)
+    body.push(",\"key_prefix\":")
+    body.push(std.json.encode(key.key_prefix))
+    body.push(",\"created_at\":")
+    body.push_u64(key.created_at)
+    body.push(",\"expires_at\":")
+    body.push_u64(key.expires_at)
+    body.push(",\"last_used_at\":")
+    body.push_u64(key.last_used_at)
+    body.push(",\"allowed_models\":")
+    body.push(allowed_models_json(key.allowed_models))
+    let now = now_epoch_secs()
+    let active = key.rpm_limit > 0 && key.window_start <= now && now - key.window_start < 60
+    body.push(",\"rpm_used\":")
+    body.push_u64(if active { key.window_count } else { 0 })
+    body.push(",\"rpm_reset_at\":")
+    body.push_u64(if active { key.window_start + 60 } else { 0 })
     body.push("}")
     body
 }
@@ -445,7 +474,7 @@ priv fn auth_status(dir: str, allow_signup: bool) -> str
 }
 
 priv fn bootstrap(dir: str, body: str) -> str
-    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: CredentialsRequest = std.json.decode(body)?
     let salt = random_hex(16)?
     transact(dir, { mut state =>
@@ -633,6 +662,14 @@ priv fn list_users(dir: str, header_block: str) -> str
     }
 }
 
+priv fn last_enabled_admin(state: GatewayState, at: u64) -> bool {
+    if !is_admin(state.users[at].role) || state.users[at].disabled { return false }
+    for i in 0..state.users.len() {
+        if i != at && is_admin(state.users[i].role) && !state.users[i].disabled { return false }
+    }
+    true
+}
+
 priv fn set_user_status(dir: str, header_block: str, body: str, user_id: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: UserStatusRequest = std.json.decode(body)?
@@ -646,7 +683,9 @@ priv fn set_user_status(dir: str, header_block: str, body: str, user_id: u64) ->
                 for i in 0..state.users.len() {
                     if state.users[i].id == user_id { user_at = .Some(i) }
                 }
-                if user_at is .Some(at) {
+                if user_at is .Some(at) && request.disabled && last_enabled_admin(state, at) {
+                    json_error("409 Conflict", "last_admin", "at least one global administrator must remain enabled")
+                } else if user_at is .Some(at) {
                     state.users[at].disabled = request.disabled
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
@@ -869,6 +908,10 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                     let id = allocate_id(mut state)
                     let key = make_virtual_key(id, request.team_id, request.name, secret)
                     key.owner_user_id = actor.id
+                    key.key_prefix = secret[0..13].clone()
+                    key.created_at = now_epoch_secs()
+                    key.expires_at = request.expires_at
+                    key.allowed_models = request.allowed_models.clone()
                     key.max_requests = request.max_requests
                     key.max_tokens = request.max_tokens
                     key.rpm_limit = request.rpm_limit
@@ -903,6 +946,55 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
     })?
 }
 
+@derive(std.Json)
+priv struct KeyPatch {
+    name: Option<str> = .None,
+    max_requests: Option<u64> = .None,
+    max_tokens: Option<u64> = .None,
+    rpm_limit: Option<u64> = .None,
+    expires_at: Option<u64> = .None,
+    allowed_models: Option<Vec<str>> = .None,
+}
+
+priv fn apply_patch_key(mut state: GatewayState, actor: User, id: u64, patch: KeyPatch) -> str
+    needs { std.sys.Clock } {
+    let .Some(at) = key_index(state, id) else { return json_error("404 Not Found", "not_found", "key not found") }
+    if !can_access_key(actor, state, state.keys[at]) { return forbidden() }
+    let policy = patch.max_requests.is_some() || patch.max_tokens.is_some() || patch.rpm_limit.is_some()
+        || patch.expires_at.is_some() || patch.allowed_models.is_some()
+    if policy && !is_admin(actor.role) {
+        let .Some(team) = team_index(state, state.keys[at].team_id) else { return forbidden() }
+        if team_member_role(state.teams[team], actor.id) != .Some("admin") { return forbidden() }
+    }
+    if !policy && patch.name.is_none() { return json_error("400 Bad Request", "invalid_patch", "no editable fields") }
+    if patch.name is .Some(name) {
+        if name.trim().is_empty() { return json_error("400 Bad Request", "invalid_name", "name is required") }
+        state.keys[at].name = name.trim()
+    }
+    if patch.max_requests is .Some(n) { state.keys[at].max_requests = n }
+    if patch.max_tokens is .Some(n) { state.keys[at].max_tokens = n }
+    if patch.rpm_limit is .Some(n) { state.keys[at].rpm_limit = n }
+    if patch.expires_at is .Some(n) { state.keys[at].expires_at = n }
+    if patch.allowed_models is .Some(models) { state.keys[at].allowed_models = models.clone() }
+    add_audit(mut state, AuditDetails {
+        actor: actor.email.clone(), action: "key.update", target: decimal(id), detail: state.keys[at].name.clone(),
+    })
+    json_response("200 OK", key_json(state.keys[at]))
+}
+
+priv fn patch_key(dir: str, header: str, body: str, id: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let patch: KeyPatch = std.json.decode(body)?
+    let token = extract_bearer(header) ?? ""
+    transact(dir, { mut state =>
+        if principal(state, token) is .Some(actor) {
+            apply_patch_key(mut state, actor, id, patch)
+        } else {
+            unauthorized()
+        }
+    })?
+}
+
 priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let token = extract_bearer(header_block) ?? ""
@@ -913,7 +1005,10 @@ priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
             if key_index(state, key_id) is .Some(key_at) {
                 if !can_access_key(actor, state, state.keys[key_at]) {
                     forbidden()
+                } else if state.keys[key_at].revoked {
+                    json_error("409 Conflict", "key_revoked", "revoked keys cannot be rotated")
                 } else {
+                    state.keys[key_at].key_prefix = secret[0..13].clone()
                     state.keys[key_at].secret_hash = hash_secret(secret.clone(), decimal(key_id))
                     let response = "{\"id\":"
                     response.push_u64(state.keys[key_at].id)
@@ -964,29 +1059,6 @@ priv fn list_keys(dir: str, header_block: str) -> str
     }
 }
 
-priv fn usage_json(key: VirtualKey) -> str {
-    let body = "{\"key_id\":"
-    body.push_u64(key.id)
-    body.push(",\"team_id\":")
-    body.push_u64(key.team_id)
-    body.push(",\"requests\":")
-    body.push_u64(key.requests)
-    body.push(",\"max_requests\":")
-    body.push_u64(key.max_requests)
-    body.push(",\"prompt_tokens\":")
-    body.push_u64(key.prompt_tokens)
-    body.push(",\"completion_tokens\":")
-    body.push_u64(key.completion_tokens)
-    body.push(",\"total_tokens\":")
-    body.push_u64(key.total_tokens)
-    body.push(",\"max_tokens\":")
-    body.push_u64(key.max_tokens)
-    body.push(",\"rpm_limit\":")
-    body.push_u64(key.rpm_limit)
-    body.push("}")
-    body
-}
-
 priv fn list_usage(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
@@ -997,66 +1069,7 @@ priv fn list_usage(dir: str, header_block: str) -> str
         for i in 0..state.keys.len() {
             if can_access_key(actor, state, state.keys[i]) {
                 if !first { body.push(",") }
-                body.push(usage_json(state.keys[i]))
-                first = false
-            }
-        }
-        body.push("]}")
-        json_response("200 OK", body)
-    } else {
-        unauthorized()
-    }
-}
-
-priv fn request_log_json(entry: RequestLog) -> str {
-    let body = "{\"id\":"
-    body.push_u64(entry.id)
-    body.push(",\"key_id\":")
-    body.push_u64(entry.key_id)
-    body.push(",\"team_id\":")
-    body.push_u64(entry.team_id)
-    body.push(",\"model\":")
-    body.push(std.json.encode(entry.model.clone()))
-    body.push(",\"status\":")
-    body.push_u64(entry.status)
-    body.push(",\"prompt_tokens\":")
-    body.push_u64(entry.prompt_tokens)
-    body.push(",\"completion_tokens\":")
-    body.push_u64(entry.completion_tokens)
-    body.push(",\"total_tokens\":")
-    body.push_u64(entry.total_tokens)
-    body.push(",\"timestamp\":")
-    body.push_u64(entry.timestamp)
-    body.push("}")
-    body
-}
-
-priv fn list_request_logs(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
-    let token = extract_bearer(header_block) ?? ""
-    if principal(state, token) is .Some(actor) {
-        let body = "{\"logs\":["
-        let first = true
-        for i in 0..state.request_logs.len() {
-            let include = is_admin(actor.role)
-            if !include {
-                if team_index(state, state.request_logs[i].team_id) is .Some(team_at) {
-                    match team_member_role(state.teams[team_at], actor.id) {
-                        .Some(role) => {
-                            if is_team_admin_role(role) {
-                                include = true
-                            } else if key_index(state, state.request_logs[i].key_id) is .Some(key_at) {
-                                include = state.keys[key_at].owner_user_id != 0 && state.keys[key_at].owner_user_id == actor.id
-                            }
-                        },
-                        .None => {},
-                    }
-                }
-            }
-            if include {
-                if !first { body.push(",") }
-                body.push(request_log_json(state.request_logs[i]))
+                body.push(key_json(state.keys[i]))
                 first = false
             }
         }
@@ -1071,64 +1084,59 @@ priv fn sanitize_zero_log_text(value: str, zero_log: bool) -> str {
     if zero_log { "redacted" } else { value.clone() }
 }
 
-priv fn zero_log_metadata_only(log: RequestLog, zero_log: bool) -> RequestLog {
-    if !zero_log { return log.clone() }
-    RequestLog {
-        id: log.id,
-        key_id: log.key_id,
-        team_id: log.team_id,
-        model: log.model.clone(),
-        status: log.status,
-        prompt_tokens: log.prompt_tokens,
-        completion_tokens: log.completion_tokens,
-        total_tokens: log.total_tokens,
-        timestamp: log.timestamp,
+priv const LOG_RETENTION: u64 = 500
+
+// Closed metadata schema in both logging modes. Never pass request/response
+// bodies, headers, raw provider errors or arbitrary RPC method names here.
+priv fn append_log(mut state: GatewayState, move entry: RequestLog) needs { std.sys.Clock } {
+    entry.id = allocate_id(mut state)
+    entry.timestamp = now_epoch_secs()
+    entry.metadata_version = 1
+    entry.request_id = "req_"
+    entry.request_id.push_u64(entry.id)
+    state.request_logs.push(entry)
+    if state.request_logs.len() > LOG_RETENTION {
+        state.request_logs.drop_front(state.request_logs.len() - LOG_RETENTION)
     }
 }
 
-pub fn record_request(dir: str, key_id: u64, team_id: u64, model: str, status: u64, usage: Option<TokenUsage>) -> bool
+priv fn persist_log(dir: str, entry: RequestLog, usage: Option<TokenUsage>) -> bool
     needs { std.sys.Fs, std.sys.Clock } {
-    record_request_with_policy(dir, key_id, team_id, model, status, usage, false)
-}
-
-priv fn record_request_with_policy(dir: str, key_id: u64, team_id: u64, model: str, status: u64, usage: Option<TokenUsage>, zero_log: bool) -> bool
-    needs { std.sys.Fs, std.sys.Clock } {
-    let recorded = try {
-    update_state(dir, { mut state =>
-        let entry_usage = usage ?? TokenUsage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: 0,
-        }
-        if key_index(state, key_id) is .Some(key_at) {
-            state.keys[key_at].prompt_tokens += entry_usage.prompt_tokens
-            state.keys[key_at].completion_tokens += entry_usage.completion_tokens
-            state.keys[key_at].total_tokens += entry_usage.total_tokens
-        }
-        let id = allocate_id(mut state)
-        let entry = zero_log_metadata_only(RequestLog {
-            id: id,
-            key_id: key_id,
-            team_id: team_id,
-            model: model.clone(),
-            status: status,
-            prompt_tokens: entry_usage.prompt_tokens,
-            completion_tokens: entry_usage.completion_tokens,
-            total_tokens: entry_usage.total_tokens,
-            timestamp: now_epoch_secs(),
-        }, zero_log)
-        state.request_logs.push(entry)
-        if state.request_logs.len() > 500 {
-            state.request_logs.drop_front(state.request_logs.len() - 500)
-        }
-    })?
+    try {
+        update_state(dir, { mut state =>
+            let log = entry.clone()
+            if usage is .Some(tokens) {
+                log.usage_known = true
+                log.prompt_tokens = tokens.prompt_tokens
+                log.completion_tokens = tokens.completion_tokens
+                log.total_tokens = tokens.total_tokens
+                if key_index(state, log.key_id) is .Some(at) {
+                    state.keys[at].prompt_tokens += tokens.prompt_tokens
+                    state.keys[at].completion_tokens += tokens.completion_tokens
+                    state.keys[at].total_tokens += tokens.total_tokens
+                }
+            }
+            append_log(mut state, move log)
+        })?
         true
     } catch {
         std.sys.IoError { .. } => false,
         std.Malformed { .. } => false,
         std.json.Bad { .. } => false,
     }
-    recorded
+}
+
+priv fn record_request(dir: str, key_id: u64, team_id: u64, model: str, status: u64, usage: Option<TokenUsage>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    record_request_with_policy(dir, key_id, team_id, model, status, usage, false)
+}
+
+priv fn record_request_with_policy(dir: str, key_id: u64, team_id: u64, model: str, status: u64, usage: Option<TokenUsage>, zero_log: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    persist_log(dir, RequestLog {
+        id: 0, key_id: key_id, team_id: team_id, model: model.clone(), status: status,
+        outcome: if status >= 400 { "upstream_error" } else { "ok" },
+    }, usage)
 }
 
 priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
@@ -1157,24 +1165,6 @@ priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
             unauthorized()
         }
     })?
-}
-
-priv fn list_audit(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
-    let token = extract_bearer(header_block) ?? ""
-    if principal(state, token) is .Some(actor) {
-        if !is_admin(actor.role) { return forbidden() }
-        let body = "{\"logs\":["
-        for i in 0..state.audit_logs.len() {
-            if i > 0 { body.push(",") }
-            body.push(audit_json(state.audit_logs[i]))
-        }
-        body.push("]}")
-        json_response("200 OK", body)
-    } else {
-        unauthorized()
-    }
 }
 
 priv fn create_invitation(dir: str, header_block: str, body: str) -> str
@@ -1495,7 +1485,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
         default_signup_team,
     } = request
     let .Some((method, raw_path)) = request_method_and_path(request_line) else { return .None }
-    let (path, _) = split_path_query(raw_path)
+    let (path, query) = split_path_query(raw_path)
     let response: Option<str> = try {
         if method == "GET" && path == "/api/auth/status" {
             .Some(auth_status(dir, allow_signup)?)
@@ -1567,6 +1557,12 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             } else {
                 .Some(json_error("404 Not Found", "not_found", "key not found"))
             }
+        } else if method == "PATCH" && path.starts_with("/api/virtual-keys/") {
+            if id_after(path, "/api/virtual-keys/") is .Some(id) {
+                .Some(patch_key(dir, header_block, body, id)?)
+            } else {
+                .Some(json_error("404 Not Found", "not_found", "key not found"))
+            }
         } else if method == "DELETE" && path.starts_with("/api/virtual-keys/") {
             if id_after(path, "/api/virtual-keys/") is .Some(key_id) {
                 .Some(revoke_key(dir, header_block, key_id)?)
@@ -1575,10 +1571,8 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             }
         } else if method == "GET" && path == "/api/governance/usage" {
             .Some(list_usage(dir, header_block)?)
-        } else if method == "GET" && path == "/api/governance/logs" {
-            .Some(list_request_logs(dir, header_block)?)
-        } else if method == "GET" && path == "/api/governance/audit-logs" {
-            .Some(list_audit(dir, header_block)?)
+        } else if method == "GET" && path.starts_with("/api/governance/") {
+            .Some(governance_response(dir, header_block, GovernancePath { path: path.clone(), query: query.clone() })?)
         } else {
             .None
         }
@@ -1593,63 +1587,141 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
 
 pub fn management_authorized(dir: str, header_block: str) -> bool
     needs { std.sys.Fs, std.sys.Clock } {
-    let state = load_state(dir) catch {
-        std.sys.IoError { .. } => return false,
-        std.Malformed { .. } => return false,
-        std.json.Bad { .. } => return false,
-    }
-    let token = extract_bearer(header_block) ?? ""
-    principal(state, token) is .Some(_)
+    management_actor(dir, header_block).is_some()
 }
 
-pub fn gateway_access_details(dir: str, header_block: str, model: str) -> (u64, u64, u64)
+priv fn management_actor(dir: str, header: str) -> Option<User>
     needs { std.sys.Fs, std.sys.Clock } {
-    let token = extract_gateway_key(header_block) ?? ""
-    let now_secs = now_epoch_secs()
-    let access = try {
+    let state = load_state(dir) ?? return .None
+    principal(state, extract_bearer(header) ?? "")
+}
+
+priv struct AdmissionRequest {
+    endpoint: str,
+    model: str,
+    stream: bool = false,
+    playground_key: u64 = 0,
+    mcp_server: Option<McpServerDef> = .None,
+}
+
+priv struct Admission {
+    status: u64 = 401,
+    error: str = "unauthorized",
+    key_id: u64 = 0,
+    team_id: u64 = 0,
+    context: McpTeamContext = McpTeamContext {},
+}
+
+priv fn admission_error(access: Admission) -> str {
+    if access.status == 429 { return json_error("429 Too Many Requests", access.error, "virtual key limit reached") }
+    if access.status == 403 { return json_error("403 Forbidden", access.error, "access denied") }
+    if access.status == 500 { return json_error("500 Internal Server Error", "state_error", "state unavailable") }
+    json_error("401 Unauthorized", access.error, "authentication required or key expired")
+}
+
+priv fn owner_active(state: GatewayState, team: Team, owner: u64) -> bool {
+    if owner == 0 { return true }
+    for user in state.users {
+        if user.id == owner {
+            return !user.disabled && (is_admin(user.role) || team_has_member(team, owner))
+        }
+    }
+    false
+}
+
+priv fn reject_known(mut state: GatewayState, request: AdmissionRequest, at: u64, status: u64, code: str) -> Admission
+    needs { std.sys.Clock } {
+    let log = RequestLog {
+        id: 0, key_id: state.keys[at].id, team_id: state.keys[at].team_id,
+        model: request.model.clone(), endpoint: request.endpoint.clone(), stream: request.stream,
+        status: status, error_code: code.clone(),
+        outcome: if status == 429 { "rate_limited" } else { "forbidden" },
+        provider: if request.endpoint == "/mcp" { "mcp" } else { "" },
+    }
+    append_log(mut state, move log)
+    Admission { status: status, error: code.clone() }
+}
+
+priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -> Admission
+    needs { std.sys.Clock } {
+    let key = state.keys[at].clone()
+    if key.revoked { return Admission {} }
+    let now = now_epoch_secs()
+    if key.expires_at > 0 && now >= key.expires_at { return Admission { error: "key_expired" } }
+    let .Some(team_at) = team_index(state, key.team_id) else { return Admission {} }
+    let team = state.teams[team_at]
+    if !owner_active(state, team, key.owner_user_id) { return Admission {} }
+    let ctx = McpTeamContext {
+        team_id: team.id, team_name: team.name.clone(), allowed_models: team.allowed_models.clone(),
+        key_models: key.allowed_models.clone(), restricted: true,
+    }
+    if request.endpoint == "/mcp" {
+        if request.mcp_server is .Some(server) && !mcp_server_allowed_for_team(server, ctx) {
+            return reject_known(mut state, request, at, 403, "mcp_forbidden")
+        }
+    } else if !team_allows_model(team.allowed_models, request.model) ||
+        (!key.allowed_models.is_empty() && !key.allowed_models.contains(request.model)) {
+        return reject_known(mut state, request, at, 403, "model_not_allowed")
+    }
+    let (ok, start, count) = rpm_allows(key.rpm_limit, key.window_start, key.window_count, now)
+    if key.max_requests > 0 && key.requests >= key.max_requests {
+        return reject_known(mut state, request, at, 429, "request_budget_exceeded")
+    }
+    if key.max_tokens > 0 && key.total_tokens >= key.max_tokens {
+        return reject_known(mut state, request, at, 429, "token_budget_exceeded")
+    }
+    if !ok { return reject_known(mut state, request, at, 429, "rpm_exceeded") }
+    state.keys[at].requests += 1
+    state.keys[at].last_used_at = now
+    state.keys[at].window_start = start
+    state.keys[at].window_count = count
+    Admission { status: 200, error: "", key_id: key.id, team_id: key.team_id, context: ctx }
+}
+
+priv fn authenticate_request(mut state: GatewayState, header: str, request: AdmissionRequest) -> Admission
+    needs { std.sys.Clock } {
+    if request.endpoint == "/api/playground/chat" {
+        let .Some(actor) = principal(state, extract_bearer(header) ?? "") else { return Admission {} }
+        let denied = Admission { status: 403, error: "key_forbidden" }
+        let .Some(at) = key_index(state, request.playground_key) else { return denied }
+        let owner = state.keys[at].owner_user_id
+        if owner != actor.id && !(owner == 0 && is_admin(actor.role)) { return denied }
+        return admit_key(mut state, request, at)
+    }
+    let .Some(token) = extract_gateway_key(header) else { return Admission {} }
+    for i in 0..state.keys.len() {
+        if verify_secret(state.keys[i], token) { return admit_key(mut state, request, i) }
+    }
+    Admission {}
+}
+
+priv fn admit_request(dir: str, header: str, request: AdmissionRequest) -> Admission
+    needs { std.sys.Fs, std.sys.Clock } {
+    try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
             let state = read_state_file(dir)?
-            let result = (0u64, 0u64, 0u64)
-            for i in 0..state.keys.len() {
-                if result.0 == 0 && verify_secret(state.keys[i], token) {
-                    if team_index(state, state.keys[i].team_id) is .Some(team_at) {
-                        if team_allows_model(state.teams[team_at].allowed_models, model) {
-                            let (rpm_ok, window_start, window_count) = rpm_allows(
-                                state.keys[i].rpm_limit,
-                                state.keys[i].window_start,
-                                state.keys[i].window_count,
-                                now_secs,
-                            )
-                            if (state.keys[i].max_requests > 0 && state.keys[i].requests >= state.keys[i].max_requests) ||
-                                (state.keys[i].max_tokens > 0 && state.keys[i].total_tokens >= state.keys[i].max_tokens) ||
-                                !rpm_ok {
-                                result = (3u64, 0u64, 0u64)
-                            } else {
-                                state.keys[i].requests += 1
-                                state.keys[i].window_start = window_start
-                                state.keys[i].window_count = window_count
-                                let key_id = state.keys[i].id
-                                let team_id = state.keys[i].team_id
-                                write_state_file(dir, state)?
-                                result = (1u64, key_id, team_id)
-                            }
-                        } else {
-                            result = (2u64, 0u64, 0u64)
-                        }
-                    } else {
-                        result = (2u64, 0u64, 0u64)
-                    }
-                }
+            let result = authenticate_request(mut state, header, request)
+            if result.status == 200 || result.status == 429 || (result.status == 403 && result.error != "key_forbidden") {
+                write_state_file(dir, state)?
             }
             result
         })?
     } catch {
-        std.sys.IoError { .. } => return (0u64, 0u64, 0u64),
-        std.Malformed { .. } => return (0u64, 0u64, 0u64),
-        std.json.Bad { .. } => return (0u64, 0u64, 0u64)
+        std.sys.IoError { .. } => Admission { status: 500 },
+        std.Malformed { .. } => Admission { status: 500 },
+        std.json.Bad { .. } => Admission { status: 500 },
     }
-    access
+}
+
+priv fn access_code(status: u64) -> u64 {
+    if status == 200 { 1 } else if status == 403 { 2 } else if status == 429 { 3 } else { 0 }
+}
+
+priv fn gateway_access_details(dir: str, header_block: str, model: str) -> (u64, u64, u64)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let result = admit_request(dir, header_block, AdmissionRequest { endpoint: "/v1/chat/completions", model: model.clone() })
+    (access_code(result.status), result.key_id, result.team_id)
 }
 
 test "zero-log mode persists metadata only and redacts freeform log text" {
@@ -1804,7 +1876,7 @@ test "shared team isolates member keys usage and logs while team admin sees all"
             assert !alice_usage.contains("\"total_tokens\":20")
             assert !alice_usage.contains("\"total_tokens\":3")
 
-            let alice_logs = list_request_logs(dir, "Authorization: Bearer tok-alice\r\n")?
+            let alice_logs = governance_response(dir, "Authorization: Bearer tok-alice\r\n", GovernancePath { path: "/api/governance/logs", query: "" })?
             assert alice_logs.contains("\"total_tokens\":12")
             assert !alice_logs.contains("\"total_tokens\":20")
             assert !alice_logs.contains("\"total_tokens\":3")
@@ -1820,7 +1892,7 @@ test "shared team isolates member keys usage and logs while team admin sees all"
             assert lead_keys.contains("alice-key")
             assert lead_keys.contains("bob-key")
             assert lead_keys.contains("legacy-service")
-            let lead_logs = list_request_logs(dir, "Authorization: Bearer tok-lead\r\n")?
+            let lead_logs = governance_response(dir, "Authorization: Bearer tok-lead\r\n", GovernancePath { path: "/api/governance/logs", query: "" })?
             assert lead_logs.contains("\"total_tokens\":12")
             assert lead_logs.contains("\"total_tokens\":20")
             assert lead_logs.contains("\"total_tokens\":3")

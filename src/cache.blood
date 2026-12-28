@@ -405,7 +405,7 @@ priv fn fetch_upstream_bounded(target: (str, str), path: str, body: str, public_
             raw_passthrough: .None,
         }
     }
-    let peer = std.sys.Net.connect(address, .None) catch {
+    let peer = std.sys.Net.connect(address, tcp_timeout()) catch {
         std.sys.IoError { .. } => return UpstreamFetch {
             retryable: true,
             ok: false,
@@ -571,10 +571,20 @@ priv fn fetch_upstream_bounded(target: (str, str), path: str, body: str, public_
 }
 
 priv struct CacheForwardRequest {
+    team_id: u64 = 0,
+    key_id: u64 = 0,
+    bypass: bool = false,
     path: str,
     model: str,
     header_block: str,
     body: str,
+}
+
+priv fn scoped_cache_key(request: CacheForwardRequest) -> Option<str> {
+    let .Some(base) = build_cache_key(request.path, request.model, request.body) else { return .None }
+    let team = request.team_id
+    let key = request.key_id
+    .Some("$team:$key:$base")
 }
 
 priv fn targets_support_plain_cache(targets: Vec<ResolvedTarget>, path: str) -> bool {
@@ -597,19 +607,19 @@ priv fn forward_with_cache(
 ) -> ForwardOutcome
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config })
-    if !targets_support_plain_cache(targets, request.path) || !cache_policy_allows(cfg, request.header_block, request.body) {
+    if request.bypass || !targets_support_plain_cache(targets, request.path) || !cache_policy_allows(cfg, request.header_block, request.body) {
         return forward(client, targets, request.body, request.model, request.path)
     }
-    let .Some(key) = build_cache_key(request.path, request.model, request.body) else {
+    let .Some(key) = scoped_cache_key(request) else {
         return forward(client, targets, request.body, request.model, request.path)
     }
     let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, key.clone(), now_secs) })
     if hit is .Some(entry) {
         let response = cached_http_response(entry.clone(), "HIT")
         std.sys.Net.send(client, response) catch {
-            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: entry.status, usage: .None, failovers: 0 }
+            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: entry.status, usage: .None, failovers: 0, cache: .Hit }
         }
-        return ForwardOutcome { forwarded: true, status: entry.status, usage: .None, failovers: 0 }
+        return ForwardOutcome { forwarded: true, status: entry.status, usage: .None, failovers: 0, cache: .Hit }
     }
     let failovers = 0u64
     for i in 0..targets.len() {
@@ -624,9 +634,9 @@ priv fn forward_with_cache(
         let usage = extract_usage(fetched.body)
         if fetched.raw_passthrough is .Some(raw_bytes) {
             std.sys.Net.send(client, raw_bytes.view_of()) catch {
-                std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: fetched.status, usage: usage, failovers: failovers }
+                std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: fetched.status, usage: usage, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
             }
-            return ForwardOutcome { forwarded: true, status: fetched.status, usage: usage, failovers: failovers }
+            return ForwardOutcome { forwarded: true, status: fetched.status, usage: usage, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
         }
         let entry = CacheEntry {
             key: key.clone(),
@@ -639,14 +649,14 @@ priv fn forward_with_cache(
         let _ = std.sync.Shared.with_mutex(cache, { mut c => cache_put(mut c, move entry.clone(), now_secs) })
         let response = cached_http_response(entry, "MISS")
         std.sys.Net.send(client, response) catch {
-            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: fetched.status, usage: usage, failovers: failovers }
+            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: fetched.status, usage: usage, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
         }
-        return ForwardOutcome { forwarded: true, status: fetched.status, usage: usage, failovers: failovers }
+        return ForwardOutcome { forwarded: true, status: fetched.status, usage: usage, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
     }
     reply(client, "502 Bad Gateway") catch {
-        std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: 502, usage: .None, failovers: failovers }
+        std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: 502, usage: .None, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
     }
-    ForwardOutcome { forwarded: true, status: 502, usage: .None, failovers: failovers }
+    ForwardOutcome { forwarded: true, status: 502, usage: .None, failovers: failovers, cache: .Miss, attempts: failovers + 1 }
 }
 
 test "canonical JSON produces identical cache keys across key order and whitespace" {

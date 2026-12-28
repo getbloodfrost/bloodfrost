@@ -30,10 +30,11 @@ priv struct McpToolCallParams {
 }
 
 priv struct McpTeamContext {
-    team_id: u64,
-    team_name: str,
-    allowed_models: Vec<str>,
-    restricted: bool,
+    team_id: u64 = 0,
+    team_name: str = "",
+    allowed_models: Vec<str> = [],
+    key_models: Vec<str> = [],
+    restricted: bool = true,
 }
 
 priv fn mcp_effective_prefix(server: McpServerDef) -> str {
@@ -81,6 +82,8 @@ priv fn mcp_server_allowed_for_team(server: McpServerDef, ctx: McpTeamContext) -
     let prefix = mcp_effective_prefix(server)
     let grant_name = "mcp:${server.name}"
     let grant_prefix = "mcp:$prefix"
+    if !ctx.key_models.is_empty() && !ctx.key_models.contains("mcp:*") &&
+        !ctx.key_models.contains(grant_name) && !ctx.key_models.contains(grant_prefix) { return false }
     let matched_grant = false
     for i in 0..ctx.allowed_models.len() {
         let item = ctx.allowed_models[i].clone()
@@ -355,12 +358,42 @@ priv fn mcp_relay_upstream_result(caller_id_raw: str, upstream_body: str) -> str
     jsonrpc_error_body(caller_id_raw, JSONRPC_INTERNAL_ERROR, "missing result in upstream MCP response")
 }
 
-priv fn mcp_http_post(addr: str, path: str, body: str) -> Option<str>
+priv struct McpTelemetry {
+    status: u64 = 200,
+    attempts: u64 = 0,
+    upstream: str = "",
+    error: str = "",
+}
+
+priv fn mcp_rpc_error(body: str) -> bool {
+    let doc = std.json.Doc.parse(body) ?? return true
+    doc.root().get("error").is_some() || doc.root().get("result").is_none()
+}
+
+priv fn mcp_exchange(server: McpServerDef, body: str, mut trace: McpTelemetry) -> Option<str>
+    needs { std.sys.Net } {
+    let status = 502u64
+    trace.attempts += 1
+    let response = mcp_http_post(server.addr, mcp_effective_path(server), body, mut status)
+    // An aggregated tools/list keeps the first failed server and status.
+    if trace.error.is_empty() {
+        trace.status = status
+        trace.upstream = server.name.clone()
+        if response is .Some(payload) {
+            if mcp_rpc_error(payload) { trace.error = "upstream_rpc_error" }
+        } else {
+            trace.error = "upstream_unavailable"
+        }
+    }
+    response
+}
+
+priv fn mcp_http_post(addr: str, path: str, body: str, mut status: u64) -> Option<str>
     needs { std.sys.Net } {
     let address = std.sys.SocketAddr.parse(addr) catch {
         std.Malformed { .. } => return .None
     }
-    let peer = std.sys.Net.connect(address, .None) catch {
+    let peer = std.sys.Net.connect(address, tcp_timeout()) catch {
         std.sys.IoError { .. } => return .None
     }
     defer std.sys.Net.close_quiet(move peer)
@@ -390,6 +423,7 @@ priv fn mcp_http_post(addr: str, path: str, body: str) -> Option<str>
         std.Malformed { .. } => return .None
     }
     let parsed = parse_upstream_http_headers(header_text)
+    if parsed.status > 0 { status = parsed.status }
     if parsed.status < 200 || parsed.status >= 300 { return .None }
 
     let body_start = header_end + 4
@@ -429,78 +463,11 @@ priv fn mcp_http_post(addr: str, path: str, body: str) -> Option<str>
 
 priv fn mcp_authenticate(dir: str, header_block: str) -> (u64, u64, McpTeamContext)
     needs { std.sys.Fs, std.sys.Clock } {
-    let empty_ctx = McpTeamContext {
-        team_id: 0,
-        team_name: "",
-        allowed_models: [],
-        restricted: true,
-    }
-    let token = extract_bearer(header_block) ?? ""
-    if token.is_empty() { return (0u64, 0u64, empty_ctx) }
-    let now_secs = now_epoch_secs()
-    let outcome = try {
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.with_lock(lock_file(dir), .Exclusive, { =>
-            let state = read_state_file(dir)?
-            let result = (0u64, 0u64, McpTeamContext {
-                team_id: 0,
-                team_name: "",
-                allowed_models: [],
-                restricted: true,
-            })
-            for i in 0..state.keys.len() {
-                if result.0 == 0 && verify_secret(state.keys[i], token) {
-                    if team_index(state, state.keys[i].team_id) is .Some(team_at) {
-                        let (rpm_ok, window_start, window_count) = rpm_allows(
-                            state.keys[i].rpm_limit,
-                            state.keys[i].window_start,
-                            state.keys[i].window_count,
-                            now_secs,
-                        )
-                        if (state.keys[i].max_requests > 0 && state.keys[i].requests >= state.keys[i].max_requests) ||
-                            (state.keys[i].max_tokens > 0 && state.keys[i].total_tokens >= state.keys[i].max_tokens) ||
-                            !rpm_ok {
-                            result = (3u64, 0u64, McpTeamContext {
-                                team_id: 0,
-                                team_name: "",
-                                allowed_models: [],
-                                restricted: true,
-                            })
-                        } else {
-                            state.keys[i].requests += 1
-                            state.keys[i].window_start = window_start
-                            state.keys[i].window_count = window_count
-                            let key_id = state.keys[i].id
-                            let ctx = McpTeamContext {
-                                team_id: state.teams[team_at].id,
-                                team_name: state.teams[team_at].name.clone(),
-                                allowed_models: state.teams[team_at].allowed_models.clone(),
-                                restricted: true,
-                            }
-                            write_state_file(dir, state)?
-                            result = (1u64, key_id, ctx)
-                        }
-                    } else {
-                        result = (2u64, 0u64, McpTeamContext {
-                            team_id: 0,
-                            team_name: "",
-                            allowed_models: [],
-                            restricted: true,
-                        })
-                    }
-                }
-            }
-            result
-        })?
-    } catch {
-        std.sys.IoError { .. } => return (0u64, 0u64, empty_ctx),
-        std.Malformed { .. } => return (0u64, 0u64, empty_ctx),
-        std.json.Bad { .. } => return (0u64, 0u64, empty_ctx),
-    }
-    outcome
+    let result = admit_request(dir, header_block, AdmissionRequest { endpoint: "/mcp", model: "mcp" })
+    (access_code(result.status), result.key_id, result.context)
 }
 
-priv fn mcp_dispatch_stateless(servers: Vec<McpServerDef>, ctx: McpTeamContext, body: str) -> (str, str)
+priv fn mcp_dispatch(servers: Vec<McpServerDef>, ctx: McpTeamContext, body: str, mut trace: McpTelemetry) -> (str, str)
     needs { std.sys.Net } {
     let parsed = parse_jsonrpc_request(body)
     if parsed is .Err { id_raw, code, message } {
@@ -513,6 +480,7 @@ priv fn mcp_dispatch_stateless(servers: Vec<McpServerDef>, ctx: McpTeamContext, 
         return (req.method, json_response("200 OK", jsonrpc_result_body(req.id_raw, mcp_initialize_result())))
     }
     if req.method == "notifications/initialized" {
+        trace.status = 202
         return (req.method, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     }
     if req.method == "ping" {
@@ -525,8 +493,7 @@ priv fn mcp_dispatch_stateless(servers: Vec<McpServerDef>, ctx: McpTeamContext, 
             let srv = servers[i].clone()
             if !mcp_server_allowed_for_team(srv, ctx) { continue }
             let prefix = mcp_effective_prefix(srv)
-            let path = mcp_effective_path(srv)
-            if mcp_http_post(srv.addr, path, list_req) is .Some(resp_body) {
+            if mcp_exchange(srv, list_req, mut trace) is .Some(resp_body) {
                 collected.push((prefix, resp_body))
             }
         }
@@ -544,8 +511,7 @@ priv fn mcp_dispatch_stateless(servers: Vec<McpServerDef>, ctx: McpTeamContext, 
             return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_FORBIDDEN, "forbidden: team not authorized for MCP server")))
         }
         let upstream_req = mcp_build_upstream_call_body(req.id_raw, upstream_tool, call.arguments_raw)
-        let path = mcp_effective_path(srv)
-        let .Some(upstream_resp) = mcp_http_post(srv.addr, path, upstream_req) else {
+        let .Some(upstream_resp) = mcp_exchange(srv, upstream_req, mut trace) else {
             return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_INTERNAL_ERROR, "upstream MCP server unavailable")))
         }
         let relayed = mcp_relay_upstream_result(req.id_raw, upstream_resp)
@@ -562,25 +528,49 @@ priv fn handle_mcp_stateless(cfg: GatewayConfig, body: str) -> str
         allowed_models: [],
         restricted: false,
     }
-    let (_, response) = mcp_dispatch_stateless(cfg.file_config.mcp_servers, ctx, body)
+    let trace = McpTelemetry {}
+    let (_, response) = mcp_dispatch(cfg.file_config.mcp_servers, ctx, body, mut trace)
     response
+}
+
+priv fn mcp_admission(servers: Vec<McpServerDef>, body: str) -> AdmissionRequest {
+    let request = AdmissionRequest { endpoint: "/mcp", model: "mcp:invalid" }
+    let .Ok { req } = parse_jsonrpc_request(body) else { return request }
+    let method = req.method
+    if method == "initialize" || method == "notifications/initialized" || method == "ping"
+        || method == "tools/list" || method == "tools/call" {
+        request.model = "mcp:$method"
+    }
+    if method == "tools/call" && mcp_parse_tool_call_params(req.params_raw) is .Some(call) {
+        if mcp_resolve_tool_route(servers, call.qualified_name) is .Some((server, _)) {
+            request.mcp_server = .Some(server)
+        }
+    }
+    request
 }
 
 priv fn handle_mcp_stateful(cfg: GatewayConfig, header: str, body: str) -> str
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let (access, key_id, ctx) = mcp_authenticate(cfg.state_dir, header)
-    if access == 0 {
-        return json_error("401 Unauthorized", "unauthorized", "invalid or missing virtual key")
+    let request = mcp_admission(cfg.file_config.mcp_servers, body)
+    let access = admit_request(cfg.state_dir, header, request)
+    if access.status != 200 { return admission_error(access) }
+    let timer = std.time.Timer.start()
+    let trace = McpTelemetry {}
+    let (_, response) = mcp_dispatch(cfg.file_config.mcp_servers, access.context, body, mut trace)
+    let elapsed = timer.elapsed_ms()
+    if trace.error.is_empty() && trace.status != 202 {
+        if (try response.split_once("\r\n\r\n")) is .Ok(parts) && mcp_rpc_error(parts.after) {
+            trace.error = "jsonrpc_error"
+        }
     }
-    if access == 2 {
-        return json_error("403 Forbidden", "forbidden", "team access denied")
+    let log = RequestLog {
+        id: 0, key_id: access.key_id, team_id: access.team_id,
+        model: request.model, status: trace.status, endpoint: "/mcp", provider: "mcp",
+        upstream: trace.upstream, attempts: trace.attempts, latency_ms: elapsed, cache_status: "bypass",
+        outcome: if trace.error.is_empty() { "ok" } else if trace.attempts > 0 { "upstream_error" } else { "error" },
+        error_code: trace.error,
     }
-    if access == 3 {
-        return json_error("429 Too Many Requests", "rate_limit_exceeded", "request budget exhausted")
-    }
-    let team_id = ctx.team_id
-    let (method, response) = mcp_dispatch_stateless(cfg.file_config.mcp_servers, ctx, body)
-    let _ = record_request(cfg.state_dir, key_id, team_id, "mcp:$method", 200, .None)
+    let _ = persist_log(cfg.state_dir, log, .None)
     response
 }
 

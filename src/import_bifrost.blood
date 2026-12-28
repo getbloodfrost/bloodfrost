@@ -872,6 +872,8 @@ priv fn import_audit_logs(root: std.json.DocNode, mut state: GatewayState, mut r
             id: id,
             actor: actor,
             action: action,
+            target_label: target.clone(),
+            timestamp: u64_field(entry, "timestamp"),
             target: target,
             detail: detail,
         })
@@ -931,6 +933,7 @@ priv fn apply_bifrost_json(
             actor: "import-bifrost",
             action: "import.bifrost",
             target: "state",
+            target_label: "Gateway state",
             detail: "teams=$teams_n keys=$keys_n",
         })
     }
@@ -942,7 +945,7 @@ priv fn apply_bifrost_json(
 }
 
 priv fn execute_import(cli: ImportCli) -> ImportReport
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let payload = std.sys.Fs.read_text(cli.input_path)?
     let _ = std.json.Doc.parse(payload)?
     if cli.dry_run {
@@ -970,8 +973,12 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
         routes: [],
     }
     let _ = transact(cli.state_dir, { mut state =>
+        let first = state.audit_logs.len()
         let applied = apply_bifrost_json(payload.clone(), cli.state_dir.clone(), false, mut state) catch {
             std.json.Bad { .. } => return "bad",
+        }
+        for i in first..state.audit_logs.len() {
+            if state.audit_logs[i].timestamp == 0 { state.audit_logs[i].timestamp = now_epoch_secs() }
         }
         out_report = applied.report
         out_cfg = applied.gateway_config
@@ -987,7 +994,7 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
 }
 
 pub fn run_import_bifrost_cli(args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let .Some(cli) = parse_import_cli(args) else {
         std.sys.Stdio.eprintln("usage: bloodfrost import-bifrost --input <path.json> --state <dir> [--out-config <gateway.json>] [--dry-run]")
         return 2u8

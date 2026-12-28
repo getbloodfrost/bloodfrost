@@ -1,0 +1,265 @@
+namespace mini_proxy
+
+priv struct LogQuery {
+    limit: u64 = 50,
+    before_id: u64 = 0,
+    team_id: u64 = 0,
+    key_id: u64 = 0,
+    model: str = "",
+    status: u64 = 0,
+    outcome: str = "",
+    since: u64 = 0,
+    until: u64 = std.u64.MAX,
+    action: str = "",
+    search: str = "",
+    window: str = "24h",
+}
+
+priv fn log_query(query: str) -> Option<LogQuery> {
+    let q = LogQuery {}
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let .Ok(fields) = try pair.split_once("=") else { return .None }
+        let .Some(key) = percent_decode(fields.before) else { return .None }
+        let .Some(value) = percent_decode(fields.after.replace("+", " ")) else { return .None }
+        if key == "model" { q.model = value.clone() }
+        else if key == "outcome" { q.outcome = value.clone() }
+        else if key == "action" { q.action = value.clone() }
+        else if key == "search" { q.search = std.text.ascii_lower_str(value) }
+        else if key == "window" { q.window = value.clone() }
+        else if key == "page_format" && value == "envelope" { continue }
+        else {
+            let parsed: Option<u64> = try std.num.parse_u64(value)
+            let .Some(n) = parsed else { return .None }
+            if key == "since" { q.since = n }
+            else if key == "until" { q.until = n }
+            else if n == 0 { return .None }
+            else if key == "limit" { q.limit = if n > 100 { 100 } else { n } }
+            else if key == "before_id" { q.before_id = n }
+            else if key == "team_id" { q.team_id = n }
+            else if key == "key_id" { q.key_id = n }
+            else if key == "status" { q.status = n }
+            else { return .None }
+        }
+    }
+    .Some(q)
+}
+
+priv fn visible_log(state: GatewayState, actor: User, entry: RequestLog) -> bool {
+    if is_admin(actor.role) { return true }
+    let .Some(team) = team_index(state, entry.team_id) else { return false }
+    let .Some(role) = team_member_role(state.teams[team], actor.id) else { return false }
+    if is_team_admin_role(role) { return true }
+    let .Some(key) = key_index(state, entry.key_id) else { return false }
+    state.keys[key].team_id == entry.team_id && state.keys[key].owner_user_id == actor.id
+}
+
+priv fn matches_log(q: LogQuery, log: RequestLog) -> bool {
+    (q.team_id == 0 || q.team_id == log.team_id) && (q.key_id == 0 || q.key_id == log.key_id)
+        && (q.model.is_empty() || q.model == log.model) && (q.status == 0 || q.status == log.status)
+        && (q.outcome.is_empty() || q.outcome == log.outcome)
+        && log.timestamp >= q.since && log.timestamp <= q.until
+        && (q.search.is_empty() || std.text.ascii_lower_str(std.json.encode(log)).contains(q.search))
+}
+
+@derive(Copy)
+priv struct LogRow {
+    index: u64,
+    timestamp: u64,
+    id: u64,
+}
+
+// Cursor position follows the same order as the response, even for imported
+// records whose timestamps are out of allocation order.
+priv fn render_page(state: GatewayState, move rows: Vec<LogRow>, q: LogQuery, retained: u64, audit: bool, bare: bool) -> str {
+    rows.sort_by({ a, b =>
+        if a.timestamp > b.timestamp || (a.timestamp == b.timestamp && a.id > b.id) { Ordering.Less }
+        else if a.timestamp == b.timestamp && a.id == b.id { Ordering.Equal }
+        else { Ordering.Greater }
+    })
+    let start = 0u64
+    if q.before_id > 0 {
+        while start < rows.len() && rows[start].id != q.before_id { start += 1 }
+        if start < rows.len() { start += 1 }
+    }
+    let end = if bare || start + q.limit >= rows.len() { rows.len() } else { start + q.limit }
+    let body = if audit && !bare { "{\"audit_logs\":[" } else { "{\"logs\":[" }
+    for i in start..end {
+        if i > start { body.push(",") }
+        let at = rows[i].index
+        if audit { body.push(std.json.encode(state.audit_logs[at])) }
+        else { body.push(std.json.encode(state.request_logs[at])) }
+    }
+    body.push("]")
+    if !bare {
+        body.push(",\"total_matched\":")
+        body.push_u64(rows.len())
+        body.push(",\"next_before_id\":")
+        if end < rows.len() {
+            body.push_u64(rows[end - 1].id)
+            body.push(",\"has_more\":true")
+        } else {
+            body.push("null,\"has_more\":false")
+        }
+        if !audit {
+            body.push(",\"total_retained\":")
+            body.push_u64(retained)
+            body.push(",\"retention_limit\":")
+            body.push_u64(LOG_RETENTION)
+        }
+    }
+    body.push("}")
+    json_response("200 OK", body)
+}
+
+priv struct GovernancePath {
+    path: str,
+    query: str,
+}
+
+priv fn governance_response(dir: str, header: str, route: GovernancePath) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let .Some(actor) = principal(state, extract_bearer(header) ?? "") else { return unauthorized() }
+    let audit = route.path == "/api/governance/audit-logs"
+    if audit && !is_admin(actor.role) { return forbidden() }
+    let .Some(q) = log_query(route.query) else { return json_error("400 Bad Request", "invalid_query", "invalid log query") }
+    let rows: Vec<LogRow> = []
+    if audit {
+        for i in 0..state.audit_logs.len() {
+            let entry = state.audit_logs[i]
+            if !q.action.is_empty() && entry.action != q.action { continue }
+            if !q.search.is_empty() && !std.text.ascii_lower_str(std.json.encode(entry)).contains(q.search) { continue }
+            rows.push(LogRow { index: i, timestamp: entry.timestamp, id: entry.id })
+        }
+        return render_page(state, move rows, q, 0, true, route.query.is_empty())
+    }
+    let detail = id_after(route.path, "/api/governance/logs/") ?? 0
+    let retained = 0u64
+    let coverage = 0u64
+    for i in 0..state.request_logs.len() {
+        let log = state.request_logs[i]
+        if !visible_log(state, actor, log) { continue }
+        if detail > 0 && detail == log.id { return json_response("200 OK", std.json.encode(log)) }
+        retained += 1
+        if log.timestamp > 0 && (coverage == 0 || log.timestamp < coverage) { coverage = log.timestamp }
+        if matches_log(q, log) { rows.push(LogRow { index: i, timestamp: log.timestamp, id: log.id }) }
+    }
+    if route.path == "/api/governance/timeseries" {
+        return timeseries(state.request_logs, rows, q.window, coverage, now_epoch_secs())
+    }
+    if route.path != "/api/governance/logs" { return json_error("404 Not Found", "not_found", "log not found") }
+    render_page(state, move rows, q, retained, false, route.query.is_empty())
+}
+
+@derive(Copy, std.Json)
+priv struct TimeBucket {
+    timestamp: u64,
+    requests: u64 = 0,
+    errors: u64 = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    latency_avg_ms: u64 = 0,
+    latency_samples: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ModelStats {
+    model: str,
+    requests: u64 = 0,
+    errors: u64 = 0,
+    total_tokens: u64 = 0,
+    latency_avg_ms: u64 = 0,
+    latency_samples: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Summary {
+    requests: u64 = 0,
+    errors: u64 = 0,
+    error_rate: f64 = 0.0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    latency_avg_ms: u64 = 0,
+    latency_p50_ms: u64 = 0,
+    latency_p95_ms: u64 = 0,
+    failovers: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct TimeSeries {
+    window: str,
+    bucket_seconds: u64,
+    coverage_start: u64,
+    retention_limit: u64 = LOG_RETENTION,
+    partial: bool,
+    summary: Summary = Summary {},
+    by_model: Vec<ModelStats> = [],
+    buckets: Vec<TimeBucket> = [],
+}
+
+priv fn timeseries(logs: Vec<RequestLog>, rows: Vec<LogRow>, window: str, coverage: u64, now: u64) -> str {
+    let (step, count) = if window == "1h" { (60u64, 60u64) }
+        else if window == "24h" { (3600u64, 24u64) }
+        else if window == "7d" { (21600u64, 28u64) }
+        else if window == "30d" { (86400u64, 30u64) }
+        else { return json_error("400 Bad Request", "invalid_window", "unknown time window") }
+    let start = if now >= step * count { now - step * count + 1 } else { 0u64 }
+    let series = TimeSeries {
+        window: window.clone(), bucket_seconds: step, coverage_start: coverage,
+        partial: coverage == 0 || coverage > start,
+    }
+    for i in 0..count { series.buckets.push(TimeBucket { timestamp: start + i * step }) }
+    let samples: Vec<u64> = []
+    for row in rows {
+        if row.timestamp < start || row.timestamp > now || row.timestamp == 0 { continue }
+        let log = logs[row.index]
+        let b = (row.timestamp - start) / step
+        let m = for i in 0..series.by_model.len() {
+            if series.by_model[i].model == log.model { break i }
+        } else { series.by_model.len() }
+        if m == series.by_model.len() { series.by_model.push(ModelStats { model: log.model.clone() }) }
+        let err = if log.status >= 400 || (!log.outcome.is_empty() && log.outcome != "ok") { 1u64 } else { 0u64 }
+        series.summary.requests += 1
+        series.summary.errors += err
+        series.summary.failovers = saturating_add_u64(series.summary.failovers, log.failovers)
+        series.summary.prompt_tokens = saturating_add_u64(series.summary.prompt_tokens, log.prompt_tokens)
+        series.summary.completion_tokens = saturating_add_u64(series.summary.completion_tokens, log.completion_tokens)
+        series.summary.total_tokens = saturating_add_u64(series.summary.total_tokens, log.total_tokens)
+        series.buckets[b].requests += 1
+        series.buckets[b].errors += err
+        series.buckets[b].prompt_tokens = saturating_add_u64(series.buckets[b].prompt_tokens, log.prompt_tokens)
+        series.buckets[b].completion_tokens = saturating_add_u64(series.buckets[b].completion_tokens, log.completion_tokens)
+        series.buckets[b].total_tokens = saturating_add_u64(series.buckets[b].total_tokens, log.total_tokens)
+        series.by_model[m].requests += 1
+        series.by_model[m].errors += err
+        series.by_model[m].total_tokens = saturating_add_u64(series.by_model[m].total_tokens, log.total_tokens)
+        if log.metadata_version > 0 && log.outcome != "forbidden" && log.outcome != "rate_limited" {
+            samples.push(log.latency_ms)
+            series.summary.latency_avg_ms = saturating_add_u64(series.summary.latency_avg_ms, log.latency_ms)
+            series.buckets[b].latency_samples += 1
+            series.buckets[b].latency_avg_ms = saturating_add_u64(series.buckets[b].latency_avg_ms, log.latency_ms)
+            series.by_model[m].latency_samples += 1
+            series.by_model[m].latency_avg_ms = saturating_add_u64(series.by_model[m].latency_avg_ms, log.latency_ms)
+        }
+    }
+    for i in 0..count {
+        let n = series.buckets[i].latency_samples
+        if n > 0 { series.buckets[i].latency_avg_ms /= n }
+    }
+    for i in 0..series.by_model.len() {
+        let n = series.by_model[i].latency_samples
+        if n > 0 { series.by_model[i].latency_avg_ms /= n }
+    }
+    if series.summary.requests > 0 { series.summary.error_rate = series.summary.errors.to_f64() / series.summary.requests.to_f64() }
+    if !samples.is_empty() {
+        samples.sort()
+        let n = samples.len()
+        series.summary.latency_avg_ms /= n
+        series.summary.latency_p50_ms = samples[(n * 50 + 99) / 100 - 1]
+        series.summary.latency_p95_ms = samples[(n * 95 + 99) / 100 - 1]
+    }
+    json_response("200 OK", std.json.encode(series))
+}

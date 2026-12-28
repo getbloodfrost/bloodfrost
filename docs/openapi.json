@@ -395,35 +395,21 @@
         "description": "Administrator only.",
         "operationId": "setUserStatus",
         "security": [{"sessionAuth": []}],
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {"type": "integer", "minimum": 1}
-          }
-        ],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
         "requestBody": {
           "required": true,
-          "content": {
-            "application/json": {
-              "schema": {"$ref": "#/components/schemas/UserStatus"}
-            }
-          }
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UserStatus"}}}
         },
         "responses": {
           "200": {
             "description": "Updated user",
-            "content": {
-              "application/json": {
-                "schema": {"$ref": "#/components/schemas/User"}
-              }
-            }
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}
           },
           "400": {"$ref": "#/components/responses/BadRequest"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/NotFound"}
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"}
         }
       }
     },
@@ -526,17 +512,13 @@
       "get": {
         "tags": ["Virtual keys"],
         "summary": "List visible virtual keys",
-        "description": "Administrators see all keys; team members see keys belonging to their teams. Secret material is not returned.",
+        "description": "Global administrators see all records. Team administrators see team records. Members see their own keys while on the team.",
         "operationId": "listVirtualKeys",
         "security": [{"sessionAuth": []}],
         "responses": {
           "200": {
             "description": "Visible virtual keys",
-            "content": {
-              "application/json": {
-                "schema": {"$ref": "#/components/schemas/KeysResponse"}
-              }
-            }
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KeysResponse"}}}
           },
           "401": {"$ref": "#/components/responses/Unauthorized"}
         }
@@ -549,20 +531,12 @@
         "security": [{"sessionAuth": []}],
         "requestBody": {
           "required": true,
-          "content": {
-            "application/json": {
-              "schema": {"$ref": "#/components/schemas/VirtualKeyInput"}
-            }
-          }
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VirtualKeyInput"}}}
         },
         "responses": {
           "201": {
             "description": "Virtual key created with its one-time secret",
-            "content": {
-              "application/json": {
-                "schema": {"$ref": "#/components/schemas/KeySecret"}
-              }
-            }
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KeySecret"}}}
           },
           "400": {"$ref": "#/components/responses/BadRequest"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
@@ -575,29 +549,19 @@
       "post": {
         "tags": ["Virtual keys"],
         "summary": "Rotate a virtual key secret",
-        "description": "Administrators and members of the key's team may rotate it. The new secret is returned once.",
+        "description": "Owners and team or global administrators may rotate active keys. Revoked keys return 409 key_revoked.",
         "operationId": "rotateVirtualKey",
         "security": [{"sessionAuth": []}],
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {"type": "integer", "minimum": 1}
-          }
-        ],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
         "responses": {
           "200": {
             "description": "Rotated virtual key with its new one-time secret",
-            "content": {
-              "application/json": {
-                "schema": {"$ref": "#/components/schemas/KeySecret"}
-              }
-            }
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KeySecret"}}}
           },
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/NotFound"}
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"}
         }
       }
     },
@@ -605,47 +569,54 @@
       "delete": {
         "tags": ["Virtual keys"],
         "summary": "Revoke a virtual key",
-        "description": "Administrators and members of the key's team may revoke it.",
+        "description": "Owners and team or global administrators may revoke keys.",
         "operationId": "revokeVirtualKey",
         "security": [{"sessionAuth": []}],
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {"type": "integer", "minimum": 1}
-          }
-        ],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
         "responses": {
           "200": {
             "description": "Revoked virtual key",
-            "content": {
-              "application/json": {
-                "schema": {"$ref": "#/components/schemas/VirtualKey"}
-              }
-            }
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VirtualKey"}}}
           },
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"}
         }
+      },
+      "patch": {
+        "tags": ["Virtual keys"],
+        "summary": "Edit key name or policy",
+        "operationId": "updateVirtualKey",
+        "security": [{"sessionAuth": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VirtualKeyPatch"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Edit key name or policy",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VirtualKey"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        },
+        "description": "Members may rename their own keys. Team and global administrators may edit policy. Zero clears a limit or expiry. An empty model list inherits team policy."
       }
     },
     "/api/governance/usage": {
       "get": {
         "tags": ["Governance"],
         "summary": "List key usage and budgets",
-        "description": "Administrators see all usage; team members see usage for their teams.",
+        "description": "Global administrators see all records. Team administrators see team records. Members see their own keys while on the team.",
         "operationId": "listUsage",
         "security": [{"sessionAuth": []}],
         "responses": {
           "200": {
             "description": "Visible key usage records",
-            "content": {
-              "application/json": {
-                "schema": {"$ref": "#/components/schemas/UsageResponse"}
-              }
-            }
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UsageResponse"}}}
           },
           "401": {"$ref": "#/components/responses/Unauthorized"}
         }
@@ -655,27 +626,41 @@
       "get": {
         "tags": ["Governance"],
         "summary": "List request logs",
-        "description": "Administrators see all logs; team members see logs for their teams. Retained request logs are capped at 500 entries.",
+        "description": "Global administrators see all records. Team administrators see team records. Members see their own keys while on the team. Newest first by timestamp and id. Bare requests return the logs field. Any query selects a cursor page.",
         "operationId": "listRequestLogs",
         "security": [{"sessionAuth": []}],
         "responses": {
           "200": {
             "description": "Visible request logs",
-            "content": {
-              "application/json": {
-                "schema": {"$ref": "#/components/schemas/LogsResponse"}
-              }
-            }
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LogsResponse"}}}
           },
-          "401": {"$ref": "#/components/responses/Unauthorized"}
-        }
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "400": {"$ref": "#/components/responses/BadRequest"}
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {"type": "integer", "minimum": 1, "default": 50, "description": "Capped at 100"}
+          },
+          {"name": "before_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "page_format", "in": "query", "schema": {"type": "string", "enum": ["envelope"]}},
+          {"name": "team_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+          {"name": "key_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "status", "in": "query", "schema": {"type": "integer", "minimum": 0}},
+          {"name": "outcome", "in": "query", "schema": {"type": "string"}},
+          {"name": "since", "in": "query", "schema": {"type": "integer", "minimum": 0}},
+          {"name": "until", "in": "query", "schema": {"type": "integer", "minimum": 0}}
+        ]
       }
     },
     "/api/governance/audit-logs": {
       "get": {
         "tags": ["Governance"],
         "summary": "List audit logs",
-        "description": "Administrator only.",
+        "description": "Administrator only. Newest first by timestamp and id. Bare requests return the logs field. Any query selects a cursor page.",
         "operationId": "listAuditLogs",
         "security": [{"sessionAuth": []}],
         "responses": {
@@ -683,12 +668,123 @@
             "description": "Audit log entries",
             "content": {
               "application/json": {
-                "schema": {"$ref": "#/components/schemas/AuditResponse"}
+                "schema": {"oneOf": [{"$ref": "#/components/schemas/AuditResponse"}, {"$ref": "#/components/schemas/AuditPage"}]}
               }
             }
           },
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "400": {"$ref": "#/components/responses/BadRequest"}
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {"type": "integer", "minimum": 1, "default": 50, "description": "Capped at 100"}
+          },
+          {"name": "before_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "page_format", "in": "query", "schema": {"type": "string", "enum": ["envelope"]}},
+          {"name": "action", "in": "query", "schema": {"type": "string"}}
+        ]
+      }
+    },
+    "/api/providers/health": {
+      "post": {
+        "tags": ["Management"],
+        "summary": "Probe configured upstreams as a global administrator",
+        "operationId": "checkProviders",
+        "security": [{"sessionAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {"type": "object", "properties": {"upstream": {"type": "string"}}, "additionalProperties": false},
+                  {"type": "string", "enum": ["all"]}
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Probe configured upstreams as a global administrator",
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/HealthCheck"}}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
+    "/api/playground/chat": {
+      "post": {
+        "tags": ["Console"],
+        "summary": "Run chat with an owned key or an administrator-accessible ownerless key",
+        "operationId": "playgroundChat",
+        "security": [{"sessionAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlaygroundRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream completion response, or an SSE stream when requested",
+            "content": {
+              "application/json": {"schema": {"type": "object", "additionalProperties": true}},
+              "text/event-stream": {"schema": {"type": "string"}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"$ref": "#/components/responses/RateLimit"}
+        }
+      }
+    },
+    "/api/governance/logs/{id}": {
+      "get": {
+        "tags": ["Governance"],
+        "summary": "Get a visible request log",
+        "operationId": "getRequestLog",
+        "security": [{"sessionAuth": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
+        "responses": {
+          "200": {
+            "description": "Get a visible request log",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RequestLog"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/governance/timeseries": {
+      "get": {
+        "tags": ["Governance"],
+        "summary": "Aggregate visible retained requests",
+        "operationId": "getUsageTimeSeries",
+        "security": [{"sessionAuth": []}],
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "schema": {"type": "string", "enum": ["1h", "24h", "7d", "30d"], "default": "24h"}
+          },
+          {"name": "team_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+          {"name": "key_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Aggregate visible retained requests",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TimeSeries"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"}
         }
       }
     },
@@ -880,10 +976,14 @@
       },
       "Upstream": {
         "type": "object",
-        "required": ["name", "addr"],
+        "required": ["name", "addr", "provider", "tls", "auth_declared", "auth_configured"],
         "properties": {
           "name": {"type": "string"},
-          "addr": {"type": "string", "description": "Upstream host and port"}
+          "addr": {"type": "string", "description": "Masked as an empty string except for global administrators"},
+          "provider": {"type": "string"},
+          "tls": {"type": "boolean"},
+          "auth_declared": {"type": "boolean"},
+          "auth_configured": {"type": "boolean"}
         }
       },
       "RouteTarget": {
@@ -907,16 +1007,12 @@
       },
       "ProviderDocument": {
         "type": "object",
-        "required": ["upstreams", "routes"],
+        "required": ["upstreams", "routes", "mcp_servers", "zero_log"],
         "properties": {
-          "upstreams": {
-            "type": "array",
-            "items": {"$ref": "#/components/schemas/Upstream"}
-          },
-          "routes": {
-            "type": "array",
-            "items": {"$ref": "#/components/schemas/Route"}
-          }
+          "upstreams": {"type": "array", "items": {"$ref": "#/components/schemas/Upstream"}},
+          "routes": {"type": "array", "items": {"$ref": "#/components/schemas/Route"}},
+          "mcp_servers": {"type": "array", "items": {"$ref": "#/components/schemas/McpServerInfo"}},
+          "zero_log": {"type": "boolean"}
         }
       },
       "Credentials": {
@@ -1042,27 +1138,67 @@
           "name": {"type": "string"},
           "max_requests": {"type": "integer", "minimum": 0, "default": 0},
           "max_tokens": {"type": "integer", "minimum": 0, "default": 0},
-          "rpm_limit": {"type": "integer", "minimum": 0, "default": 0}
+          "rpm_limit": {"type": "integer", "minimum": 0, "default": 0},
+          "expires_at": {"type": "integer", "minimum": 0},
+          "allowed_models": {"type": "array", "items": {"type": "string"}}
         }
       },
       "VirtualKey": {
         "type": "object",
-        "required": ["id", "team_id", "name", "revoked"],
+        "required": [
+          "id",
+          "key_id",
+          "team_id",
+          "owner_user_id",
+          "name",
+          "max_requests",
+          "max_tokens",
+          "rpm_limit",
+          "expires_at",
+          "allowed_models",
+          "revoked",
+          "key_prefix",
+          "created_at",
+          "last_used_at",
+          "requests",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "rpm_used",
+          "rpm_reset_at"
+        ],
         "properties": {
           "id": {"type": "integer", "minimum": 1},
+          "key_id": {"type": "integer", "minimum": 1},
           "team_id": {"type": "integer", "minimum": 1},
+          "owner_user_id": {"type": "integer", "minimum": 0},
           "name": {"type": "string"},
-          "revoked": {"type": "boolean"}
+          "max_requests": {"type": "integer", "minimum": 0},
+          "max_tokens": {"type": "integer", "minimum": 0},
+          "rpm_limit": {"type": "integer", "minimum": 0},
+          "expires_at": {"type": "integer", "minimum": 0},
+          "allowed_models": {"type": "array", "items": {"type": "string"}},
+          "revoked": {"type": "boolean"},
+          "key_prefix": {"type": "string"},
+          "created_at": {"type": "integer", "minimum": 0},
+          "last_used_at": {"type": "integer", "minimum": 0},
+          "requests": {"type": "integer", "minimum": 0},
+          "prompt_tokens": {"type": "integer", "minimum": 0},
+          "completion_tokens": {"type": "integer", "minimum": 0},
+          "total_tokens": {"type": "integer", "minimum": 0},
+          "rpm_used": {"type": "integer", "minimum": 0},
+          "rpm_reset_at": {"type": "integer", "minimum": 0}
         }
       },
       "KeySecret": {
         "type": "object",
-        "required": ["id", "team_id", "name", "key"],
+        "required": ["id", "team_id", "name", "key", "owner_user_id"],
         "properties": {
           "id": {"type": "integer", "minimum": 1},
           "team_id": {"type": "integer", "minimum": 1},
           "name": {"type": "string"},
-          "key": {"type": "string", "description": "One-time virtual key secret"}
+          "key": {"type": "string", "description": "One-time virtual key secret"},
+          "owner_user_id": {"type": "integer", "minimum": 0}
         }
       },
       "KeysResponse": {
@@ -1075,21 +1211,7 @@
           }
         }
       },
-      "Usage": {
-        "type": "object",
-        "required": ["key_id", "team_id", "requests", "max_requests", "prompt_tokens", "completion_tokens", "total_tokens", "max_tokens", "rpm_limit"],
-        "properties": {
-          "key_id": {"type": "integer", "minimum": 1},
-          "team_id": {"type": "integer", "minimum": 1},
-          "requests": {"type": "integer", "minimum": 0},
-          "max_requests": {"type": "integer", "minimum": 0},
-          "prompt_tokens": {"type": "integer", "minimum": 0},
-          "completion_tokens": {"type": "integer", "minimum": 0},
-          "total_tokens": {"type": "integer", "minimum": 0},
-          "max_tokens": {"type": "integer", "minimum": 0},
-          "rpm_limit": {"type": "integer", "minimum": 0}
-        }
-      },
+      "Usage": {"$ref": "#/components/schemas/VirtualKey"},
       "UsageResponse": {
         "type": "object",
         "required": ["usage"],
@@ -1102,7 +1224,31 @@
       },
       "RequestLog": {
         "type": "object",
-        "required": ["id", "key_id", "team_id", "model", "status", "prompt_tokens", "completion_tokens", "total_tokens", "timestamp"],
+        "required": [
+          "id",
+          "key_id",
+          "team_id",
+          "model",
+          "status",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "timestamp",
+          "metadata_version",
+          "request_id",
+          "endpoint",
+          "upstream",
+          "upstream_model",
+          "provider",
+          "latency_ms",
+          "stream",
+          "attempts",
+          "failovers",
+          "cache_status",
+          "usage_known",
+          "error_code",
+          "outcome"
+        ],
         "properties": {
           "id": {"type": "integer", "minimum": 1},
           "key_id": {"type": "integer", "minimum": 1},
@@ -1112,23 +1258,42 @@
           "prompt_tokens": {"type": "integer", "minimum": 0},
           "completion_tokens": {"type": "integer", "minimum": 0},
           "total_tokens": {"type": "integer", "minimum": 0},
-          "timestamp": {"type": "integer", "minimum": 0, "description": "Unix timestamp in seconds"}
+          "timestamp": {"type": "integer", "minimum": 0, "description": "Unix timestamp in seconds"},
+          "metadata_version": {"type": "integer", "minimum": 0},
+          "request_id": {"type": "string"},
+          "endpoint": {"type": "string"},
+          "upstream": {"type": "string"},
+          "upstream_model": {"type": "string"},
+          "provider": {"type": "string"},
+          "latency_ms": {"type": "integer", "minimum": 0},
+          "stream": {"type": "boolean"},
+          "attempts": {"type": "integer", "minimum": 0},
+          "failovers": {"type": "integer", "minimum": 0},
+          "cache_status": {"type": "string", "enum": ["", "hit", "miss", "bypass"]},
+          "usage_known": {"type": "boolean"},
+          "error_code": {"type": "string"},
+          "outcome": {"type": "string", "enum": ["", "ok", "upstream_error", "rate_limited", "forbidden", "cancelled", "error"]}
         }
       },
       "LogsResponse": {
         "type": "object",
         "required": ["logs"],
         "properties": {
-          "logs": {
-            "type": "array",
-            "items": {"$ref": "#/components/schemas/RequestLog"}
-          }
+          "logs": {"type": "array", "items": {"$ref": "#/components/schemas/RequestLog"}},
+          "next_before_id": {"type": ["integer", "null"]},
+          "has_more": {"type": "boolean"},
+          "total_matched": {"type": "integer", "minimum": 0},
+          "total_retained": {"type": "integer", "minimum": 0},
+          "retention_limit": {"type": "integer", "minimum": 0}
         }
       },
       "AuditLog": {
         "type": "object",
-        "required": ["actor", "action", "target", "detail"],
+        "required": ["id", "timestamp", "target_label", "actor", "action", "target", "detail"],
         "properties": {
+          "id": {"type": "integer", "minimum": 1},
+          "timestamp": {"type": "integer", "minimum": 0},
+          "target_label": {"type": "string"},
           "actor": {"type": "string"},
           "action": {"type": "string"},
           "target": {"type": "string"},
@@ -1143,6 +1308,148 @@
             "type": "array",
             "items": {"$ref": "#/components/schemas/AuditLog"}
           }
+        }
+      },
+      "VirtualKeyPatch": {
+        "type": "object",
+        "minProperties": 1,
+        "properties": {
+          "name": {"type": "string"},
+          "max_requests": {"type": "integer", "minimum": 0},
+          "max_tokens": {"type": "integer", "minimum": 0},
+          "rpm_limit": {"type": "integer", "minimum": 0},
+          "expires_at": {"type": "integer", "minimum": 0},
+          "allowed_models": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "McpServerInfo": {
+        "type": "object",
+        "required": ["name", "prefix", "endpoint", "enabled"],
+        "properties": {
+          "name": {"type": "string"},
+          "prefix": {"type": "string"},
+          "endpoint": {"type": "string"},
+          "enabled": {"type": "boolean"}
+        }
+      },
+      "HealthCheck": {
+        "type": "object",
+        "required": ["name", "status", "latency_ms", "checked_at", "check", "error_code"],
+        "properties": {
+          "name": {"type": "string"},
+          "status": {"type": "string", "enum": ["reachable", "unreachable"]},
+          "latency_ms": {"type": "integer", "minimum": 0},
+          "checked_at": {"type": "integer", "minimum": 0},
+          "check": {"type": "string", "enum": ["tcp", "tls"]},
+          "error_code": {"type": "string"}
+        }
+      },
+      "PlaygroundRequest": {
+        "type": "object",
+        "required": ["key_id", "model", "messages"],
+        "additionalProperties": false,
+        "properties": {
+          "key_id": {"type": "integer", "minimum": 1},
+          "model": {"type": "string"},
+          "messages": {"type": "array", "items": {"$ref": "#/components/schemas/ChatMessage"}, "minItems": 1},
+          "temperature": {"type": "number"},
+          "max_tokens": {"type": "integer", "minimum": 0},
+          "stream": {"type": "boolean"}
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "required": ["audit_logs", "next_before_id", "has_more", "total_matched"],
+        "properties": {
+          "audit_logs": {"type": "array", "items": {"$ref": "#/components/schemas/AuditLog"}},
+          "next_before_id": {"type": ["integer", "null"]},
+          "has_more": {"type": "boolean"},
+          "total_matched": {"type": "integer", "minimum": 0}
+        }
+      },
+      "UsageBucket": {
+        "type": "object",
+        "required": [
+          "timestamp",
+          "requests",
+          "errors",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "latency_avg_ms",
+          "latency_samples"
+        ],
+        "properties": {
+          "timestamp": {"type": "integer", "minimum": 0},
+          "requests": {"type": "integer", "minimum": 0},
+          "errors": {"type": "integer", "minimum": 0},
+          "prompt_tokens": {"type": "integer", "minimum": 0},
+          "completion_tokens": {"type": "integer", "minimum": 0},
+          "total_tokens": {"type": "integer", "minimum": 0},
+          "latency_avg_ms": {"type": "integer", "minimum": 0},
+          "latency_samples": {"type": "integer", "minimum": 0}
+        }
+      },
+      "UsageSummary": {
+        "type": "object",
+        "required": [
+          "requests",
+          "errors",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "latency_avg_ms",
+          "error_rate",
+          "latency_p50_ms",
+          "latency_p95_ms",
+          "failovers"
+        ],
+        "properties": {
+          "requests": {"type": "integer", "minimum": 0},
+          "errors": {"type": "integer", "minimum": 0},
+          "prompt_tokens": {"type": "integer", "minimum": 0},
+          "completion_tokens": {"type": "integer", "minimum": 0},
+          "total_tokens": {"type": "integer", "minimum": 0},
+          "latency_avg_ms": {"type": "integer", "minimum": 0},
+          "error_rate": {"type": "number"},
+          "latency_p50_ms": {"type": "integer", "minimum": 0},
+          "latency_p95_ms": {"type": "integer", "minimum": 0},
+          "failovers": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ModelUsage": {
+        "type": "object",
+        "required": ["model", "requests", "errors", "total_tokens", "latency_avg_ms", "latency_samples"],
+        "properties": {
+          "model": {"type": "string"},
+          "requests": {"type": "integer", "minimum": 0},
+          "errors": {"type": "integer", "minimum": 0},
+          "total_tokens": {"type": "integer", "minimum": 0},
+          "latency_avg_ms": {"type": "integer", "minimum": 0},
+          "latency_samples": {"type": "integer", "minimum": 0}
+        }
+      },
+      "TimeSeries": {
+        "type": "object",
+        "required": [
+          "window",
+          "bucket_seconds",
+          "coverage_start",
+          "retention_limit",
+          "partial",
+          "summary",
+          "by_model",
+          "buckets"
+        ],
+        "properties": {
+          "window": {"type": "string", "enum": ["1h", "24h", "7d", "30d"]},
+          "bucket_seconds": {"type": "integer", "minimum": 0},
+          "coverage_start": {"type": "integer", "minimum": 0},
+          "retention_limit": {"type": "integer", "minimum": 0},
+          "partial": {"type": "boolean"},
+          "summary": {"$ref": "#/components/schemas/UsageSummary"},
+          "by_model": {"type": "array", "items": {"$ref": "#/components/schemas/ModelUsage"}},
+          "buckets": {"type": "array", "items": {"$ref": "#/components/schemas/UsageBucket"}}
         }
       },
       "JsonRpcRequest": {

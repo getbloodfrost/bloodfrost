@@ -305,46 +305,105 @@ pub fn config_model_list(cfg: FileGatewayConfig) -> str {
     models
 }
 
-priv fn public_upstream_json(u: UpstreamDef) -> str {
-    let body = "{\"name\":"
-    body.push(std.json.encode(u.name.clone()))
-    body.push(",\"addr\":")
-    body.push(std.json.encode(effective_upstream_addr(u)))
-    let kind = normalize_provider_kind(u.provider)
-    if kind != "openai_compat" {
-        body.push(",\"provider\":")
-        body.push(std.json.encode(kind))
-    }
-    if u.tls || effective_upstream_addr(u).starts_with("https://") {
-        body.push(",\"tls\":true")
-    }
-    if !u.api_key.is_empty() || !u.api_key_env.is_empty() {
-        body.push(",\"auth_configured\":true")
-    }
-    body.push("}")
-    body
+@derive(std.Json)
+priv struct ProviderInfo {
+    name: str,
+    addr: str,
+    provider: str,
+    tls: bool,
+    auth_declared: bool,
+    auth_configured: bool,
 }
 
-priv fn providers_json(cfg: FileGatewayConfig) -> str {
-    let body = "["
-    for i in 0..cfg.upstreams.len() {
-        if i > 0 { body.push(",") }
-        body.push(public_upstream_json(cfg.upstreams[i]))
+@derive(std.Json)
+priv struct McpInfo {
+    name: str,
+    prefix: str,
+    endpoint: str,
+    enabled: bool,
+}
+
+@derive(std.Json)
+priv struct ProviderDocument {
+    upstreams: Vec<ProviderInfo> = [],
+    routes: Vec<ModelRoute>,
+    zero_log: bool,
+    mcp_servers: Vec<McpInfo> = [],
+}
+
+// Only include the authority for admins. Configured paths and queries can
+// contain credentials, even when there is no separate API key.
+priv fn provider_document(cfg: FileGatewayConfig, admin: bool) -> ProviderDocument {
+    let doc = ProviderDocument { routes: cfg.routes.clone(), zero_log: cfg.zero_log }
+    for u in cfg.upstreams {
+        let .Some(ep) = resolve_upstream_endpoint(u) else { continue }
+        let addr = ""
+        if admin {
+            if ep.tls { addr.push("https://") }
+            addr.push(endpoint_host_header(ep))
+        }
+        doc.upstreams.push(ProviderInfo {
+            name: u.name.clone(), addr: addr, provider: normalize_provider_kind(u.provider), tls: ep.tls,
+            auth_declared: !u.api_key.is_empty() || !u.api_key_env.is_empty(),
+            auth_configured: !sanitize_header_value(u.api_key).is_empty(),
+        })
     }
-    body.push("]")
-    body
+    for server in cfg.mcp_servers {
+        doc.mcp_servers.push(McpInfo {
+            name: server.name.clone(), prefix: mcp_effective_prefix(server),
+            endpoint: if admin { server.addr.clone() } else { "" }, enabled: true,
+        })
+    }
+    doc
 }
 
 pub fn providers_document_json(cfg: FileGatewayConfig) -> str {
-    let body = ""
-    body.push("{\"upstreams\":")
-    body.push(providers_json(cfg))
-    body.push(",\"routes\":")
-    body.push(std.json.encode(cfg.routes.clone()))
-    body.push(",\"zero_log\":")
-    body.push(if cfg.zero_log { "true" } else { "false" })
-    body.push("}")
-    body
+    std.json.encode(provider_document(cfg, false))
+}
+
+@derive(std.Json)
+priv struct ProbeResult {
+    name: str,
+    status: str = "unreachable",
+    latency_ms: u64 = 0,
+    checked_at: u64,
+    check: str = "tcp",
+    error_code: str = "connect_failed",
+}
+
+priv fn check_provider(u: UpstreamDef) -> ProbeResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let timer = std.time.Timer.start()
+    let result = ProbeResult { name: u.name.clone(), checked_at: now_epoch_secs() }
+    if resolve_upstream_endpoint(u) is .Some(ep) {
+        if ep.tls { result.check = "tls" }
+        provide { std.sys.Poll.Live } {
+            if dial_endpoint(ep, 3000) is .Some(conn) {
+                upstream_close(move conn)
+                result.status = "reachable"
+                result.error_code = ""
+            }
+        }
+    }
+    result.latency_ms = timer.elapsed_ms()
+    result
+}
+
+priv fn provider_health(cfg: FileGatewayConfig, body: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let bad = json_error("400 Bad Request", "invalid_upstream", "expected a configured upstream name or all")
+    let doc = std.json.Doc.parse(body) ?? return bad
+    let root = doc.root()
+    let name = if root.is_object() && root.len() == 1 { doc_str(root, "upstream") }
+        else if (root.is_object() && root.len() == 0) || root.as_str() == .Some("all") { "all" }
+        else { return bad }
+    if name.is_empty() { return bad }
+    let results: Vec<ProbeResult> = []
+    for u in cfg.upstreams {
+        if name == "all" || name == u.name { results.push(check_provider(u)) }
+    }
+    if name != "all" && results.is_empty() { return bad }
+    json_response("200 OK", std.json.encode(results))
 }
 
 test "gateway config loads JSON defaults and providers encode in order" {
@@ -357,7 +416,7 @@ test "gateway config loads JSON defaults and providers encode in order" {
         assert !cfg.zero_log
         assert cfg.upstreams.len() == 2
         assert cfg.routes[0].model == "public"
-        assert providers_json(cfg) == "[{\"name\":\"one\",\"addr\":\"127.0.0.1:9001\"},{\"name\":\"two\",\"addr\":\"127.0.0.1:9002\"}]"
+        assert std.json.encode(provider_document(cfg, true).upstreams) == r#"[{"name":"one","addr":"127.0.0.1:9001","provider":"openai_compat","tls":false,"auth_declared":false,"auth_configured":false},{"name":"two","addr":"127.0.0.1:9002","provider":"openai_compat","tls":false,"auth_declared":false,"auth_configured":false}]"#
     }
 }
 

@@ -1,0 +1,304 @@
+namespace mini_proxy
+
+priv fn console_fixture() -> GatewayState {
+    let member = User { id: 2, email: "member@example.test", password_salt: "", password_hash: "", role: "member" }
+    let admin = member.clone()
+    admin.id = 1
+    admin.email = "admin@example.test"
+    admin.role = "admin"
+    let key = make_virtual_key(4, 3, "mine", "test-token")
+    key.owner_user_id = 2
+    GatewayState {
+        users: [admin, member],
+        sessions: [Session { user_id: 1, token: "admin" }, Session { user_id: 2, token: "member" }],
+        teams: [Team { id: 3, name: "test", allowed_models: ["chat", "other"], members: [TeamMember { user_id: 2, role: "member" }] }],
+        keys: [key], audit_logs: [], next_id: 5,
+    }
+}
+
+test "console protects the last enabled admin and refuses revoked rotation" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("console_auth", { dir =>
+            let state = console_fixture()
+            state.keys[0].revoked = true
+            save_state(dir, state)?
+            let admin = "Authorization: Bearer admin"
+            let disabled = set_user_status(dir, admin, r#"{"disabled":true}"#, 1)?
+            assert disabled.contains("409 Conflict") && disabled.contains("last_admin")
+            let rotated = rotate_key(dir, admin, 4)?
+            assert rotated.contains("409 Conflict") && rotated.contains("key_revoked")
+            assert !load_state(dir)?.users[0].disabled
+        })?
+    }
+}
+
+test "console denies disabled owners and removed members" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("console_owner", { dir =>
+            let state = console_fixture()
+            state.users[1].disabled = true
+            save_state(dir, state)?
+            assert gateway_access_details(dir, "Authorization: Bearer test-token", "chat").0 == 0
+            state.users[1].disabled = false
+            state.teams[0].members = []
+            save_state(dir, state)?
+            assert gateway_access_details(dir, "Authorization: Bearer test-token", "chat").0 == 0
+        })?
+    }
+}
+
+test "console preserves split Anthropic usage in buffered and incremental SSE" {
+    let data = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n"
+    let capture = new_usage_capture()
+    for i in 0..data.len() { push_usage_byte(mut capture, data.byte(i)) }
+    finish_usage_capture(mut capture)
+    assert (extract_usage(data) ?? TokenUsage {}).total_tokens == 13
+    assert (capture.latest ?? TokenUsage {}).total_tokens == 13
+}
+
+test "console rejects duplicate or unresolved routes" {
+    let cfg = FileGatewayConfig {
+        upstreams: [UpstreamDef { name: "one", addr: "localhost:8080" }],
+        routes: [ModelRoute { model: "chat", targets: [RouteTarget { upstream: "two", model: "llm" }] }],
+    }
+    assert !validate_file_config(cfg)
+    cfg.routes[0].targets[0].upstream = "one"
+    assert validate_file_config(cfg)
+    cfg.routes.push(cfg.routes[0].clone())
+    assert !validate_file_config(cfg)
+    cfg.routes = []
+    cfg.upstreams.push(cfg.upstreams[0].clone())
+    assert !validate_file_config(cfg)
+}
+
+test "console legacy state with all three record types round trips without migration" {
+    let legacy = r#"{"users":[],"sessions":[],"teams":[],"keys":[{"id":2,"team_id":1,"name":"old","secret_hash":"hash","revoked":false}],"audit_logs":[{"id":3,"actor":"old","action":"key.create","target":"2","detail":"old"}],"request_logs":[{"id":4,"key_id":2,"team_id":1,"model":"chat","status":200}],"next_id":5}"#
+    let initial: GatewayState = std.json.decode(legacy)?
+    let state: GatewayState = std.json.decode(std.json.encode(initial))?
+    assert state.keys[0].allowed_models.is_empty()
+    assert state.keys[0].expires_at == 0 && state.keys[0].key_prefix.is_empty()
+    assert state.keys[0].secret_hash == "hash"
+    assert state.audit_logs[0].timestamp == 0 && state.audit_logs[0].target_label.is_empty()
+    assert state.request_logs[0].metadata_version == 0 && !state.request_logs[0].usage_known
+    assert state.request_logs[0].endpoint.is_empty() && state.request_logs[0].status == 200
+}
+
+test "console cache namespaces include both team and key identifiers" {
+    let request = CacheForwardRequest {
+        team_id: 1, key_id: 2, path: "/v1/chat/completions", model: "chat", header_block: "",
+        body: r#"{"model":"chat","temperature":0}"#,
+    }
+    let base = scoped_cache_key(request)
+    assert base.is_some()
+    request.team_id = 2
+    assert scoped_cache_key(request) != base
+    request.team_id = 1
+    request.key_id = 3
+    assert scoped_cache_key(request) != base
+}
+
+test "console admission logs model and quota rejections without charging" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("console_budgets", { dir =>
+            let state = console_fixture()
+            state.keys[0].allowed_models = ["chat", "outside"]
+            state.keys[0].rpm_limit = 1
+            save_state(dir, state)?
+            let header = "Authorization: Bearer test-token"
+            let request = AdmissionRequest { endpoint: "/v1/messages", model: "other", stream: true }
+            assert admit_request(dir, header, request).status == 403
+            request.model = "outside"
+            assert admit_request(dir, header, request).status == 403
+            request.model = "chat"
+            assert admit_request(dir, header, request).status == 200
+            assert admit_request(dir, header, request).status == 429
+            let loaded = load_state(dir)?
+            assert loaded.keys[0].requests == 1 && loaded.keys[0].last_used_at > 0
+            assert loaded.request_logs.len() == 3
+            assert loaded.request_logs[0].outcome == "forbidden"
+            assert loaded.request_logs[0].error_code == "model_not_allowed"
+            assert loaded.request_logs[2].status == 429 && loaded.request_logs[2].outcome == "rate_limited"
+            assert loaded.request_logs[2].error_code == "rpm_exceeded" && loaded.request_logs[2].stream
+            assert loaded.request_logs[2].metadata_version == 1 && loaded.request_logs[2].timestamp > 0
+            assert loaded.request_logs[2].endpoint == "/v1/messages"
+            assert loaded.request_logs[2].request_id != loaded.request_logs[1].request_id
+            loaded.keys[0].max_requests = 1
+            assert admit_key(mut loaded, request, 0).error == "request_budget_exceeded"
+            loaded.keys[0].max_requests = 0
+            loaded.keys[0].max_tokens = 1
+            loaded.keys[0].total_tokens = 1
+            assert admit_key(mut loaded, request, 0).error == "token_budget_exceeded"
+            loaded.keys[0].expires_at = now_epoch_secs()
+            assert admit_key(mut loaded, request, 0).error == "key_expired"
+        })?
+    }
+}
+
+test "console key PATCH limits policy to administrators and preserves live usage" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("console_patch", { dir =>
+            let state = console_fixture()
+            state.keys[0].requests = 10
+            save_state(dir, state)?
+            let member = "Authorization: Bearer member"
+            let admin = "Authorization: Bearer admin"
+            assert patch_key(dir, member, r#"{"name":"new"}"#, 4)?.contains("200 OK")
+            for body in [r#"{"max_requests":0}"#, r#"{"rpm_limit":99}"#, r#"{"max_tokens":12}"#, r#"{"expires_at":0}"#, r#"{"allowed_models":[]}"#] {
+                assert patch_key(dir, member, body, 4)?.contains("403 Forbidden")
+            }
+            let updated = patch_key(dir, admin, r#"{"max_requests":15,"max_tokens":40,"rpm_limit":2,"allowed_models":["chat"],"expires_at":500}"#, 4)?
+            assert updated.contains("200 OK") && !updated.contains("secret_hash")
+            let loaded = load_state(dir)?
+            assert loaded.keys[0].requests == 10 && loaded.keys[0].max_requests == 15
+            assert loaded.keys[0].expires_at == 500 && loaded.keys[0].allowed_models.contains("chat")
+            assert loaded.audit_logs[1].timestamp > 0 && loaded.audit_logs[1].target_label == "new"
+            loaded.teams[0].members[0].role = "admin"
+            save_state(dir, loaded)?
+            assert patch_key(dir, member, r#"{"allowed_models":[],"expires_at":0}"#, 4)?.contains("200 OK")
+            assert load_state(dir)?.keys[0].allowed_models.is_empty()
+        })?
+    }
+}
+
+test "console playground accepts streaming and nonstreaming owner requests and rejects impersonation" {
+    provide { std.sys.Host } {
+        let state = console_fixture()
+        let member = "Authorization: Bearer member"
+        let admin = "Authorization: Bearer admin"
+        for stream in ["true", "false"] {
+            let raw = "{\"key_id\":4,\"model\":\"chat\",\"messages\":[{\"role\":\"user\",\"content\":\"private\"}],\"stream\":$stream}"
+            let .Some((key, body)) = playground_body(raw) else { assert false; return }
+            assert !body.contains("key_id") && body.contains("private")
+            assert request_wants_stream(body) == (stream == "true")
+            let request = AdmissionRequest { endpoint: "/api/playground/chat", model: "chat", playground_key: key }
+            assert authenticate_request(mut state, admin, request).status == 403
+            assert authenticate_request(mut state, "Authorization: Bearer test-token", request).status == 401
+            assert authenticate_request(mut state, member, request).status == 200
+        }
+        assert state.keys[0].requests == 2
+        state.keys[0].owner_user_id = 0
+        let request = AdmissionRequest { endpoint: "/api/playground/chat", model: "chat", playground_key: 4 }
+        assert authenticate_request(mut state, member, request).status == 403
+        assert authenticate_request(mut state, admin, request).status == 200
+        assert playground_body(r#"{"key_id":4,"key_id":5,"model":"chat","messages":[{}]}"#).is_none()
+    }
+}
+
+test "console log pages sort by timestamp and id and hide other owners before totals" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("console_logs", { dir =>
+            let state = console_fixture()
+            state.keys.push(make_virtual_key(8, 3, "service", "shared"))
+            for id in 10..14 {
+                state.request_logs.push(RequestLog {
+                    id: id, key_id: if id == 13 { 8 } else { 4 }, team_id: 3,
+                    timestamp: if id == 12 { 9 } else { 10 }, model: "my/chat", status: if id == 10 { 429 } else { 200 },
+                })
+            }
+            save_state(dir, state)?
+            let member = "Authorization: Bearer member"
+            let route = GovernancePath { path: "/api/governance/logs", query: "limit=1&model=my%2Fchat" }
+            let first = governance_response(dir, member, route)?
+            assert first.contains("\"total_retained\":3") && first.contains("\"total_matched\":3")
+            assert first.contains("\"next_before_id\":11") && first.contains("\"has_more\":true")
+            route.query = "limit=1&before_id=11"
+            assert governance_response(dir, member, route)?.contains("\"next_before_id\":10")
+            route.query = "before_id=10"
+            let last = governance_response(dir, member, route)?
+            assert last.contains("\"id\":12") && last.contains("\"next_before_id\":null")
+            route.query = "status=429&team_id=3&key_id=4&since=10&until=10"
+            assert governance_response(dir, member, route)?.contains("\"total_matched\":1")
+            route.path = "/api/governance/logs/13"
+            route.query = ""
+            assert governance_response(dir, member, route)?.contains("404 Not Found")
+            assert governance_response(dir, "Authorization: Bearer admin", route)?.contains("\"id\":13")
+            assert (log_query("limit=1000") ?? LogQuery {}).limit == 100
+        })?
+    }
+}
+
+test "console timeseries buckets and nearest rank percentiles ignore missing samples" {
+    let logs: Vec<RequestLog> = []
+    let rows: Vec<LogRow> = []
+    for i in 0..21 {
+        let stamp = if i == 0 { 9000u64 } else { 10000u64 }
+        logs.push(RequestLog {
+            id: i + 1, team_id: 1, key_id: 2, model: "chat", timestamp: stamp, status: if i == 0 { 429 } else { 200 },
+            latency_ms: i, metadata_version: 1, outcome: if i == 0 { "rate_limited" } else { "ok" }, attempts: if i == 0 { 0 } else { 1 }, total_tokens: i,
+        })
+        rows.push(LogRow { index: i, timestamp: stamp, id: i + 1 })
+    }
+    let response = timeseries(logs, rows, "1h", 9000, 10000)
+    let series: TimeSeries = std.json.decode(response.split("\r\n\r\n")[1])?
+    assert series.partial && series.buckets.len() == 60
+    assert series.buckets[59].requests == 20 && series.buckets[59].latency_samples == 20
+    assert series.summary.latency_p50_ms == 10 && series.summary.latency_p95_ms == 19
+    assert series.summary.requests == 21 && series.summary.errors == 1 && series.summary.total_tokens == 210
+    assert series.by_model[0].requests == 21 && series.by_model[0].errors == 1
+    assert timeseries(logs, rows, "5m", 9000, 10000).contains("400 Bad Request")
+}
+
+test "console provider views hide topology and unresolved credentials" {
+    let cfg = FileGatewayConfig {
+        upstreams: [UpstreamDef { name: "test", addr: "localhost:8000", api_key_env: "PRIVATE_ENV" }],
+        mcp_servers: [McpServerDef { name: "docs", addr: "localhost:8100" }],
+    }
+    let view_json = providers_document_json(cfg)
+    assert !view_json.contains("localhost") && !view_json.contains("PRIVATE_ENV")
+    assert view_json.contains("\"auth_declared\":true") && view_json.contains("\"auth_configured\":false")
+    assert view_json.contains("\"mcp_servers\":[{")
+    assert provider_document(cfg, true).upstreams[0].addr == "localhost:8000"
+    assert provider_document(cfg, true).mcp_servers[0].endpoint == "localhost:8100"
+}
+
+test "console health probes configured names only and detect a closed local port" {
+    provide { std.sys.Host } {
+        let cfg = FileGatewayConfig {}
+        {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            cfg.upstreams.push(UpstreamDef { name: "local", addr: "127.0.0.1:$port" })
+            assert provider_health(cfg, "{}").contains("\"status\":\"reachable\"")
+        }
+        assert provider_health(cfg, r#"{"upstream":"local"}"#).contains("\"status\":\"unreachable\"")
+        assert provider_health(cfg, r#"{"upstream":"localhost:9999"}"#).contains("400 Bad Request")
+    }
+}
+
+test "console model selection rejects duplicate aliases before admission" {
+    assert model_name(r#"{"model":"chat","model":"other"}"#)? == ""
+    assert model_name(r#"{"model":"chat","mo\u0064el":"other"}"#)? == ""
+    assert model_name(r#"{"model":"chat","messages":[{"model":"other"}]}"#)? == "chat"
+}
+
+test "console MCP grants intersect key and team policies before charging" {
+    provide { std.sys.Host } {
+        let state = console_fixture()
+        let server = McpServerDef { name: "docs", addr: "localhost:8080" }
+        let request = mcp_admission([server], r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"docs__search"}}"#)
+        state.keys[0].allowed_models = ["chat"]
+        assert admit_key(mut state, request, 0).status == 403
+        state.keys[0].allowed_models = ["mcp:docs"]
+        state.teams[0].allowed_models = ["mcp:other"]
+        assert admit_key(mut state, request, 0).status == 403
+        assert state.keys[0].requests == 0
+        state.teams[0].allowed_models = ["mcp:*"]
+        assert admit_key(mut state, request, 0).status == 200
+        assert state.keys[0].requests == 1
+        assert mcp_admission([], r#"{"jsonrpc":"2.0","method":"private-text"}"#).model == "mcp:invalid"
+    }
+}
+
+test "console reserves management paths with queries and checks config targets" {
+    for path in ["/api/providers/health", "/api/playground/chat", "/api/virtual-keys/42", "/api/governance/logs/9", "/api/governance/timeseries?window=1h", "/mcp"] {
+        assert is_reserved_oss_route(path)
+    }
+    let cfg = FileGatewayConfig {
+        upstreams: [UpstreamDef { name: "one", addr: "localhost:8080" }],
+        routes: [ModelRoute { model: "chat", targets: [] }],
+    }
+    assert !validate_file_config(cfg)
+    cfg.routes[0].targets.push(RouteTarget { upstream: "one", model: "   " })
+    assert !validate_file_config(cfg)
+}

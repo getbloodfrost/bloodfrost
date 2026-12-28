@@ -40,10 +40,12 @@ priv fn reset_usage_capture(mut capture: UsageCapture) {
     capture.line_overflow = false
 }
 
-priv fn usage_from_bytes(bytes: [u8]) -> Option<TokenUsage> {
+priv fn usage_from_bytes(bytes: [u8], previous: Option<TokenUsage>) -> Option<TokenUsage> {
     let payload = std.text.from_utf8_slice(bytes) catch {
         std.Malformed { .. } => return .None
     }
+    let line = payload.trim()
+    if line.starts_with("data:") { return parse_usage_event(line[5..].trim(), previous) }
     extract_usage(payload)
 }
 
@@ -53,7 +55,7 @@ priv fn push_usage_byte(mut capture: UsageCapture, c: u8) {
         capture.tail.drop_front(USAGE_TAIL)
     }
     if c == '\n' {
-        if !capture.line_overflow && usage_from_bytes(capture.line.view_of()) is .Some(usage) {
+        if !capture.line_overflow && usage_from_bytes(capture.line.view_of(), capture.latest) is .Some(usage) {
             capture.latest = .Some(usage)
         }
         capture.line.clear()
@@ -69,9 +71,9 @@ priv fn push_usage_byte(mut capture: UsageCapture, c: u8) {
 }
 
 priv fn finish_usage_capture(mut capture: UsageCapture) {
-    if !capture.line_overflow && usage_from_bytes(capture.line.view_of()) is .Some(usage) {
+    if !capture.line_overflow && usage_from_bytes(capture.line.view_of(), capture.latest) is .Some(usage) {
         capture.latest = .Some(usage)
-    } else if capture.latest.is_none() && usage_from_bytes(capture.tail.view_of()) is .Some(usage) {
+    } else if capture.latest.is_none() && usage_from_bytes(capture.tail.view_of(), .None) is .Some(usage) {
         capture.latest = .Some(usage)
     }
 }
@@ -466,7 +468,12 @@ priv enum TranslateMode {
 }
 
 @derive(Copy)
+priv enum CacheStatus { Hit, Miss, Bypass }
+
+@derive(Copy)
 priv struct ForwardOutcome {
+    cache: CacheStatus = .Bypass,
+    attempts: u64 = 0,
     forwarded: bool,
     status: u64,
     usage: Option<TokenUsage>,
@@ -808,17 +815,17 @@ priv fn forward(client: std.os.Fd, targets: Vec<ResolvedTarget>, body: str, publ
             let has_fallback = i + 1 < targets.len()
             let result = forward_target(client, mut poller, targets[i], body, public_model, path, has_fallback, mut capture)
             if result is .Done {
-                return ForwardOutcome { forwarded: true, status: capture.status, usage: capture.latest, failovers: failovers }
+                return ForwardOutcome { forwarded: true, status: capture.status, usage: capture.latest, failovers: failovers, attempts: failovers + 1 }
             }
             if result is .Stop {
-                return ForwardOutcome { forwarded: false, status: capture.status, usage: capture.latest, failovers: failovers }
+                return ForwardOutcome { forwarded: false, status: capture.status, usage: capture.latest, failovers: failovers, attempts: failovers + 1 }
             }
             if has_fallback { failovers += 1 }
         }
         reply(client, "502 Bad Gateway") catch {
-            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: 502, usage: .None, failovers: failovers }
+            std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: 502, usage: .None, failovers: failovers, attempts: failovers + 1 }
         }
-        ForwardOutcome { forwarded: true, status: 502, usage: capture.latest, failovers: failovers }
+        ForwardOutcome { forwarded: true, status: 502, usage: capture.latest, failovers: failovers, attempts: failovers + 1 }
     }
 }
 

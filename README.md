@@ -85,12 +85,14 @@ python3 tools/extract_bifrost.py \
 
 ## Supported API Endpoints
 
+See the [Console v2 API guide](docs/console-v2-api.md) for permissions, pagination, telemetry and Playground examples, and the [OpenAPI document](docs/openapi.json) for schemas.
+
 | Group | Endpoints |
 |---|---|
-| Gateway | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /api/providers` |
+| Gateway | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /mcp`, `GET /api/providers`, `POST /api/providers/health` |
 | Auth | `GET /api/auth/status`, `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password` |
-| Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `POST/GET /api/teams`, `PUT/PATCH /api/teams/{id}`, `POST /api/teams/{id}/members`, `DELETE /api/teams/{id}/members/{user_id}`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/audit-logs` |
-| Console | `GET /admin`, `GET /` |
+| Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `POST/GET /api/teams`, `PUT/PATCH /api/teams/{id}`, `POST /api/teams/{id}/members`, `DELETE /api/teams/{id}/members/{user_id}`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `PATCH/DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/logs/{id}`, `GET /api/governance/timeseries`, `GET /api/governance/audit-logs` |
+| Console | `GET /admin`, `GET /`, `POST /api/playground/chat` |
 
 ## Open-Core, Enterprise Plugins & Cloud
 
