@@ -4,11 +4,11 @@ Engineering, security, and contribution rules for humans and coding agents worki
 
 ## Project Summary
 
-**Bloodfrost** is a clean-room, Apache-2.0, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.25** (`src/`). It provides streaming SSE proxying, model alias rewriting, Argon2id accounts, teams & RBAC, `bfrost_` virtual keys, request/token budgets, audit logging, and an embedded `/admin` console.
+**Bloodfrost** is a clean-room, Apache-2.0, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.26** (`src/`). It provides streaming SSE proxying, model alias rewriting, Argon2id accounts, teams & RBAC, `bfrost_` virtual keys, request/token budgets, audit logging, and an embedded `/admin` console.
 
 ## Toolchain & Verification Gate
 
-All changes to `src/` must target **Blood 0.0.25** and pass the full verification gate with **zero** errors, warnings, or advice:
+All changes to `src/` must target **Blood 0.0.26** and pass the full verification gate with **zero** errors, warnings, or advice:
 
 ```sh
 cd src
@@ -22,7 +22,7 @@ TERM=dumb blood build --release -o /tmp/bloodfrost
 - Never weaken tests, assertions, or lint gates to make a check pass.
 - Derive a failing unit test or black-box acceptance check before editing production code when fixing bugs or adding features.
 
-## Blood 0.0.25 Coding Conventions
+## Blood 0.0.26 Coding Conventions
 
 - Keep package namespace `mini_proxy` across `src/*.blood`.
 - Mark module-internal helpers `priv fn` unless they are explicitly part of the package public API (`unwired_export` warns on unreachable `pub fn`).

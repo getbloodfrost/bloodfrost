@@ -31,7 +31,7 @@ Bloodfrost is an independent, clean-room open-source implementation in Blood. Al
 
 This section applies to maintainers and invited collaborators opening pull requests.
 
-1. Install **Blood 0.0.25** (Linux x86_64 or macOS).
+1. Install **Blood 0.0.26** (Linux x86_64 or macOS).
 2. Create a topic branch from `main` using a descriptive prefix (`feat/...`, `fix/...`, `docs/...`, `refactor/...`).
 3. Add or update Blood unit tests (and black-box HTTP checks for API changes) before or alongside your fix.
 4. Run the full verification gate inside `src/`:
@@ -76,7 +76,7 @@ This repository enforces [Conventional Commits 1.0.0](https://www.conventionalco
 - `feat(providers): add multi-upstream config and 502/503/504 failover`
 - `fix(ui): clear one-time secret state on sign-out and 401`
 - `fix(proxy): enforce exact Content-Length framing on trailing bytes`
-- `docs(readme): document Blood 0.0.25 quickstart and flags`
+- `docs(readme): document Blood 0.0.26 quickstart and flags`
 - `test(auth): cover disabled user session rejection`
 
 ### Commit Hygiene

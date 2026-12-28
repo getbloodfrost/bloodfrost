@@ -69,7 +69,7 @@
       <p class="lead">One native process accepts HTTP requests, enforces team policy and streams provider responses. A local state directory adds accounts, budgets and an audit trail.</p>
 
       <h2 id="security">Deployment boundary</h2>
-      <p class="note"><strong>Pre-alpha cryptography.</strong> Bloodfrost uses Blood 0.0.25. Its standard-library cryptography has not been audited. Follow the project’s <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">security policy</a> before exposing a listener.</p>
+      <p class="note"><strong>Pre-alpha cryptography.</strong> Bloodfrost uses Blood 0.0.26. Its standard-library cryptography has not been audited. Follow the project’s <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">security policy</a> before exposing a listener.</p>
       <p>Bind the gateway to loopback or a private network. Terminate incoming TLS at a hardened reverse proxy. Publish only the inference routes your clients need. Keep <code>/</code>, <code>/admin</code>, management APIs and <code>/metrics</code> private. Complete first-run setup before opening access.</p>
       <p>Upstream HTTPS connections use TLS 1.3. Set provider credentials through <a href="/docs/configuration/#providers">environment variables</a>. A fallback receives the request content too, so check every target’s data policy.</p>
 

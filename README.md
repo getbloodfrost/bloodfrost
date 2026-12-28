@@ -2,18 +2,18 @@
   <img src="website/assets/bloodfrost-logo-dark.svg#gh-dark-mode-only" alt="Bloodfrost" height="56">
   <img src="website/assets/bloodfrost-logo-light.svg#gh-light-mode-only" alt="Bloodfrost" height="56">
   <br><br>
-  <strong>Clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway written in Blood 0.0.25.</strong>
+  <strong>Clean-room, zero-dependency, single-binary OpenAI-compatible LLM gateway written in Blood 0.0.26.</strong>
   <br>
   Streaming SSE · Model Alias Rewriting · Argon2id Accounts · Teams &amp; RBAC · <code>bfrost_</code> Virtual Keys · Budgets · Embedded Admin Console
   <br><br>
   <a href="https://github.com/getbloodfrost/bloodfrost/actions/workflows/ci.yml"><img src="https://github.com/getbloodfrost/bloodfrost/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-cf3036" alt="Apache-2.0 License"></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.25-93c5fd?labelColor=10141e" alt="Blood 0.0.25">
+  <img src="https://img.shields.io/badge/Blood-0.0.26-93c5fd?labelColor=10141e" alt="Blood 0.0.26">
 </div>
 
 <br>
 
-> **Pre-alpha security notice:** Bloodfrost is built on Blood 0.0.25, a pre-alpha toolchain whose standard-library cryptography (`std.crypto`) is unaudited. Terminate TLS in a hardened reverse proxy and bind management endpoints to loopback or a private mesh — see [SECURITY.md](SECURITY.md).
+> **Pre-alpha security notice:** Bloodfrost is built on Blood 0.0.26, a pre-alpha toolchain whose standard-library cryptography (`std.crypto`) is unaudited. Terminate TLS in a hardened reverse proxy and bind management endpoints to loopback or a private mesh — see [SECURITY.md](SECURITY.md).
 
 ## Features
 
@@ -39,7 +39,7 @@ Measured 1:1 against a local `0 ms` mock SSE upstream (isolating pure gateway au
 
 ## Quickstart
 
-Requires **Blood 0.0.25** (Linux x86_64 or macOS).
+Requires **Blood 0.0.26** (Linux x86_64 or macOS).
 
 ```sh
 git clone https://github.com/getbloodfrost/bloodfrost.git
@@ -140,7 +140,7 @@ See [docs/enterprise-architecture.md](docs/enterprise-architecture.md) for the f
 
 ## Project Layout
 
-- `src/` — Blood 0.0.25 gateway source, plugin hook SDK (`src/plugin.blood`), & unit tests
+- `src/` — Blood 0.0.26 gateway source, plugin hook SDK (`src/plugin.blood`), & unit tests
 - `docs/` — Architecture & design specifications ([`docs/enterprise-architecture.md`](docs/enterprise-architecture.md))
 - `website/` — Self-contained static landing page (`website/index.html`)
 - `AGENTS.md` — Engineering, security, and Conventional Commits guidelines
