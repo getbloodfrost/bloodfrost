@@ -30,7 +30,7 @@ Global admins can change a user's role with `PUT /api/users/{id}/role` and a JSO
 
 Use `POST /api/auth/impersonate` with `{"user_id":2}` to act as an enabled member for up to 30 minutes. The browser receives a temporary `bf_session` and keeps the original session in a second HttpOnly cookie, `bf_admin_session`. The response and `/api/auth/me` include `impersonating` and the administrator’s ID and email in `impersonated_by`. Changes take effect on the member account. Password, passkey and global role changes and nested impersonation are forbidden.
 
-`POST /api/auth/impersonate/stop` revokes the temporary session and restores the original session only if it still belongs to the enabled global admin. An invalid original session clears both cookies. Signing out instead ends the temporary session and clears both cookies. The audit actions are `auth.impersonate_start` and `auth.impersonate_stop`.
+`POST /api/auth/impersonate/stop` revokes the temporary session and restores the original session only if it still belongs to the enabled global admin. An invalid original session clears both cookies. Signing out during impersonation revokes the temporary session and clears both browser cookies. An independently held copy of the original administrator credential remains valid until logout, revocation or expiry. The audit actions are `auth.impersonate_start` and `auth.impersonate_stop`.
 
 Use `POST /api/teams` to create a team and `PUT` or `PATCH /api/teams/{id}` to update it. Omitted fields on update stay unchanged. These controls apply to new keys created by plain members. Team and global admins are exempt.
 
@@ -92,7 +92,13 @@ The gateway removes `key_id`, rewrites the model, and returns the normal `/v1/ch
 
 ## Request logs
 
-Back up `state.json` and `request_logs.jsonl` together. Startup migrates legacy records with their original IDs. New metadata appends under `request_logs.lock` and the gateway periodically compacts the file by atomic replacement. The API always enforces the configured window, even while the journal contains up to 499 additional records between compactions.
+Stop the gateway gracefully before backing up `state.json` and `request_logs.jsonl` together. Startup migrates legacy records with their original IDs, warns about malformed or truncated journal lines, and retains valid neighboring records. State, journal, temporary and lock files use owner-only permissions (0600).
+
+With one gateway per state directory, admission and completion update in-memory counters. The API includes pending usage and logs. Every 250 ms the gateway checks for dirty counters and batches journal appends under `request_logs.lock`. Compaction runs in the background. The retained window defaults to 5,000 records. Set `--max-logs COUNT` on both the server and `import-bifrost` to change it.
+
+Admin writes remain synchronous and durable. The gateway flushes pending counters before admin mutations. SIGTERM and SIGINT stop acceptance, wait for active workers and flush remaining usage and logs. A crash or forced termination can lose updates since the last successful flush, including budget consumption. A slow or unavailable filesystem can extend this interval.
+
+Each admission checks state file metadata. Atomic replacements by a cooperating writer such as `import-bifrost` refresh authorization data while preserving pending counter deltas. When another gateway joins the directory, it waits for the first gateway to drain. Both then use synchronous file transactions to enforce one shared budget. Stop all gateways using that directory and restart one to resume buffered operation.
 
 `GET /api/governance/logs` without parameters returns `{"logs":[RequestLog],"retention_limit":5000}` by default for all visible retained records. Any supported query selects a page. Use `?page_format=envelope` for the default first page.
 

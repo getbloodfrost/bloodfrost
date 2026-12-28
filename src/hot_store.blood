@@ -1,0 +1,230 @@
+namespace mini_proxy
+
+// One mutex per listener. Never hold it across upstream I/O, journal encoding,
+// fsync, or waiting for a file lock. Only the publisher owns state.lock.
+// The baseline is the last published set of counters, not an auth snapshot.
+priv struct HotStore {
+    state: GatewayState,
+    base: Vec<VirtualKey>,
+    stamp: std.sys.Stat,
+    publishing: bool = false,
+    dirty: bool = false,
+    stopping: bool = false,
+    shared_files: bool = false,
+    draining: bool = false,
+    pending: std.VecDeque<RequestLog>,
+    queued: u64 = 0,
+    limit: u64,
+}
+
+priv fn changed(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.inode != b.inode || a.dev != b.dev || a.len != b.len ||
+        a.modified.ns != b.modified.ns || a.changed.ns != b.changed.ns
+}
+
+// Rebase only locally earned usage. Disk owns every policy field, including
+// revocation and key rotation. Never resurrect a removed key or an old window.
+priv fn merge_usage(mut state: GatewayState, local: GatewayState, base: Vec<VirtualKey>) {
+    for i in 0..local.keys.len() {
+        let key = local.keys[i]
+        let prev = base[i]
+        let at = if i < state.keys.len() && state.keys[i].id == key.id {
+            i
+        } else {
+            key_index(state, key.id) ?? continue
+        }
+        state.keys[at].requests += key.requests - prev.requests
+        state.keys[at].prompt_tokens += key.prompt_tokens - prev.prompt_tokens
+        state.keys[at].completion_tokens += key.completion_tokens - prev.completion_tokens
+        state.keys[at].total_tokens += key.total_tokens - prev.total_tokens
+        if key.last_used_at > state.keys[at].last_used_at { state.keys[at].last_used_at = key.last_used_at }
+        if key.window_start > state.keys[at].window_start {
+            state.keys[at].window_start = key.window_start
+            state.keys[at].window_count = key.window_count
+        } else if key.window_start == state.keys[at].window_start {
+            let prior = if key.window_start == prev.window_start { prev.window_count } else { 0u64 }
+            state.keys[at].window_count += key.window_count - prior
+        }
+    }
+}
+
+priv fn refresh_store(dir: str, mut hot: HotStore)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if hot.publishing { return }
+    let path = state_file(dir)
+    let stamp = std.sys.Fs.stat(path)?
+    if !changed(stamp, hot.stamp) { return }
+    // A rename between stat and read must never tag an old snapshot as new.
+    loop {
+        let state = read_state_file(dir)?
+        let after = std.sys.Fs.stat(path)?
+        if changed(stamp, after) { stamp = after; continue }
+        let base = state.keys.clone()
+        if hot.dirty { merge_usage(mut state, hot.state, hot.base) }
+        hot.state = state
+        hot.base = base
+        hot.stamp = after
+        return
+    }
+}
+
+priv fn flush_usage(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sync.Shared.with_mutex(store, { mut hot => hot.dirty || hot.publishing }) { return }
+    with_private_lock(lock_file(dir), .Exclusive, { =>
+        let copy: Option<GatewayState> = std.sync.Shared.with_mutex(store, { mut hot =>
+            refresh_store(dir, mut hot) ?? return .None
+            hot.publishing = true
+            hot.dirty = false
+            .Some(hot.state.clone())
+        })
+        let .Some(snapshot) = copy else { fail std.sys.io(.Invalid, state_file(dir)) }
+        let result = try write_state_file(dir, snapshot)
+        let stamp = try std.sys.Fs.stat(state_file(dir))
+        std.sync.Shared.with_mutex(store, { mut hot =>
+            hot.publishing = false
+            if result is .Err(_) { hot.dirty = true }
+            // Directory sync can fail after rename. Count a published snapshot
+            // exactly once even if we must retry its durability barrier.
+            if stamp is .Ok(current) && changed(current, hot.stamp) {
+                hot.base = snapshot.keys.clone()
+                hot.stamp = current
+            } else if result is .Ok(_) {
+                hot.base = snapshot.keys.clone()
+            }
+        })
+        if result is .Err(err) { fail err }
+    })?
+}
+
+priv fn enqueue(mut hot: HotStore, move log: RequestLog) needs { std.sys.Clock } {
+    log.timestamp = now_epoch_secs()
+    log.metadata_version = 1
+    hot.queued += 1
+    if hot.pending.len() == hot.limit { let _ = hot.pending.pop_front() }
+    hot.pending.push_back(move log)
+}
+
+priv fn hot_admit(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, header: str, request: AdmissionRequest) -> Admission
+    needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let result: Option<Admission> = std.sync.Shared.with_mutex(store, { mut hot =>
+            if hot.draining || hot.shared_files { return .None }
+            refresh_store(dir, mut hot) ?? return .Some(Admission { status: 500 })
+            let access = authenticate_request(mut hot.state, header, request)
+            if access.status == 200 { hot.dirty = true }
+            if access.rejection is .Some(log) { enqueue(mut hot, log.clone()) }
+            .Some(access)
+        })
+        if result is .Some(access) { return access }
+        if shared_directory(store) { return admit_request(dir, header, request) }
+    }
+}
+
+priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, move log: RequestLog, usage: Option<TokenUsage>)
+    needs { std.sys.Clock, std.sys.Fs } {
+    loop {
+        let done = std.sync.Shared.with_mutex(store, { mut hot =>
+            if hot.draining || hot.shared_files { return false }
+            let entry = log.clone()
+            if usage is .Some(tokens) {
+                apply_usage(mut hot.state, mut entry, tokens)
+                hot.dirty = true
+            }
+            enqueue(mut hot, move entry)
+            true
+        })
+        if done { return }
+        if shared_directory(store) {
+            let _ = persist_log(dir, log, usage)
+            return
+        }
+    }
+}
+
+priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    history: view std.sync.Shared<std.sync.Mutex<History>>, dir: str, move request: ManagementRequest) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if shared_directory(store) { return management_response(dir, move request) }
+    let .Some((method, raw)) = request_method_and_path(request.request_line) else { return .None }
+    let (path, query) = split_path_query(raw)
+    let header = request.header_block
+    let error = json_error("500 Internal Server Error", "state_error", "state unavailable")
+    if method == "GET" && (path == "/api/virtual-keys" || path.starts_with("/api/governance/")) {
+        let snapshot: Option<GatewayState> = std.sync.Shared.with_mutex(store, { mut hot =>
+            refresh_store(dir, mut hot) ?? return .None
+            .Some(hot.state.clone())
+        })
+        let .Some(state) = snapshot else { return .Some(error) }
+        if path == "/api/virtual-keys" || path == "/api/governance/usage" {
+            return .Some(key_list(state, header, path == "/api/governance/usage"))
+        }
+        if principal(state, session_credential(header)).is_none() { return .Some(unauthorized()) }
+        let limit = request.max_logs
+        if path != "/api/governance/audit-logs" {
+            let recent: Option<Vec<RequestLog>> = std.sync.Shared.with_mutex(history, { mut h =>
+                if !h.rewrite {
+                    refresh_history(dir, mut h, limit) ?? return .None
+                }
+                let records = h.records.clone()
+                let batch = std.sync.Shared.with_mutex(store, { mut hot =>
+                    LogBatch { entries: hot.pending.clone(), count: hot.queued }
+                })
+                merge_batch(mut records, move batch, limit)
+                .Some(records)
+            })
+            let .Some(records) = recent else { return .Some(error) }
+            state.request_logs = records
+        }
+        return .Some(render_governance(state, header, GovernancePath { max_logs: limit, path: path, query: query }))
+    }
+    // Existing admin transactions keep their synchronous lock/rename/fsync
+    // semantics. Their new inode invalidates the cache before next admission.
+    if method != "GET" && csrf_allowed(method, header) {
+        flush_usage(dir, store) ?? return .Some(error)
+    }
+    let response = management_response(dir, move request)
+    if method != "GET" {
+        // Warm the new policy snapshot before returning to the administrator.
+        // On read failure the stamp remains stale and admission fails closed.
+        std.sync.Shared.with_mutex(store, { mut hot => refresh_store(dir, mut hot) ?? () })
+    }
+    response
+}
+
+// Process-private mutexes cannot enforce a common last budget slot. A joining
+// server signals the current owner, then waits for its drain before listening.
+// The shared lease remains in effect until all servers close their descriptors.
+priv fn claim_directory(dir: str, lease: std.os.Fd) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    secure_existing(lease)?
+    with_private_lock(std.path.join(dir, "startup.lock"), .Exclusive, { =>
+        if (try std.sys.Fs.lock(lease, .ExclusiveNonBlocking)) is .Ok(_) {
+            std.sys.Fs.truncate(lease, 0)?
+            false
+        } else {
+            if std.sys.Fs.write_at(lease, 0, "1")? != 1 { fail std.sys.io(.Invalid, dir) }
+            std.sys.Fs.lock(lease, .Shared)?
+            true
+        }
+    })?
+}
+
+priv fn shared_directory(store: view std.sync.Shared<std.sync.Mutex<HotStore>>) -> bool needs { std.sys.Clock } {
+    loop {
+        let (waiting, shared) = std.sync.Shared.with_mutex(store, { mut hot => (hot.draining, hot.shared_files) })
+        if !waiting { return shared }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn share_directory(lease: std.os.Fd, cfg: GatewayConfig, store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    history: view std.sync.Shared<std.sync.Mutex<History>>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sync.Shared.with_mutex(store, { mut hot => hot.draining = true })
+    defer std.sync.Shared.with_mutex(store, { mut hot => hot.draining = false })
+    flush_usage(cfg.state_dir, store)?
+    flush_history(cfg.state_dir, history, store, cfg.max_logs)?
+    std.sys.Fs.lock(lease, .Shared)?
+    std.sync.Shared.with_mutex(store, { mut hot => hot.shared_files = true })
+}

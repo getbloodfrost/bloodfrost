@@ -52,7 +52,7 @@ priv fn replace_journal(path: str, records: Vec<RequestLog>)
 
 // Publish the journal before clearing legacy state. Deduplicate IDs so a
 // restart between the two durable writes can repeat the migration safely.
-priv fn prepare_journal(dir: str, limit: u64)
+priv fn prepare_journal(dir: str, limit: u64) -> (HotStore, History)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     std.sys.Fs.make_dir_all(dir)?
     with_private_lock(lock_file(dir), .Exclusive, { =>
@@ -62,14 +62,27 @@ priv fn prepare_journal(dir: str, limit: u64)
             secure_existing(fd)?
         }
         let state = read_state_file(dir)?
+        if !std.sys.Fs.exists(state_file(dir))? { write_state_file(dir, state)? }
         let path = journal_path(dir)
-        with_private_lock(journal_lock(dir), .Exclusive, { =>
+        let history = with_private_lock(journal_lock(dir), .Exclusive, { =>
             let (records, skipped) = read_journal(path)?
             if skipped > 0 {
                 std.sys.Stdio.eprintln("warning: skipped $skipped malformed or truncated request_logs.jsonl records")
             }
-            merge_journal(dir, mut state, mut records, limit)?
+            if skipped > 0 || !state.request_logs.is_empty() || records.len() > limit || !std.sys.Fs.exists(path)? {
+                merge_journal(dir, mut state, mut records, limit)?
+            } else {
+                let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                secure_existing(fd)?
+            }
+            History { records: records, stamp: .Some(std.sys.Fs.stat(path)?) }
         })?
+        let hot = HotStore {
+            stamp: std.sys.Fs.stat(state_file(dir))?, limit: limit,
+            base: state.keys.clone(), state: state, pending: std.VecDeque.new<RequestLog>(),
+        }
+        (hot, history)
     })?
 }
 
@@ -135,7 +148,7 @@ priv fn next_log_id(fd: std.os.Fd) -> u64
     1
 }
 
-priv fn append_log(dir: str, entry: RequestLog, limit: u64)
+priv fn append_log(dir: str, entry: RequestLog)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
     let path = journal_path(dir)
     with_private_lock(journal_lock(dir), .Exclusive, { =>
@@ -149,14 +162,116 @@ priv fn append_log(dir: str, entry: RequestLog, limit: u64)
         log.request_id = "req_${log.id}"
         let line = std.json.encode(log)
         line.push("\n")
-        let _ = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, line)?
-        std.sys.Fs.sync(fd, .Stable)?
-        if log.id % 500 == 0 {
-            let records = journal_records(path)?
-            if records.len() > limit {
-                retain_latest(mut records, limit)
-                replace_journal(path, records)?
-            }
-        }
+        write_lines(fd, path, line)?
+    })?
+}
+
+// History is shared by the flusher and management readers only. Inference
+// never waits for this mutex. At most one retention window can be pending.
+priv struct History {
+    records: Vec<RequestLog> = [],
+    stamp: Option<std.sys.Stat> = .None,
+    excess: u64 = 0,
+    rewrite: bool = false,
+}
+
+priv fn refresh_history(dir: str, mut history: History, limit: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = journal_path(dir)
+    let stamp = std.sys.Fs.stat(path)?
+    if history.stamp is .Some(prev) && !changed(stamp, prev) { return }
+    let (records, skipped) = read_journal(path)?
+    history.excess = if records.len() > limit { records.len() - limit } else { 0u64 }
+    retain_latest(mut records, limit)
+    history.records = records
+    history.stamp = .Some(stamp)
+    history.rewrite = skipped > 0
+}
+
+priv struct LogBatch {
+    entries: std.VecDeque<RequestLog>,
+    count: u64,
+}
+
+priv fn take_batch(mut hot: HotStore) -> LogBatch {
+    let entries = std.VecDeque.new<RequestLog>()
+    std.mem.swap(mut entries, mut hot.pending)
+    let count = hot.queued
+    hot.queued = 0
+    LogBatch { entries: entries, count: count }
+}
+
+priv fn merge_batch(mut records: Vec<RequestLog>, move batch: LogBatch, limit: u64) {
+    let last = if records.is_empty() { 0u64 } else { records[records.len() - 1].id }
+    let id = last + batch.count - batch.entries.len()
+    loop {
+        let .Some(log) = batch.entries.pop_front() else { break }
+        id += 1
+        log.id = id
+        log.request_id = "req_$id"
+        records.push(move log)
+    }
+    retain_latest(mut records, limit)
+}
+
+priv fn append_batch(path: str, records: Vec<RequestLog>, count: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = ""
+    for i in records.len() - count..records.len() {
+        data.push(std.json.encode(records[i]))
+        data.push("\n")
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    write_lines(fd, path, data)?
+}
+
+priv fn write_lines(fd: std.os.Fd, path: str, data: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    secure_existing(fd)?
+    let start = std.sys.Fs.size(fd)?
+    let offset = 0u64
+    while offset < data.len() {
+        let n = std.sys.Fs.write_at(fd, start + offset, data[offset..])?
+        if n == 0 { fail std.sys.io(.UnexpectedEof, path) }
+        offset += n
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn publish_history(dir: str, mut h: History, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, limit: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = journal_path(dir)
+    if !h.rewrite { refresh_history(dir, mut h, limit)? }
+    let batch = std.sync.Shared.with_mutex(store, { mut hot => take_batch(mut hot) })
+    let n = batch.count
+    let size = h.records.len() + n
+    if size > limit { h.excess += size - limit }
+    merge_batch(mut h.records, move batch, limit)
+    let compact = h.rewrite || h.excess >= 500 || n >= limit
+    // A failed/partial append leaves the full desired window in memory.
+    // Retry by atomic replacement, never by appending the same IDs twice.
+    h.rewrite = true
+    if compact {
+        replace_journal(path, h.records)?
+        h.excess = 0
+    } else if n > 0 {
+        append_batch(path, h.records, n)?
+    }
+    h.stamp = .Some(std.sys.Fs.stat(path)?)
+    h.rewrite = false
+}
+
+priv fn flush_history(dir: str, history: view std.sync.Shared<std.sync.Mutex<History>>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>, limit: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending = std.sync.Shared.with_mutex(store, { mut hot => hot.queued > 0 || hot.shared_files })
+    if !pending && !std.sync.Shared.with_mutex(history, { mut h => h.rewrite }) { return }
+    // A competing file writer must not stall API reads of the in-memory window.
+    with_private_lock(journal_lock(dir), .Exclusive, { =>
+        let result = std.sync.Shared.with_mutex(history, { mut h =>
+            try publish_history(dir, mut h, store, limit)
+        })
+        if result is .Err(err) { fail err }
     })?
 }

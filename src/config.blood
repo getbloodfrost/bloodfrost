@@ -31,7 +31,7 @@ Usage:
   bloodfrost [OPTIONS] <port> <models>
   bloodfrost --config FILE [--listen ADDR] [--state DIR]
   bloodfrost --validate-config FILE
-  bloodfrost import-bifrost --input FILE --state DIR [--out-config FILE] [--dry-run]
+  bloodfrost import-bifrost --input FILE --state DIR [--max-logs COUNT] [--out-config FILE] [--dry-run]
 
 Options:
   -h, --help                 Show this help and exit

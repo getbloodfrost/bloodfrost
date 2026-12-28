@@ -80,7 +80,7 @@ python3 tools/extract_bifrost.py \
   --out-config ./gateway.json
 ```
 
-- **Imported:** teams, plaintext/decrypted `sk-bf-*` virtual keys (hashed with BLAKE3 and accepted via both `Authorization: Bearer` and `x-bf-vk`), 1-minute (`1m`/`60s`) request RPM limits, plain-HTTP OpenAI-compatible upstreams & routes, cumulative key usage totals, recent request logs (up to the 5,000-entry import cap), and audit logs.
+- **Imported:** teams, plaintext/decrypted `sk-bf-*` virtual keys (hashed with BLAKE3 and accepted via both `Authorization: Bearer` and `x-bf-vk`), 1-minute (`1m`/`60s`) request RPM limits, plain-HTTP OpenAI-compatible upstreams & routes, cumulative key usage totals, recent request logs (default 5,000, configurable with `--max-logs COUNT`), and audit logs.
 - **Explicitly skipped & reported:** HTTPS/API-key cloud providers and non-OpenAI provider protocols, USD rolling budgets, customer hierarchies, non-1m rate limits, wildcard `"*"` or conflicting per-key model allowlists, encrypted/unresolved `env.*` secrets, user password hashes/SSO identities, and unsupported feature sections (MCP, plugins, guardrails, cache, webhooks, etc.).
 
 ## Supported API Endpoints
@@ -95,7 +95,7 @@ See the [Console v2 API guide](docs/console-v2-api.md) for permissions, paginati
 | Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `PUT /api/users/{id}/role`, `POST/GET /api/teams`, `PUT/PATCH/DELETE /api/teams/{id}`, `POST /api/teams/{id}/members`, `DELETE /api/teams/{id}/members/{user_id}`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `PATCH/DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/logs/{id}`, `GET /api/governance/timeseries`, `GET /api/governance/audit-logs` |
 | Console | `GET /admin`, `GET /`, `POST /api/playground/chat` |
 
-Back up the entire state directory. On startup, Bloodfrost migrates legacy request history into `request_logs.jsonl`. Use `--max-logs COUNT` to change the default 5,000-record window. See the [console API](docs/console-v2-api.md) for team key policies, administrator impersonation and passkey requirements.
+Use SIGTERM or SIGINT to drain the gateway before backing up the entire state directory. Account and policy changes are durable on return. A single gateway batches usage and request logs every 250 ms, so a crash can lose recent usage. On startup, Bloodfrost migrates legacy request history into `request_logs.jsonl`. Use `--max-logs COUNT` to change the default 5,000-record window. See the [console API](docs/console-v2-api.md) for team key policies, administrator impersonation and passkey requirements.
 
 ## Open-Core, Enterprise Plugins & Cloud
 

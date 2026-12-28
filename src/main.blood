@@ -148,7 +148,7 @@ priv fn serve(cfg: GatewayConfig)
 }
 
 priv fn serve_stateful(cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
@@ -157,26 +157,57 @@ priv fn serve_stateful(cfg: GatewayConfig)
     defer std.sync.Shared.release_mutex(move metrics)
     let window = std.sync.Shared.new_mutex(LoginWindow {})
     defer std.sync.Shared.release_mutex(move window)
+    let lease = private_open(std.path.join(cfg.state_dir, "server.lock"), .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let shared = claim_directory(cfg.state_dir, lease)?
+    let (initial, records) = prepare_journal(cfg.state_dir, cfg.max_logs)?
+    initial.shared_files = shared
+    let store = std.sync.Shared.new_mutex(move initial)
+    defer std.sync.Shared.release_mutex(move store)
+    let history = std.sync.Shared.new_mutex(move records)
+    defer std.sync.Shared.release_mutex(move history)
+    let watcher = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    std.sys.Net.set_nonblocking(listener, true)?
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("$port\n")?
-    let _ = all {
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
-        accept_loop_stateful(listener, cfg, cache, metrics, window),
+    scope {
+        let workers = fork {
+            let _ = all {
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+            }
+        }
+        loop {
+            let signal = std.sys.Signals.wait(watcher, .Some(250000000)) ?? break
+            if signal.is_some() { break }
+            if !shared && (std.sys.Fs.size(lease) ?? 0) > 0 {
+                share_directory(lease, cfg, store, history) ?? continue
+                shared = true
+            }
+            flush_usage(cfg.state_dir, store) ?? std.sys.Stdio.eprintln("warning: usage flush failed, will retry")
+            flush_history(cfg.state_dir, history, store, cfg.max_logs) ?? std.sys.Stdio.eprintln("warning: journal flush failed, will retry")
+        }
+        std.sync.Shared.with_mutex(store, { mut hot => hot.stopping = true })
+        std.tasks.Task.join_ok(move workers)
     }
+    let counters = try flush_usage(cfg.state_dir, store)
+    flush_history(cfg.state_dir, history, store, cfg.max_logs)?
+    if counters is .Err(err) { fail err }
 }
 
 priv fn accept_loop(
@@ -202,14 +233,25 @@ priv fn accept_loop_stateful(
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    history: view std.sync.Shared<std.sync.Mutex<History>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
-    loop {
-        if std.tasks.scope_cancelled() { return }
-        let client = std.sys.Net.accept(listener) catch {
-            std.sys.IoError { .. } => continue
-        }
-        handle_client_stateful(move client, cfg, cache, metrics, window) catch {
-            std.sys.IoError { .. } => continue
+    provide { std.sys.Poll.Live } {
+        let poller = std.sys.Poll.open() ?? return
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return
+        let events = Vec.new<std.sys.PollEvent>()
+        loop {
+            if std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(store, { mut hot => hot.stopping }) { return }
+            let client = std.sys.Net.accept(listener) catch {
+                std.sys.IoError { .. } => {
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(50000000)) ?? 0
+                    continue
+                }
+            }
+            handle_client_stateful(move client, cfg, cache, metrics, window, store, history) catch {
+                std.sys.IoError { .. } => continue
+            }
         }
     }
 }
@@ -250,7 +292,7 @@ priv fn playground_body(body: str) -> Option<(u64, str)> {
 }
 
 priv fn forward_admitted(
-    client: std.os.Fd, cfg: GatewayConfig, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
+    client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
     endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
 ) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
@@ -276,11 +318,12 @@ priv fn forward_admitted(
         entry.upstream_model = target.model.clone()
         entry.provider = target.provider.clone()
     }
-    let _ = persist_log(cfg.state_dir, entry, result.usage, cfg.max_logs)
+    hot_complete(store, dir, move entry, result.usage)
     result
 }
 
 priv fn handle_v1_with_plugins(
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     client: std.os.Fd,
     cfg: GatewayConfig,
     req: HookRequest,
@@ -310,7 +353,7 @@ priv fn handle_v1_with_plugins(
             team_id = principal.team_id
         },
         .Pass => {
-            let access = admit_request(cfg.state_dir, req.header_block, admission)
+            let access = hot_admit(store, cfg.state_dir, req.header_block, admission)
             if access.status != 200 {
                 if access.status == 429 { metrics_inc_rate_limited(metrics) }
                 std.sys.Net.send(client, admission_error(access))?
@@ -371,7 +414,7 @@ priv fn handle_v1_with_plugins(
         std.sys.Net.send(client, rejection_http_response(rej))?
         return
     }
-    let outcome = forward_admitted(client, cfg, effective_targets, CacheForwardRequest {
+    let outcome = forward_admitted(client, store, cfg.state_dir, effective_targets, CacheForwardRequest {
         path: req.path.clone(), model: req.model.clone(), header_block: req.header_block.clone(),
         body: fwd.body, team_id: team_id, key_id: key_id, bypass: true,
     }, admission.endpoint, cache, metrics)
@@ -392,6 +435,8 @@ priv fn handle_client_stateful(
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    history: view std.sync.Shared<std.sync.Mutex<History>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError } {
     metrics_inc_active(metrics)
     defer metrics_dec_active(metrics)
@@ -451,7 +496,15 @@ priv fn handle_client_stateful(
     if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages" || path == "/api/playground/chat") {
         let playground = path == "/api/playground/chat"
         let (key, payload) = if playground {
-            if !management_authorized(cfg.state_dir, header) {
+            let valid = if shared_directory(store) {
+                management_authorized(cfg.state_dir, header)
+            } else {
+                std.sync.Shared.with_mutex(store, { mut hot =>
+                    refresh_store(cfg.state_dir, mut hot) ?? return false
+                    principal(hot.state, session_credential(header)).is_some()
+                })
+            }
+            if !valid {
                 std.sys.Net.send(client, unauthorized())?
                 return
             }
@@ -465,11 +518,11 @@ priv fn handle_client_stateful(
         }
         let model = model_name(payload) ?? ""
         let admission = AdmissionRequest {
-            max_logs: cfg.max_logs, endpoint: path.clone(), model: model.clone(), stream: request_wants_stream(payload), playground_key: key,
+            endpoint: path.clone(), model: model.clone(), stream: request_wants_stream(payload), playground_key: key,
         }
         let upstream_path = if playground { "/v1/chat/completions" } else { path }
         if PluginHost.is_active() {
-            handle_v1_with_plugins(client, cfg, HookRequest {
+            handle_v1_with_plugins(store, client, cfg, HookRequest {
                 method: method, path: upstream_path, header_block: header, body: payload, model: model,
             }, admission, cache, metrics)?
             return
@@ -480,13 +533,13 @@ priv fn handle_client_stateful(
             return
         }
         metrics_inc_requests(metrics)
-        let access = admit_request(cfg.state_dir, header, admission)
+        let access = hot_admit(store, cfg.state_dir, header, admission)
         if access.status != 200 {
             if access.status == 429 { metrics_inc_rate_limited(metrics) }
             std.sys.Net.send(client, admission_error(access))?
             return
         }
-        let _ = forward_admitted(client, cfg, targets, CacheForwardRequest {
+        let _ = forward_admitted(client, store, cfg.state_dir, targets, CacheForwardRequest {
             path: upstream_path, model: model, header_block: header, body: payload,
             team_id: access.team_id, key_id: access.key_id,
         }, admission.endpoint, cache, metrics)
@@ -498,7 +551,7 @@ priv fn handle_client_stateful(
             std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limited", "Too many passkey requests. Try again in a minute."))?
             return
         }
-        if management_response(cfg.state_dir, ManagementRequest {
+        if hot_management(store, history, cfg.state_dir, ManagementRequest {
             max_logs: cfg.max_logs,
             request_line: request_line.clone(),
             header_block: header.clone(),
@@ -514,7 +567,7 @@ priv fn handle_client_stateful(
         return
     }
     if method == "POST" && path == "/mcp" {
-        std.sys.Net.send(client, handle_mcp_stateful(cfg, header, body))?
+        std.sys.Net.send(client, handle_mcp_stateful(store, cfg, header, body))?
         return
     }
     reply(client, "404 Not Found")?
@@ -648,12 +701,12 @@ priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.
 }
 
 pub fn run_with_plugins(cfg: GatewayConfig) -> u8
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
+    needs { std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
     try {
         if cfg.state_dir.is_empty() {
             serve(cfg)?
         } else {
-            prepare_journal(cfg.state_dir, cfg.max_logs)?
+            std.sys.Fs.make_dir_all(cfg.state_dir)?
             serve_stateful(cfg)?
         }
         0u8

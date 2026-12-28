@@ -1075,31 +1075,18 @@ priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
 
 priv fn list_keys(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
-    let token = session_credential(header_block)
-    if principal(state, token) is .Some(actor) {
-        let body = "{\"keys\":["
-        let first = true
-        for i in 0..state.keys.len() {
-            if can_access_key(actor, state, state.keys[i]) {
-                if !first { body.push(",") }
-                body.push(key_json(state.keys[i]))
-                first = false
-            }
-        }
-        body.push("]}")
-        json_response("200 OK", body)
-    } else {
-        unauthorized()
-    }
+    key_list(load_state(dir)?, header_block, false)
 }
 
 priv fn list_usage(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    key_list(load_state(dir)?, header_block, true)
+}
+
+priv fn key_list(state: GatewayState, header_block: str, usage: bool) -> str needs { std.sys.Clock } {
     let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
-        let body = "{\"usage\":["
+        let body = if usage { "{\"usage\":[" } else { "{\"keys\":[" }
         let first = true
         for i in 0..state.keys.len() {
             if can_access_key(actor, state, state.keys[i]) {
@@ -1119,25 +1106,29 @@ priv fn sanitize_zero_log_text(value: str, zero_log: bool) -> str {
     if zero_log { "redacted" } else { value.clone() }
 }
 
+priv fn apply_usage(mut state: GatewayState, mut log: RequestLog, tokens: TokenUsage) {
+    log.usage_known = true
+    log.prompt_tokens = tokens.prompt_tokens
+    log.completion_tokens = tokens.completion_tokens
+    log.total_tokens = tokens.total_tokens
+    if key_index(state, log.key_id) is .Some(at) {
+        state.keys[at].prompt_tokens += tokens.prompt_tokens
+        state.keys[at].completion_tokens += tokens.completion_tokens
+        state.keys[at].total_tokens += tokens.total_tokens
+    }
+}
+
 // Closed metadata schema only. Never log request bodies, headers or provider errors.
-priv fn persist_log(dir: str, entry: RequestLog, usage: Option<TokenUsage>, limit: u64) -> bool
+priv fn persist_log(dir: str, entry: RequestLog, usage: Option<TokenUsage>) -> bool
     needs { std.sys.Fs, std.sys.Clock } {
     try {
         let log = entry.clone()
         if usage is .Some(tokens) {
-            log.usage_known = true
-            log.prompt_tokens = tokens.prompt_tokens
-            log.completion_tokens = tokens.completion_tokens
-            log.total_tokens = tokens.total_tokens
             update_state(dir, { mut state =>
-                if key_index(state, log.key_id) is .Some(at) {
-                    state.keys[at].prompt_tokens += tokens.prompt_tokens
-                    state.keys[at].completion_tokens += tokens.completion_tokens
-                    state.keys[at].total_tokens += tokens.total_tokens
-                }
+                apply_usage(mut state, mut log, tokens)
             })?
         }
-        append_log(dir, log, limit)?
+        append_log(dir, log)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -1156,7 +1147,7 @@ priv fn record_request_with_policy(dir: str, key_id: u64, team_id: u64, model: s
     persist_log(dir, RequestLog {
         id: 0, key_id: key_id, team_id: team_id, model: model.clone(), status: status,
         outcome: if status >= 400 { "upstream_error" } else { "ok" },
-    }, usage, LOG_RETENTION)
+    }, usage)
 }
 
 priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
@@ -1641,7 +1632,6 @@ priv fn management_actor(dir: str, header: str) -> Option<User>
 }
 
 priv struct AdmissionRequest {
-    max_logs: u64 = LOG_RETENTION,
     endpoint: str,
     model: str,
     stream: bool = false,
@@ -1749,7 +1739,7 @@ priv fn admit_request(dir: str, header: str, request: AdmissionRequest) -> Admis
             if result.status == 200 { write_state_file(dir, state)? }
             result
         })?
-        if access.rejection is .Some(log) { append_log(dir, log, request.max_logs)? }
+        if access.rejection is .Some(log) { append_log(dir, log)? }
         access
     } catch {
         std.sys.IoError { .. } => Admission { status: 500 },

@@ -549,11 +549,10 @@ priv fn mcp_admission(servers: Vec<McpServerDef>, body: str) -> AdmissionRequest
     request
 }
 
-priv fn handle_mcp_stateful(cfg: GatewayConfig, header: str, body: str) -> str
+priv fn handle_mcp_stateful(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, cfg: GatewayConfig, header: str, body: str) -> str
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let request = mcp_admission(cfg.file_config.mcp_servers, body)
-    request.max_logs = cfg.max_logs
-    let access = admit_request(cfg.state_dir, header, request)
+    let access = hot_admit(store, cfg.state_dir, header, request)
     if access.status != 200 { return admission_error(access) }
     let timer = std.time.Timer.start()
     let trace = McpTelemetry {}
@@ -571,7 +570,7 @@ priv fn handle_mcp_stateful(cfg: GatewayConfig, header: str, body: str) -> str
         outcome: if trace.error.is_empty() { "ok" } else if trace.attempts > 0 { "upstream_error" } else { "error" },
         error_code: trace.error,
     }
-    let _ = persist_log(cfg.state_dir, log, .None, cfg.max_logs)
+    hot_complete(store, cfg.state_dir, move log, .None)
     response
 }
 

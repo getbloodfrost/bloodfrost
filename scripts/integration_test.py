@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -159,8 +160,7 @@ def start_gateway(binary: Path, args: list[str]):
     try:
         ready = select.select([proc.stdout], [], [], TIMEOUT)[0]
         if not ready:
-            stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            raise AssertionError(f"gateway did not advertise listen port (stderr={stderr_out!r})")
+            raise AssertionError("gateway did not advertise listen port")
         port = int(proc.stdout.readline(32).strip())
         yield port, proc
         expect(proc.poll() is None, f"gateway exited unexpectedly with code {proc.poll()}")
@@ -168,10 +168,21 @@ def start_gateway(binary: Path, args: list[str]):
         if proc.stdout:
             proc.stdout.close()
         if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             proc.kill()
-        proc.wait(timeout=5)
-        if proc.stderr:
+            proc.wait()
+            raise
+        finally:
+            stderr = proc.stderr.read().decode(errors="replace")
             proc.stderr.close()
+        stateful = "--state" in args or ("--config" in args and
+                     json.loads(Path(args[args.index("--config") + 1]).read_text()).get("state_dir"))
+        if stateful:
+            expect(proc.returncode == 0, f"stateful shutdown failed: {proc.returncode} {stderr}")
+        expect("Sanitizer:" not in stderr, f"sanitizer diagnostic: {stderr}")
 
 
 def test_health_models_and_routing(binary: Path) -> None:
@@ -844,9 +855,15 @@ def test_console_v2(binary: Path) -> None:
             api("POST", "/mcp", rpc, kh, 401)
             api("DELETE", patch, headers=ah)
             api("POST", patch + "/rotate", {}, ah, 409)
-            state = (Path(td) / "state.json").read_text()
-            for secret in ("private-prompt", "private-reply", "private-error", key["key"]):
-                expect(secret not in state and secret not in (Path(td) / "request_logs.jsonl").read_text(), "sensitive data in storage")
+        state = (Path(td) / "state.json").read_text()
+        journal = (Path(td) / "request_logs.jsonl").read_text()
+        for secret in ("private-prompt", "private-reply", "private-error", key["key"]):
+            expect(secret not in state and secret not in journal, "sensitive data in storage")
+        stored = [json.loads(line) for line in journal.splitlines()]
+        assert logged in stored and json.loads(state)["keys"][0]["total_tokens"] == 130
+        with start_gateway(binary, ["--config", str(cfg)]) as (port, _):
+            assert api("GET", f"/api/governance/logs/{logged['id']}", headers=ah) == logged
+            assert api("GET", "/api/governance/usage", headers=ah)["usage"][0]["total_tokens"] == 130
 
 
 def test_hardening(binary: Path) -> None:
@@ -935,6 +952,9 @@ def test_hardening(binary: Path) -> None:
         jar = switch(start, browser(token))
         cleared = switch("/api/auth/logout", browser(jar["bf_session"].value, token))
         assert all(c["max-age"] == "0" for c in cleared.values())
+        # Logout revokes the child and clears both browser cookies. A separately
+        # held admin credential remains valid until its own logout or expiry.
+        call("GET", "/api/auth/me", headers=browser(jar["bf_session"].value, token), status=401)
         assert call("GET", "/api/auth/me", headers=ah)["id"] == aid
         jar = switch(start, browser(token))
         second = login(admin)
@@ -989,6 +1009,82 @@ def test_hardening(binary: Path) -> None:
         assert registration["authenticatorSelection"]["userVerification"] == "required"
 
 
+def test_hot_store(binary: Path) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        args = ["--upstream", "127.0.0.1:1", "--models", "chat", "--state", td]
+        state = Path(td) / "state.json"
+        journal = Path(td) / "request_logs.jsonl"
+        with start_gateway(binary, args) as (port, _):
+            creds = {"email": "owner@test", "password": "owner-password"}
+            http_json(port, "POST", "/api/auth/bootstrap", creds)
+            ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+            team = http_json(port, "POST", "/api/teams", {"name": "hot", "allowed_models": ["chat"]}, ah)[2]
+            key = http_json(port, "POST", "/api/virtual-keys", {"name": "test", "team_id": team["id"]}, ah)[2]
+            kh = {"Authorization": "Bearer " + key["key"]}
+
+            def infer(listen):
+                return http_json(listen, "POST", "/v1/chat/completions", {"model": "chat"}, kh)[0]
+
+            def read(route):
+                return http_json(port, "GET", "/api/" + route, headers=ah)[2]
+
+            # Keep both locks unavailable for longer than a complete flush period.
+            with (Path(td) / "state.lock").open() as account_lock, (Path(td) / "request_logs.lock").open() as log_lock:
+                for lock in (account_lock, log_lock):
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                assert infer(port) == 502
+                time.sleep(0.35)
+                assert infer(port) == 502
+                assert read("virtual-keys")["keys"][0]["requests"] == 2
+                assert read("governance/usage")["usage"][0]["requests"] == 2
+                assert read("governance/logs?limit=1")["total_retained"] == 2
+                assert json.loads(state.read_text())["keys"][0]["requests"] == 0
+            wait_for(lambda: len(journal.read_text().splitlines()) == 2)
+            assert json.loads(state.read_text())["keys"][0]["requests"] == 2
+
+            # External rename with new policy and counters must retain local deltas.
+            with (Path(td) / "state.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                assert infer(port) == 502
+                doc = json.loads(state.read_text())
+                doc["keys"][0].update(requests=10, max_requests=12)
+                tmp = state.with_suffix(".new")
+                tmp.write_text(json.dumps(doc))
+                tmp.replace(state)
+                assert infer(port) == 502 and infer(port) == 429
+            path = f"/api/virtual-keys/{key['id']}"
+            assert http_json(port, "PATCH", path, {"max_requests": 30}, ah)[0] == 200
+            assert json.loads(state.read_text())["keys"][0]["requests"] == 12
+            with start_gateway(binary, args) as (second, _):
+                with ThreadPoolExecutor(max_workers=12) as pool:
+                    results = list(pool.map(infer, [second, port] * 20))
+                assert results.count(502) == 18 and results.count(429) == 22, results
+                assert read("virtual-keys")["keys"][0]["requests"] == 30
+                assert read("governance/logs?limit=1")["total_retained"] == 45
+        with start_gateway(binary, args) as (port, _):
+            assert read("virtual-keys")["keys"][0]["requests"] == 30
+            assert infer(port) == 429
+            bundle = Path(td) / "import.json"
+            bundle.write_text(json.dumps({"governance": {
+                "teams": [{"id": "t1", "name": "new"}],
+                "virtual_keys": [{"id": "vk", "name": "imported", "value": "sk-bf-test-external",
+                                  "team_id": "t1", "allowed_models": ["chat"]}],
+            }}))
+            subprocess.run([binary, "import-bifrost", "--state", td, "--input", bundle, "--max-logs", "6000"],
+                           check=True, capture_output=True, timeout=TIMEOUT)
+            assert http_json(port, "POST", "/v1/chat/completions", {"model": "chat"},
+                             {"x-bf-vk": "sk-bf-test-external"})[0] == 502
+        assert json.loads(state.read_text())["keys"][-1]["requests"] == 1
+        assert [json.loads(line)["id"] for line in journal.read_text().splitlines()] == list(range(1, 48))
+
+
+def wait_for(predicate):
+    deadline = time.monotonic() + TIMEOUT
+    while not predicate():
+        assert time.monotonic() < deadline, "background flush timed out"
+        time.sleep(0.01)
+
+
 def test_retention(binary: Path) -> None:
     with tempfile.TemporaryDirectory() as td:
         args = ["--upstream", "127.0.0.1:1", "--models", "chat,blocked", "--state", td]
@@ -1013,9 +1109,16 @@ def test_retention(binary: Path) -> None:
         state.write_text(json.dumps(old))
         with start_gateway(binary, args) as (port, _):
             assert http_json(port, "GET", "/api/teams", headers=ah)[2]["teams"][0]["members_can_create_keys"]
-            for _ in range(510):
+            # Neither journal nor account file locks may block inference.
+            with (Path(td) / "state.lock").open() as account_lock, (Path(td) / "request_logs.lock").open() as log_lock:
+                for lock in (account_lock, log_lock):
+                    fcntl.flock(lock, fcntl.LOCK_EX)
                 assert http_json(port, "POST", "/v1/chat/completions", {"model": "blocked"}, kh)[0] == 403
-            assert len(journal.read_text().splitlines()) >= 510
+                time.sleep(0.35)
+                assert http_json(port, "GET", logs + "?limit=1", headers=ah)[2]["total_retained"] == 2
+            for _ in range(509):
+                assert http_json(port, "POST", "/v1/chat/completions", {"model": "blocked"}, kh)[0] == 403
+            wait_for(lambda: len(journal.read_text().splitlines()) >= 511)
             assert "blocked" not in state.read_text()
             page = http_json(port, "GET", logs + "?limit=1", headers=ah)[2]
             assert page["retention_limit"] == 5000 and page["total_retained"] == 511
@@ -1029,6 +1132,8 @@ def test_retention(binary: Path) -> None:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 assert all(status == 403 for status in pool.map(denied, range(5000)))
             assert state.stat().st_mtime_ns == before
+            last = http_json(port, "GET", logs + "?limit=1", headers=ah)[2]["logs"][0]["id"]
+            wait_for(lambda: f'"request_id":"req_{last}"' in journal.read_text())
             ids = [json.loads(line)["id"] for line in journal.read_text().splitlines()]
             assert 5000 <= len(ids) < 5500 and ids == list(range(ids[0], ids[0] + len(ids)))
             page = http_json(port, "GET", logs + "?limit=1", headers=ah)[2]
@@ -1045,6 +1150,7 @@ def test_retention(binary: Path) -> None:
 
 TESTS = (
     ("hardening", test_hardening),
+    ("hot_store", test_hot_store),
     ("retention", test_retention),
     ("console_v2", test_console_v2),
     ("health_models_and_routing", test_health_models_and_routing),

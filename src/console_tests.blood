@@ -339,15 +339,15 @@ test "journal migration retries without duplicates and repairs a partial tail" {
             let log = RequestLog { id: 100, key_id: 4, team_id: 3, model: "chat", status: 200 }
             state.request_logs.push(log.clone())
             save_state(dir, state)?
-            prepare_journal(dir, 10)?
+            let _ = prepare_journal(dir, 10)?
             assert load_state(dir)?.request_logs.is_empty()
             save_state(dir, state)?
-            prepare_journal(dir, 10)?
+            let _ = prepare_journal(dir, 10)?
             let path = journal_path(dir)
             let text = std.sys.Fs.read_text(path)?
             text.push("{\"id\":101")
             std.sys.Fs.write(path, std.bytes.of_str(text))?
-            append_log(dir, log, 10)?
+            append_log(dir, log)?
             let stored = journal_records(path)?
             assert stored.len() == 2 && stored[0].id == 100 && stored[1].id == 101
             assert !std.sys.Fs.read_text(state_file(dir))?.contains("req_101")
@@ -366,7 +366,7 @@ test "journal skips a corrupt middle line and keeps neighboring entries" {
             data.push(std.json.encode(item))
             data.push("\n{\"id\":4")
             std.sys.Fs.write(path, std.bytes.of_str(data))?
-            prepare_journal(dir, 10)?
+            let _ = prepare_journal(dir, 10)?
             let records = journal_records(path)?
             assert records.len() == 2 && records[0].id == 1 && records[1].id == 3
             assert std.sys.Fs.read_text(path)?.split("\n").len() == 3
@@ -378,10 +378,67 @@ test "state and journal and their locks are owner only" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("private_files", { dir =>
             save_state(dir, console_fixture())?
-            prepare_journal(dir, 10)?
+            let _ = prepare_journal(dir, 10)?
             for path in [state_file(dir), journal_path(dir), lock_file(dir), journal_lock(dir)] {
                 assert (std.sys.Fs.stat(path)?.mode & 63u16) == 0u16
             }
+        })?
+    }
+}
+
+priv fn exercise_store(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStore>>) -> u64
+    needs { std.sys.Fs, std.sys.Clock } {
+    let count = 0u64
+    for _ in 0..50u64 {
+        let request = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat" }
+        let access = hot_admit(store, dir, "Authorization: Bearer test-token", request)
+        if access.status == 200 {
+            count += 1
+            hot_complete(store, dir, RequestLog {
+                id: 0, key_id: 4, team_id: 3, status: 200, model: "chat",
+            }, .Some(TokenUsage { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 }))
+        } else {
+            assert access.status == 429
+        }
+    }
+    count
+}
+
+test "parallel admissions and flushes preserve exact budgets and retained IDs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("parallel_store", { dir =>
+            let state = console_fixture()
+            state.keys[0].max_requests = 125
+            state.keys[0].rpm_limit = 200
+            save_state(dir, state)?
+            let (initial, records) = prepare_journal(dir, 32)?
+            let store = std.sync.Shared.new_mutex(move initial)
+            defer std.sync.Shared.release_mutex(move store)
+            let history = std.sync.Shared.new_mutex(move records)
+            defer std.sync.Shared.release_mutex(move history)
+            let (a, b, c, d, _) = all {
+                exercise_store(dir, store),
+                exercise_store(dir, store),
+                exercise_store(dir, store),
+                exercise_store(dir, store),
+                {
+                    for _ in 0..8u64 {
+                        flush_usage(dir, store)?
+                        flush_history(dir, history, store, 32)?
+                    }
+                },
+            }
+            assert a + b + c + d == 125
+            flush_usage(dir, store)?
+            flush_history(dir, history, store, 32)?
+            let saved = load_state(dir)?
+            assert saved.keys[0].requests == 125 && saved.keys[0].window_count == 125
+            assert saved.keys[0].prompt_tokens == 250 && saved.keys[0].completion_tokens == 375
+            assert saved.keys[0].total_tokens == 625
+            let records = journal_records(journal_path(dir))?
+            assert records.len() >= 32
+            assert records[records.len() - 1].id == 200
+            for i in 1..records.len() { assert records[i].id == records[i - 1].id + 1 }
         })?
     }
 }

@@ -126,6 +126,13 @@ priv struct GovernancePath {
 priv fn governance_response(dir: str, header: str, route: GovernancePath) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
+    if principal(state, session_credential(header)).is_none() { return unauthorized() }
+    if route.path != "/api/governance/audit-logs" { load_request_logs(dir, mut state, route.max_logs)? }
+    render_governance(state, header, route)
+}
+
+priv fn render_governance(state: GatewayState, header: str, route: GovernancePath) -> str
+    needs { std.sys.Clock } {
     let .Some(actor) = principal(state, session_credential(header)) else { return unauthorized() }
     let audit = route.path == "/api/governance/audit-logs"
     if audit && !is_admin(actor.role) { return forbidden() }
@@ -141,7 +148,6 @@ priv fn governance_response(dir: str, header: str, route: GovernancePath) -> str
         return render_page(state, move rows, q, 0, true, route.query.is_empty())
     }
     q.max_logs = route.max_logs
-    load_request_logs(dir, mut state, route.max_logs)?
     let detail = id_after(route.path, "/api/governance/logs/") ?? 0
     let retained = 0u64
     let coverage = 0u64
