@@ -160,3 +160,56 @@ Percentiles use linear interpolation. Latency and TTFT summaries include
 successful requests only; failed requests remain visible in the error counts
 and error list. Run repeated trials with identical request count, concurrency,
 model, prompt, and timeout before comparing gateways.
+
+## One-for-one streaming TTFB matrix
+
+From the repository root, use Linux, Python 3.10+, Go 1.20+ on `PATH` and the
+release gateway. The Go standard library helper runs a separate mock process and
+concurrent clients. Nothing loads a model or contacts an inference provider.
+
+```sh
+(cd src && TERM=dumb blood build --release -o /tmp/bloodfrost)
+python3 -m benchmarks.ttfb --binary /tmp/bloodfrost --storage-dir /dev/shm > ram.json
+python3 -m benchmarks.ttfb --binary /tmp/bloodfrost --storage-dir ./bench-data > disk.json
+
+# A shorter comparison including an optional local Docker gateway
+python3 -m benchmarks.ttfb --binary /tmp/bloodfrost --storage-dir /tmp \
+  --requests 1000 --warmup 100 --concurrency 1 10 50 --bifrost-image maximhq/bifrost:latest
+```
+
+By default each concurrency level (1, 10, 50) runs 200 warmups and 14,000
+measured attempts **per target**. The order is direct, Bloodfrost stateless,
+Bloodfrost with a new virtual key, then optional Bifrost with a new virtual key.
+Each gateway starts fresh for each level. The mock flushes a content event,
+then emits a stop event, usage and `[DONE]` without an artificial delay.
+Every attempt uses a new HTTP/1.1 TCP connection and the same streaming JSON
+body. Workers start another request after finishing the previous one.
+The helper defaults to `GOMAXPROCS=4` to reduce scheduler noise on large hosts.
+Use the same value across runs.
+
+* `ttfb_us` measures from before TCP dial until the first response byte, which
+  can be a header byte. `total_us` ends after the complete body. Use the
+  original `bench.py --stream` for first content token timing.
+* Percentiles use successful streams only. `added_ttfb_us` subtracts the direct
+  percentile at the same concurrency. These are differences of distributions.
+  Small or negative values can result from scheduling and measurement noise.
+* `rps` counts all attempts over wall time. HTTP 200 counts include broken
+  streams. Errors include transport failures, non-200s, and incomplete streams.
+  The command fails on errors or a mismatch between measured attempts and the
+  mock's upstream request count. Warmups and setup are excluded.
+* `post_burst_rss_bytes` samples Linux VmRSS roughly half a second after each
+  burst for the target process (the mock for direct, container PID 1 for
+  Bifrost). This is a point sample. It excludes child processes and page cache.
+* A short burst can finish before the first background flush. Repeat with
+  larger request counts to exercise sustained writes and compaction.
+  Check the mount with `findmnt -T /tmp` or `findmnt -T ./bench-data`.
+  Tmpfs measures memory-backed persistence. SSD and NVMe results also depend
+  on filesystem, sync latency, caching and competing I/O.
+
+The runner removes its temporary state directories, helper binary, processes
+and optional container on exit. Docker keeps any downloaded image and Go keeps
+its build cache. The optional target uses Linux host networking, binds to
+loopback and mounts only the temporary Bifrost data directory. Use a trusted
+image, preferably pinned by digest, with permission to write that directory.
+Its [gateway settings](https://docs.getbifrost.ai/quickstart/gateway/setting-up)
+and [configuration schema](https://www.getbifrost.ai/schema) can change across releases.

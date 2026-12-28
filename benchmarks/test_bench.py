@@ -2,6 +2,8 @@ import contextlib
 import http.client
 import io
 import json
+import os
+import sys
 import unittest
 from urllib.parse import urlsplit
 
@@ -207,6 +209,39 @@ class FramingAndReportTests(unittest.TestCase):
         self.assertEqual(report["requests"], 2)
         self.assertEqual(report["failed_requests"], 0)
         self.assertEqual(report["sse"]["concurrent_streams"], 2)
+
+
+class StreamingMatrixTests(unittest.TestCase):
+    def test_summary_separates_http_and_stream_errors_and_pairs_baselines(self):
+        from benchmarks import ttfb
+        samples = {"seconds": 0.5, "samples": [
+            [200, 1, 100, 220], [200, 1, 300, 360], [200, 0, 0, 0], [502, 0, 0, 0],
+        ]}
+        direct = ttfb.summary("direct", 10, samples, None, 1000)
+        self.assertEqual((direct["http_200"], direct["errors"], direct["rps"]), (3, 2, 8))
+        self.assertEqual(direct["ttfb_us"]["p50"], 200)
+        self.assertEqual(direct["total_us"]["p50"], 290)
+        result = ttfb.summary("bloodfrost-vk", 10, {"seconds": 1, "samples": [[200, 1, 500, 700]]}, direct, 1024)
+        self.assertEqual(result["added_ttfb_us"]["p50"], 300)
+        self.assertEqual(result["added_ttfb_us"]["p95"], 210)
+        self.assertEqual(result["post_burst_rss_bytes"], 1024)
+
+    def test_failure_after_startup_reaps_the_child(self):
+        from benchmarks import ttfb
+        command = [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"]
+        with self.assertRaisesRegex(RuntimeError, "test failure"):
+            with ttfb.process(command) as (ready, pid):
+                self.assertEqual(ready, "ready")
+                raise RuntimeError("test failure")
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+    def test_all_failures_do_not_report_a_zero_latency(self):
+        from benchmarks import ttfb
+        row = ttfb.summary("direct", 1, {"seconds": 1, "samples": [[0, 0, 0, 0]]}, None, None)
+        self.assertIsNone(row["ttfb_us"]["p99"])
+        self.assertIsNone(row["added_ttfb_us"]["p99"])
+        self.assertEqual(row["errors"], 1)
 
 
 if __name__ == "__main__":
