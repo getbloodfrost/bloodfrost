@@ -26,6 +26,7 @@ pub struct ImportReport {
 }
 
 priv struct ImportCli {
+    max_logs: u64 = LOG_RETENTION,
     input_path: str,
     state_dir: str,
     out_config: str,
@@ -63,11 +64,12 @@ priv fn parse_import_cli(args: Vec<str>) -> Option<ImportCli> {
     let input_path = ""
     let state_dir = ""
     let out_config = ""
+    let max_logs = LOG_RETENTION
     let dry_run = false
     let i = 1u64
     while i < args.len() {
         let arg = args[i].clone()
-        if arg == "--input" || arg == "--state" || arg == "--out-config" {
+        if arg == "--input" || arg == "--state" || arg == "--out-config" || arg == "--max-logs" {
             i += 1
             if i >= args.len() { return .None }
             let value = args[i].clone()
@@ -76,6 +78,9 @@ priv fn parse_import_cli(args: Vec<str>) -> Option<ImportCli> {
                 input_path = value
             } else if arg == "--state" {
                 state_dir = value
+            } else if arg == "--max-logs" {
+                max_logs = std.num.parse_u64(value) ?? 0
+                if max_logs == 0 { return .None }
             } else {
                 out_config = value
             }
@@ -88,6 +93,7 @@ priv fn parse_import_cli(args: Vec<str>) -> Option<ImportCli> {
     }
     if input_path.is_empty() || state_dir.is_empty() { return .None }
     .Some(ImportCli {
+        max_logs: max_logs,
         input_path: input_path,
         state_dir: state_dir,
         out_config: out_config,
@@ -776,6 +782,7 @@ priv fn find_key_link(links: Vec<KeyLink>, source_id: str, source_name: str) -> 
 priv fn import_request_logs(
     root: std.json.DocNode,
     key_links: Vec<KeyLink>,
+    max_logs: u64,
     mut state: GatewayState,
     mut report: ImportReport,
 ) {
@@ -830,8 +837,8 @@ priv fn import_request_logs(
         report.imported.request_logs += 1
     }
 
-    if state.request_logs.len() > LOG_RETENTION {
-        let trimmed = state.request_logs.len() - LOG_RETENTION
+    if state.request_logs.len() > max_logs {
+        let trimmed = state.request_logs.len() - max_logs
         state.request_logs.drop_front(trimmed)
         if report.imported.request_logs > trimmed {
             report.imported.request_logs -= trimmed
@@ -842,7 +849,7 @@ priv fn import_request_logs(
         push_skip(mut report, ImportSkipItem {
             kind: "request_log_cap",
             name: "state.request_logs",
-            reason: "trimmed $trimmed_text oldest log entries to honor Bloodfrost 5000-entry retention cap",
+            reason: "trimmed $trimmed_text oldest log entries to honor Bloodfrost $max_logs-entry retention cap",
         })
     }
 }
@@ -885,6 +892,7 @@ priv fn apply_bifrost_json(
     payload: str,
     state_dir: str,
     dry_run: bool,
+    max_logs: u64,
     mut state: GatewayState,
 ) -> ImportResult fails { std.json.Bad } {
     let doc = std.json.Doc.parse(payload)?
@@ -921,7 +929,7 @@ priv fn apply_bifrost_json(
     report_skipped_users(root, mut report)
     import_providers(root, mut cfg, mut report)
     let key_links = import_governance(root, mut state, mut report)
-    import_request_logs(root, key_links, mut state, mut report)
+    import_request_logs(root, key_links, max_logs, mut state, mut report)
     import_audit_logs(root, mut state, mut report)
 
     if !dry_run && (report.imported.teams > 0 || report.imported.virtual_keys > 0 || report.imported.request_logs > 0 || report.imported.audit_logs > 0) {
@@ -961,7 +969,7 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
                 next_id: 1,
             }
         }
-        let result = apply_bifrost_json(payload, cli.state_dir, true, mut state)?
+        let result = apply_bifrost_json(payload, cli.state_dir, true, cli.max_logs, mut state)?
         return result.report
     }
 
@@ -984,13 +992,13 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
                 if record.id >= state.next_id { state.next_id = record.id + 1 }
             }
             let first = state.audit_logs.len()
-            let applied = apply_bifrost_json(payload.clone(), dir.clone(), false, mut state)?
+            let applied = apply_bifrost_json(payload.clone(), dir.clone(), false, cli.max_logs, mut state)?
             for i in first..state.audit_logs.len() {
                 if state.audit_logs[i].timestamp == 0 { state.audit_logs[i].timestamp = now_epoch_secs() }
             }
             // Stage the import atomically for startup recovery before moving its logs.
             write_state_file(dir, state)?
-            if !state.request_logs.is_empty() { merge_journal(dir, mut state, mut records, LOG_RETENTION)? }
+            if !state.request_logs.is_empty() { merge_journal(dir, mut state, mut records, cli.max_logs)? }
             out_report = applied.report
             out_cfg = applied.gateway_config
         })?
@@ -1007,7 +1015,7 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
 pub fn run_import_bifrost_cli(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let .Some(cli) = parse_import_cli(args) else {
-        std.sys.Stdio.eprintln("usage: bloodfrost import-bifrost --input <path.json> --state <dir> [--out-config <gateway.json>] [--dry-run]")
+        std.sys.Stdio.eprintln("usage: bloodfrost import-bifrost --input <path.json> --state <dir> [--max-logs COUNT] [--out-config <gateway.json>] [--dry-run]")
         return 2u8
     }
     let report = execute_import(cli) catch {
@@ -1127,7 +1135,7 @@ test "import Bifrost config preserves sk-bf virtual keys and skips unsupported c
         audit_logs: [],
         next_id: 1,
     }
-    let result = apply_bifrost_json(payload, "/tmp/state", false, mut state)?
+    let result = apply_bifrost_json(payload, "/tmp/state", false, LOG_RETENTION, mut state)?
 
     assert result.report.imported.upstreams == 1
     assert result.report.imported.routes == 1
@@ -1302,7 +1310,7 @@ test "import-bifrost rejects malformed JSON without touching state and caps logs
         audit_logs: [],
         next_id: 1,
     }
-    let result = apply_bifrost_json(payload, "/tmp/state", false, mut state)?
+    let result = apply_bifrost_json(payload, "/tmp/state", false, LOG_RETENTION, mut state)?
     assert state.request_logs.len() == 5000
     assert result.report.imported.request_logs == 5000
     assert state.keys[0].requests == 5005
@@ -1312,4 +1320,12 @@ test "import-bifrost rejects malformed JSON without touching state and caps logs
         if result.report.skipped[i].kind == "request_log_cap" { saw_cap = true }
     }
     assert saw_cap
+    let extended = empty_state()
+    let large = apply_bifrost_json(payload, "/tmp/state", false, 6000, mut extended)?
+    assert large.report.imported.request_logs == 5005 && extended.request_logs.len() == 5005
+}
+
+test "import accepts an explicit retention above the default" {
+    let args: Vec<str> = ["import-bifrost", "--input", "input.json", "--state", "out", "--max-logs", "6000"]
+    assert parse_import_cli(args).is_some()
 }
