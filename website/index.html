@@ -124,15 +124,15 @@
       <ol class="steps">
         <li>
           <h3>Download a single binary</h3>
-          <p>Choose your platform for <a href="https://github.com/getbloodfrost/bloodfrost/releases/tag/v0.1.0-alpha.19">v0.1.0-alpha.19</a>. Run these commands in an empty directory to download, verify and unpack the archive.</p>
+          <p>Choose your platform for <a href="https://github.com/getbloodfrost/bloodfrost/releases/tag/v0.1.0-alpha.31">v0.1.0-alpha.31</a>. Run these commands in an empty directory to download, verify and unpack the archive.</p>
           <div class="tabs" data-label="Operating system and architecture">
             <div class="panel" id="linux-x86_64" data-tab="Linux x86_64">
-              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-linux-x86_64.tar.gz">Linux x86_64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/bloodfrost-0.1.0-alpha.31-linux-x86_64.tar.gz">Linux x86_64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
               <div class="sample">
                 <div class="sample-bar">Linux x86_64</div>
                 <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
-release=$repo/releases/download/v0.1.0-alpha.19
-pkg=bloodfrost-0.1.0-alpha.19-linux-x86_64
+release=$repo/releases/download/v0.1.0-alpha.31
+pkg=bloodfrost-0.1.0-alpha.31-linux-x86_64
 curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
 curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
 grep -F "  $pkg.tar.gz" SHA256SUMS.txt | sha256sum -c - &amp;&amp;
@@ -141,12 +141,12 @@ cd "$pkg"</code></pre>
               </div>
             </div>
             <div class="panel" id="linux-arm64" data-tab="Linux arm64">
-              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-linux-arm64.tar.gz">Linux arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/bloodfrost-0.1.0-alpha.31-linux-arm64.tar.gz">Linux arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
               <div class="sample">
                 <div class="sample-bar">Linux arm64</div>
                 <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
-release=$repo/releases/download/v0.1.0-alpha.19
-pkg=bloodfrost-0.1.0-alpha.19-linux-arm64
+release=$repo/releases/download/v0.1.0-alpha.31
+pkg=bloodfrost-0.1.0-alpha.31-linux-arm64
 curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
 curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
 grep -F "  $pkg.tar.gz" SHA256SUMS.txt | sha256sum -c - &amp;&amp;
@@ -155,12 +155,12 @@ cd "$pkg"</code></pre>
               </div>
             </div>
             <div class="panel" id="macos-arm64" data-tab="macOS arm64">
-              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/bloodfrost-0.1.0-alpha.19-macos-arm64.tar.gz">macOS arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.19/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/bloodfrost-0.1.0-alpha.31-macos-arm64.tar.gz">macOS arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
               <div class="sample">
                 <div class="sample-bar">macOS arm64</div>
                 <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
-release=$repo/releases/download/v0.1.0-alpha.19
-pkg=bloodfrost-0.1.0-alpha.19-macos-arm64
+release=$repo/releases/download/v0.1.0-alpha.31
+pkg=bloodfrost-0.1.0-alpha.31-macos-arm64
 curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
 curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
 grep -F "  $pkg.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - &amp;&amp;
@@ -217,7 +217,7 @@ cd ..</code></pre>
 }</code></pre>
           </div>
           <p>The <code>chat</code> route tries OpenAI first. The separate <code>local-chat</code> route can use the <a href="/docs/configuration/#cache">cache</a>.</p>
-          <p>Check the file if you built from current source. Skip this check on <code>v0.1.0-alpha.19</code>, which predates the validation flag.</p>
+          <p>Check the file if you built from current source. Skip this check on <code>v0.1.0-alpha.31</code>, which predates the validation flag.</p>
           <div class="sample">
             <div class="sample-bar">Source build only</div>
             <pre class="code-card"><code>./bloodfrost --validate-config gateway.json</code></pre>
@@ -328,6 +328,9 @@ print(reply.content[0].text)</code></pre>
       <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
       <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
       <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+      <a href="/impressum/">Impressum</a>
+      <a href="/datenschutz/">Datenschutz</a>
+      <a href="/agb/">AGB</a>
     </div>
   </footer>
 
