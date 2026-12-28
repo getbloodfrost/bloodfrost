@@ -112,11 +112,15 @@
       <table class="reference">
         <thead><tr><th scope="col">Method &amp; path</th><th scope="col">Behavior</th></tr></thead>
         <tbody>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/status</code></th><td>Check whether an administrator has been bootstrapped and whether self-serve signup is enabled.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/bootstrap</code></th><td>Create the first administrator with <code>email</code> and <code>password</code> before any users exist.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/login</code></th><td>Exchange <code>email</code> and <code>password</code> for a session <code>token</code> valid for 24 hours.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/logout</code></th><td>Invalidate the supplied session.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/me</code></th><td>Read the signed-in user’s details.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/change-password</code></th><td>Update your password with <code>current_password</code> and <code>new_password</code>.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/invite?token=…</code></th><td>Validate an invitation token and return invited <code>email</code>, <code>role</code>, <code>team_names</code> and <code>expires_at</code> (<code>404</code> unknown, <code>410</code> expired/used/revoked).</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/accept-invite</code></th><td>Accept an invitation with <code>token</code> and <code>password</code>, join assigned teams and return a session token immediately.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/signup</code></th><td>Register a <code>member</code> account when <code>allow_signup</code> is enabled (returns <code>403</code> by default).</td></tr>
         </tbody>
       </table>
 
@@ -128,9 +132,14 @@
           <tr><th scope="row"><span class="method">GET</span> <code>/api/users</code></th><td>List user IDs, email addresses, roles and disabled status.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/users</code></th><td>Create a user with <code>email</code>, <code>password</code> and <code>role</code>.</td></tr>
           <tr><th scope="row"><span class="method">PUT</span> <code>/api/users/{id}/status</code></th><td>Set the boolean <code>disabled</code> to suspend or restore access.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/invitations</code></th><td>Create an expiring invitation for <code>email</code>, <code>role</code> and <code>team_ids</code>; returns a one-time <code>bfinv_</code> token and link.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/invitations</code></th><td>List pending, accepted, expired and revoked invitations without exposing tokens or hashes.</td></tr>
+          <tr><th scope="row"><span class="method">DELETE</span> <code>/api/invitations/{id}</code></th><td>Revoke a pending invitation.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/teams</code></th><td>List visible teams and their model allowlists. Administrators see all teams.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/teams</code></th><td>Create a team with <code>name</code> and an <code>allowed_models</code> array.</td></tr>
+          <tr><th scope="row"><span class="method">PUT</span> <code>/api/teams/{id}</code></th><td>Update a team’s <code>name</code> and <code>allowed_models</code>.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/teams/{id}/members</code></th><td>Add or update a membership with <code>user_id</code> and <code>role</code>.</td></tr>
+          <tr><th scope="row"><span class="method">DELETE</span> <code>/api/teams/{id}/members/{user_id}</code></th><td>Remove a member from a team.</td></tr>
         </tbody>
       </table>
 
@@ -208,6 +217,9 @@
       <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
       <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
       <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+      <a href="/impressum/">Impressum</a>
+      <a href="/datenschutz/">Datenschutz</a>
+      <a href="/agb/">AGB</a>
     </div>
   </footer>
 
