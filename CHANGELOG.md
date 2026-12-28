@@ -4,6 +4,9 @@ All notable changes to Bloodfrost follow [Conventional Commits](https://www.conv
 
 ## Unreleased
 
+### Fixed
+- Streaming chat completions to `openai` and `openai_compat` upstreams now send `stream_options.include_usage` (unless the caller set `stream_options`), so request logs, budgets, and the Playground record real token counts. Callers receive the extra final usage chunk, whose `choices` array is empty.
+
 ### Added
 - **M10 (Lifecycle & Console v2):** Self-service `POST /api/auth/change-password`, admin `PUT /api/users/{id}/status` (disabled login & session rejection), `POST /api/virtual-keys/{id}/rotate` (immediate old-key invalidation), and full multi-section `/admin` console with Providers, Request Logs, and Account password management.
 - **M9 (Tokens, RPM & Request Logs):** Incremental JSON + SSE token accounting (`prompt_tokens`, `completion_tokens`, `total_tokens`), `max_tokens` and `rpm_limit` `429` enforcement, and team-scoped `GET /api/governance/logs` (capped at last 500 entries).

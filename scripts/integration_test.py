@@ -244,7 +244,9 @@ def test_streaming_framing_and_rst(binary: Path) -> None:
                     expect(bool(select.select([up], [], [], TIMEOUT)[0]), "SSE did not reach upstream")
                     with up.accept()[0] as peer:
                         peer.settimeout(TIMEOUT)
-                        read_upstream_request(peer, CHAT_LINE, host)
+                        sent = read_upstream_request(peer, CHAT_LINE, host)
+                        expect(json.loads(sent) == dict(json.loads(body), stream_options={"include_usage": True}),
+                               f"stream usage not requested: {sent!r}")
                         peer.sendall(SSE_HEAD + SSE_CHUNK_1)
                         expect(recv_until(sse_client, SSE_CHUNK_1) == SSE_HEAD + SSE_CHUNK_1, "SSE chunk 1 buffered or altered")
 
@@ -536,6 +538,7 @@ def test_multi_upstream_failover(binary: Path) -> None:
                         peer2.settimeout(TIMEOUT)
                         got = json.loads(read_upstream_request(peer2, CHAT_LINE, f"127.0.0.1:{p2}".encode()).decode("utf-8"))
                         expect(got["model"] == "back-m", f"backup received wrong model: {got!r}")
+                        expect(got["stream_options"] == {"include_usage": True}, "backup stream usage not requested")
                         peer2.sendall(SSE_HEAD + SSE_CHUNK_1 + SSE_CHUNK_2)
                         peer2.shutdown(socket.SHUT_WR)
                         expect(recv_all(caller) == SSE_HEAD + SSE_CHUNK_1 + SSE_CHUNK_2, "failover SSE reply altered")
@@ -763,12 +766,16 @@ def test_console_v2(binary: Path) -> None:
                 with send_request(path, mh, dict(payload, stream=stream)) as caller, up.accept()[0] as peer:
                     peer.settimeout(TIMEOUT)
                     request = json.loads(read_upstream_request(peer, CHAT_LINE, addr.encode()))
-                    expect(request == dict({k: v for k, v in payload.items() if k != "key_id"}, model="resolved", stream=stream),
-                           "playground forwarded the wrong fields")
+                    wanted = dict({k: v for k, v in payload.items() if k != "key_id"}, model="resolved", stream=stream)
+                    if stream:
+                        wanted["stream_options"] = {"include_usage": True}
+                    expect(request == wanted, "playground forwarded the wrong fields")
                     if stream:
                         peer.sendall(SSE_HEAD + SSE_CHUNK_1)
                         expect(recv_until(caller, b"\n\n") == SSE_HEAD + SSE_CHUNK_1, "playground buffered SSE")
-                        tail = b'data: {"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}\n\ndata: [DONE]\n\n'
+                        tail = (b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}\n\n'
+                                b'data: {"choices":[],"usage":{"prompt_tokens":18,"completion_tokens":42,"total_tokens":60}}\n\n'
+                                b'data: [DONE]\n\n')
                         peer.sendall(tail)
                         peer.shutdown(socket.SHUT_WR)
                         expect(recv_all(caller) == tail, "playground altered SSE")
@@ -785,6 +792,8 @@ def test_console_v2(binary: Path) -> None:
             hit, streamed = logs["logs"]
             expect(hit["cache_status"] == "hit" and hit["attempts"] == 0, "incorrect cache attribution")
             expect(streamed["endpoint"] == path and streamed["stream"] and streamed["usage_known"], "bad SSE metadata")
+            expect((streamed["prompt_tokens"], streamed["completion_tokens"], streamed["total_tokens"]) == (18, 42, 60),
+                   "streamed tokens not logged")
             expect(streamed["upstream"] == "local" and streamed["upstream_model"] == "resolved" and
                    streamed["attempts"] == 2 and streamed["failovers"] == 1, "incorrect failover metadata")
             expect(api("GET", f"/api/governance/logs/{streamed['id']}", headers=mh) == streamed, "bad log detail")
@@ -792,9 +801,9 @@ def test_console_v2(binary: Path) -> None:
             expect([log["status"] for log in page["logs"]] == [200, 403], "incorrect second page")
             expect(page["logs"][0]["cache_status"] == "miss", "missing cache miss")
             usage = api("GET", "/api/governance/usage", headers=mh)["usage"][0]
-            expect(usage["total_tokens"] == 15 and usage["rpm_used"] == 3 and usage["last_used_at"], "incorrect usage")
+            expect(usage["total_tokens"] == 70 and usage["rpm_used"] == 3 and usage["last_used_at"], "incorrect usage")
             series = api("GET", "/api/governance/timeseries?window=7d&model=chat", headers=mh)
-            expect(len(series["buckets"]) == 28 and series["summary"]["total_tokens"] == 15, "bad series")
+            expect(len(series["buckets"]) == 28 and series["summary"]["total_tokens"] == 70, "bad series")
             audit = api("GET", "/api/governance/audit-logs?limit=1&action=key.update&search=mine", headers=ah)
             expect(audit["total_matched"] == 1 and audit["audit_logs"][0]["target_label"] == "mine", "bad audit filter")
 

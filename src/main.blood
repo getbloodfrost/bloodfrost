@@ -243,6 +243,8 @@ priv fn playground_body(body: str) -> Option<(u64, str)> {
         out.push(":")
         out.push(field.value.encode())
     }
+    // The console shows token counts, which streams only report on request.
+    if request_wants_stream(body) { out.push(",\"stream_options\":{\"include_usage\":true}") }
     out.push("}")
     .Some((id, out))
 }
@@ -681,4 +683,18 @@ pub fn main() -> u8 {
             run_with_plugins(cfg)
         }
     }
+}
+
+test "streaming playground requests ask for usage" {
+    let .Some((id, body)) = playground_body("{\"key_id\":7,\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}") else {
+        assert false
+        return
+    }
+    assert id == 7
+    assert body == "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    let .Some((_, plain)) = playground_body("{\"key_id\":7,\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}") else {
+        assert false
+        return
+    }
+    assert !plain.contains("stream_options")
 }

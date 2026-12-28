@@ -61,7 +61,7 @@ function TurnView({ turn }: { turn: Turn }): JSX.Element {
           {turn.state === "stopped" ? <Badge>Stopped</Badge> : null}
           {turn.ttft === undefined ? null : <Chip label="TTFT" value={formatMs(turn.ttft)} />}
           {turn.latency === undefined ? null : <Chip label="Total" value={formatMs(turn.latency)} />}
-          {turn.usage ? (
+          {turn.usage && turn.usage.total_tokens > 0 ? (
             <Chip label="Tokens" value={`${formatNumber(turn.usage.prompt_tokens)} + ${formatNumber(turn.usage.completion_tokens)} = ${formatNumber(turn.usage.total_tokens)}`} />
           ) : null}
           {running ? null : (

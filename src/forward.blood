@@ -714,6 +714,29 @@ priv fn select_translate_mode(client_path: str, provider: str) -> (TranslateMode
     }
 }
 
+// OpenAI-style servers omit the final usage chunk of a stream unless asked for it.
+priv fn request_stream_usage(body: str) -> str {
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return body.clone()
+    }
+    let root = doc.root()
+    if !root.is_object() || root.get("stream_options").is_some() || !request_wants_stream(body) { return body.clone() }
+    // A valid streaming object is non-empty, so splice before its closing brace.
+    let end = body.len()
+    while end > 0 && body.byte(end - 1) != '}' {
+        end -= 1
+    }
+    let out = body[0..end - 1].clone()
+    out.push(",\"stream_options\":{\"include_usage\":true}")
+    out.push(body[end - 1..].clone())
+    out
+}
+
+priv fn reports_stream_usage_on_request(provider: str, path: str) -> bool {
+    let kind = normalize_provider_kind(provider)
+    (kind == "openai" || kind == "openai_compat") && path.ends_with("/chat/completions")
+}
+
 priv fn prepare_outbound_body(mode: TranslateMode, body: str, public_model: str, upstream_model: str) -> Option<str> {
     match mode {
         .Passthrough => .Some(rewrite_model_field(body, public_model, upstream_model)),
@@ -726,8 +749,13 @@ priv fn forward_target(client: std.os.Fd, mut poller: std.sys.Poller, target: Re
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let .Some(ep) = resolve_target_endpoint(target) else { return .Retry }
     let (mode, effective_client_path) = select_translate_mode(client_path, target.provider)
-    let .Some(outbound) = prepare_outbound_body(mode, body, public_model, target.model) else {
+    let .Some(prepared) = prepare_outbound_body(mode, body, public_model, target.model) else {
         return .Retry
+    }
+    let outbound = if mode is .Passthrough && reports_stream_usage_on_request(target.provider, effective_client_path) {
+        request_stream_usage(prepared)
+    } else {
+        prepared
     }
     let .Some(conn) = connect_upstream(ep) else { return .Retry }
     let upstream_path = build_upstream_request_path(UpstreamPathSpec {
@@ -861,4 +889,54 @@ test "select_translate_mode routes Anthropic and OpenAI combinations accurately"
     let (m4, p4) = select_translate_mode("/v1/chat/completions", "gemini")
     assert m4 is .Passthrough
     assert p4 == "/v1/chat/completions"
+}
+
+test "streaming OpenAI bodies ask the upstream for usage unless the caller chose" {
+    let body = "{\"model\":\"public\",\"stream\":true,\"messages\":[]} \n"
+    assert request_stream_usage(body) == "{\"model\":\"public\",\"stream\":true,\"messages\":[],\"stream_options\":{\"include_usage\":true}} \n"
+
+    let explicit = "{\"stream\":true,\"stream_options\":{\"include_usage\":false}}"
+    assert request_stream_usage(explicit) == explicit
+    let cleared = "{\"stream\":true,\"stream_options\":null}"
+    assert request_stream_usage(cleared) == cleared
+    let plain = "{\"stream\":false,\"messages\":[]}"
+    assert request_stream_usage(plain) == plain
+    let unset = "{\"messages\":[]}"
+    assert request_stream_usage(unset) == unset
+    assert request_stream_usage("not json") == "not json"
+    assert request_stream_usage("[true]") == "[true]"
+}
+
+test "stream usage is requested only from OpenAI chat completion upstreams" {
+    assert reports_stream_usage_on_request("", "/v1/chat/completions")
+    assert reports_stream_usage_on_request("openai", "/v1/chat/completions")
+    assert reports_stream_usage_on_request("OpenAI_Compat", "/v1/chat/completions")
+    assert !reports_stream_usage_on_request("anthropic", "/v1/messages")
+    assert !reports_stream_usage_on_request("gemini", "/v1/chat/completions")
+    assert !reports_stream_usage_on_request("openai", "/v1/embeddings")
+}
+
+test "Anthropic translation never carries stream_options upstream" {
+    let body = "{\"model\":\"a\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let .Some(out) = prepare_outbound_body(.OpenAiToAnthropic, body, "a", "claude") else {
+        assert false
+        return
+    }
+    assert !out.contains("stream_options")
+}
+
+test "usage capture reads the final vLLM chunk after null usage chunks" {
+    let capture = new_usage_capture()
+    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":18,\"completion_tokens\":42,\"total_tokens\":60}}\n\ndata: {\"choices\":[],\"usage\":null}\n\ndata: [DONE]\n\n"
+    for i in 0..payload.len() {
+        push_usage_byte(mut capture, payload.byte(i))
+    }
+    finish_usage_capture(mut capture)
+    let .Some(usage) = capture.latest else {
+        assert false
+        return
+    }
+    assert usage.prompt_tokens == 18
+    assert usage.completion_tokens == 42
+    assert usage.total_tokens == 60
 }
