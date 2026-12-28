@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/dialog";
 import { FormError } from "@/components/ui/feedback";
 import { Field, Input } from "@/components/ui/input";
-import { api, errorMessage } from "@/lib/api";
+import { api, captureSession, errorMessage, isCurrentSession } from "@/lib/api";
 import { registerPasskey } from "@/lib/passkeys";
 import { formatFull } from "@/lib/utils";
 
@@ -36,6 +36,7 @@ export function PasskeysDialog({ onOpenChange }: { onOpenChange: (open: boolean)
     setRemoving(null);
   };
   const change = useMutation({
+    onMutate: captureSession,
     mutationFn: async (action: "save" | "remove") => {
       if (action === "remove" && removing) {
         await api(`${path}/${removing.id}`, { method: "DELETE" });
@@ -45,11 +46,14 @@ export function PasskeysDialog({ onOpenChange }: { onOpenChange: (open: boolean)
         await registerPasskey(name.trim());
       }
     },
-    onSuccess: async () => {
+    onSuccess: async (_data, _action, context) => {
+      if (!isCurrentSession(context)) return;
       reset();
       await client.invalidateQueries({ queryKey });
     },
-    onError: () => setRemoving(null),
+    onError: (_error, _action, context) => {
+      if (isCurrentSession(context)) setRemoving(null);
+    },
   });
   const error = change.error ?? keys.error;
   return (

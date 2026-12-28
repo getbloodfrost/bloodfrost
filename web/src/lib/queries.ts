@@ -4,9 +4,10 @@ import {
   useMutation,
   useQuery,
   useQueryClient,
+  type QueryClient,
   type QueryKey,
 } from "@tanstack/react-query";
-import { api } from "./api";
+import { api, captureSession, isCurrentSession, sessionSignal, type SessionMutationContext } from "./api";
 import { logRange, matchesClass, type LogFilters } from "./metrics";
 import type {
   AuditPageResponse,
@@ -265,26 +266,40 @@ export function useHealthResults(): Record<string, HealthCheck> {
   );
 }
 
-export function useHealthMutation() {
-  const qc = useQueryClient();
-  return useMutation({
+export function healthMutationOptions(qc: QueryClient) {
+  return {
+    onMutate: captureSession,
     mutationFn: (upstream: string) =>
-      api<HealthCheck[]>("/api/providers/health", { method: "POST", body: { upstream } }),
-    onSuccess: (checks) => {
+      api<HealthCheck[]>("/api/providers/health", {
+        method: "POST",
+        body: { upstream },
+        signal: sessionSignal(),
+      }),
+    onSuccess: (checks: HealthCheck[], _upstream: string, context: SessionMutationContext) => {
+      // A response can resolve even when its fetch was aborted by a test or a
+      // non-compliant transport. Never let that stale result touch the new cache.
+      if (!isCurrentSession(context)) return;
       qc.setQueryData<Record<string, HealthCheck>>(queryKeys.health, (old) => ({
         ...old,
         ...Object.fromEntries(checks.map((check) => [check.name, check])),
       }));
     },
-  });
+  };
+}
+
+export function useHealthMutation() {
+  const qc = useQueryClient();
+  return useMutation(healthMutationOptions(qc));
 }
 
 // Runs a management write, then refreshes what it changed plus the audit trail.
 function useWrite<Input, Output>(write: (input: Input) => Promise<Output>, ...changed: QueryKey[]) {
   const qc = useQueryClient();
   return useMutation({
+    onMutate: captureSession,
     mutationFn: write,
-    onSuccess: () => {
+    onSuccess: (_output, _input, context) => {
+      if (!isCurrentSession(context)) return;
       for (const queryKey of [...changed, queryKeys.auditLogs]) void qc.invalidateQueries({ queryKey });
     },
   });

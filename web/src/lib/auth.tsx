@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useQueryClient, type Query } from "@tanstack/react-query";
+import { useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import { ApiError, api, errorMessage, advanceSession, setUnauthorizedHandler } from "./api";
 import { queryKeys, useAuthStatus } from "./queries";
 import { readLocal, writeLocal } from "./utils";
@@ -67,6 +67,17 @@ function belongsToSession(query: Query): boolean {
   return query.queryKey.join("/") !== queryKeys.authStatus.join("/");
 }
 
+export function clearSessionCacheForClient(queryClient: QueryClient): void {
+  void queryClient.cancelQueries({ predicate: belongsToSession });
+  queryClient.removeQueries({ predicate: belongsToSession });
+  queryClient.getMutationCache().clear();
+}
+
+export function resetSessionUIForClient(queryClient: QueryClient): void {
+  advanceSession();
+  clearSessionCacheForClient(queryClient);
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [user, setUser] = useState<User | null>(null);
@@ -83,20 +94,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     applyThemeClass(theme);
   }, [theme]);
 
-  const clearSessionCache = useCallback(() => {
-    void queryClient.cancelQueries({ predicate: belongsToSession });
-    queryClient.removeQueries({ predicate: belongsToSession });
-    queryClient.getMutationCache().clear();
-  }, [queryClient]);
+  const clearSessionCache = useCallback(() => clearSessionCacheForClient(queryClient), [queryClient]);
 
   const bootRequest = useRef<{ attempt: number; request: Promise<User | null> } | null>(null);
   const resetSessionUI = useCallback(function resetSessionUI(): void {
-    advanceSession();
+    resetSessionUIForClient(queryClient);
     bootRequest.current = null;
     setBootError("");
     setUser(null);
-    clearSessionCache();
-  }, [clearSessionCache]);
+  }, [queryClient]);
 
   useEffect(() => {
     setUnauthorizedHandler(resetSessionUI);
