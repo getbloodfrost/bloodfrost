@@ -2,12 +2,15 @@ namespace mini_proxy
 
 priv const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 10000
 priv const UPSTREAM_WRITE_TIMEOUT_MS: u64 = 30000
-priv const UPSTREAM_HEADER_TIMEOUT_MS: u64 = 30000
-priv const UPSTREAM_IDLE_READ_TIMEOUT_MS: u64 = 120000
+// Prefill and non-streaming generation send nothing until the model is done.
+// Ten minutes matches common SDK defaults and still frees a stalled worker.
+priv const UPSTREAM_HEADER_TIMEOUT_MS: u64 = 600000
+// Reasoning models can pause between events after a stream has started.
+priv const UPSTREAM_IDLE_READ_TIMEOUT_MS: u64 = 300000
 priv const REQUEST_HEADER_TIMEOUT_MS: u64 = 15000
 priv const REQUEST_BODY_IDLE_TIMEOUT_MS: u64 = 30000
-priv const TLS_IO_POLL_SLICE_NS: u64 = 50000000
 priv const DEADLINE_POLL_SLICE_MS: u64 = 50
+priv const TLS_IO_POLL_SLICE_NS: u64 = 50000000
 
 priv fn deadline_slice_for_elapsed(elapsed: u64, timeout_ms: u64) -> Option<u64> {
     if elapsed >= timeout_ms { return .None }
@@ -37,6 +40,13 @@ priv fn recv_plain_deadline(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: 
             std.sys.IoError { .. } => return .Error
         }
         defer std.sys.Net.set_nonblocking(fd, false) ?? ()
+        // Most reads are already queued. Only an idle peer needs a poller.
+        let queued = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
+        match queued {
+            .Ok(count) => return if count == 0 { .Eof } else { .Data { count: count } },
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {},
+            .Err(_) => return .Error,
+        }
         let poller = std.sys.Poll.open() catch {
             std.sys.IoError { .. } => return .Error
         }

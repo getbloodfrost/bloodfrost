@@ -383,6 +383,9 @@ priv fn handle_v1_with_plugins(
     let principal_role = ""
     let key_id = 0u64
     let team_id = 0u64
+    let reserved = 0u64
+    // Plugin hooks can reject after admission, so every return must release.
+    defer hot_release(store, key_id, reserved)
     let auth = if admission.playground_key > 0 { AuthDecision.Pass } else { PluginHost.before_auth(req) }
     match auth {
         .Reject(rej) => {
@@ -403,6 +406,7 @@ priv fn handle_v1_with_plugins(
             }
             key_id = access.key_id
             team_id = access.team_id
+            reserved = access.reserved
         },
     }
     let primary_upstream = targets[0].addr.clone()
@@ -561,6 +565,7 @@ priv fn handle_client_stateful(
         let model = model_name(payload) ?? ""
         let admission = AdmissionRequest {
             endpoint: path.clone(), model: model.clone(), stream: request_wants_stream(payload), playground_key: key,
+            tokens: estimate_tokens(path, payload),
         }
         let upstream_path = if playground { "/v1/chat/completions" } else { path }
         if PluginHost.is_active() {
@@ -581,6 +586,7 @@ priv fn handle_client_stateful(
             std.sys.Net.send(client, admission_error(access))?
             return
         }
+        defer hot_release(store, access.key_id, access.reserved)
         let _ = forward_admitted(client, store, cfg.state_dir, targets, CacheForwardRequest {
             path: upstream_path, model: model, header_block: header, body: payload,
             team_id: access.team_id, key_id: access.key_id,
@@ -601,6 +607,7 @@ priv fn handle_client_stateful(
             allow_signup: cfg.file_config.allow_signup,
             default_signup_team_ids: cfg.file_config.default_signup_team_ids.clone(),
             default_signup_team: cfg.file_config.default_signup_team.clone(),
+            bootstrap_token: cfg.bootstrap_token.clone(),
         }) is .Some(response) {
             std.sys.Net.send(client, response)?
         } else {
@@ -792,4 +799,64 @@ test "streaming playground requests ask for usage" {
         return
     }
     assert !plain.contains("stream_options")
+}
+
+layer RejectForwardPlugin: PluginHost {
+    fn is_active() -> bool { true }
+    fn before_auth(_req: HookRequest) -> AuthDecision { .Pass }
+    fn before_route(ctx: RouteContext) -> RouteResult {
+        let denied = HookRejection { status: "403 Forbidden", code: "policy_denied", message: "denied" }
+        RouteResult {
+            upstream: ctx.upstream.clone(), upstream_model: ctx.upstream_model.clone(),
+            rejected: if ctx.path == "/v1/embeddings" { .Some(denied) } else { .None },
+        }
+    }
+    fn before_forward(ctx: ForwardContext) -> ForwardResult {
+        ForwardResult {
+            body: ctx.body.clone(), executed: 1,
+            rejected: .Some(HookRejection { status: "400 Bad Request", code: "guardrail_blocked", message: "blocked" }),
+        }
+    }
+    fn after_response(ctx: ResponseContext, _executed: u64) -> ResponseResult {
+        ResponseResult { body: ctx.body.clone(), rejected: .None, invoked: [] }
+    }
+    fn on_audit(_ctx: AuditContext) -> Vec<AuditExport> { [] }
+    fn custom_routes(_req: CustomRouteRequest) -> Option<CustomRouteResponse> { .None }
+}
+
+test "plugin rejections after admission release reserved budget" {
+    provide { std.sys.Host, RejectForwardPlugin } {
+        std.test.with_temp_dir("plugin_reservation_release", { dir =>
+            let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 10)?)
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = std.sync.Shared.new_mutex(new_response_cache(CacheConfig {
+                max_entries: 0, ttl_secs: 0, max_entry_bytes: 0, default_enabled: false,
+            }))
+            defer std.sync.Shared.release_mutex(move cache)
+            let metrics = new_gateway_metrics()
+            defer std.sync.Shared.release_mutex(move metrics)
+            let .Some(cfg) = parse_cli(["--upstream", "127.0.0.1:1", "--models", "chat", "--state", dir.clone()]) else {
+                assert false
+                return
+            }
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.parse("127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+            for path in ["/v1/chat/completions", "/v1/embeddings"] {
+                let caller = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move caller)
+                let client = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move client)
+                handle_v1_with_plugins(store, client, cfg, HookRequest {
+                    method: "POST", path: path.clone(), header_block: "Authorization: Bearer test-token", body: "{}", model: "chat",
+                }, AdmissionRequest { endpoint: path.clone(), model: "chat" }, cache, metrics)?
+                let reply = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(caller, mut reply, 4096)?
+                let status = if path == "/v1/embeddings" { "HTTP/1.1 403" } else { "HTTP/1.1 400" }
+                assert std.text.from_utf8_slice(reply.view_of())?.starts_with(status)
+                assert std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.is_empty() })
+            }
+            assert std.sync.Shared.with_mutex(store, { mut hot => hot.state.keys[0].requests }) == 2
+        })?
+    }
 }

@@ -469,7 +469,7 @@ priv fn mcp_http_post(addr: str, path: str, body: str, mut status: u64) -> Optio
 
 priv fn mcp_authenticate(dir: str, header_block: str) -> (u64, u64, McpTeamContext)
     needs { std.sys.Fs, std.sys.Clock } {
-    let result = admit_request(dir, header_block, AdmissionRequest { endpoint: "/mcp", model: "mcp" })
+    let result = admit_request(dir, header_block, AdmissionRequest { endpoint: "/mcp", model: "mcp", tokens: 0 })
     (access_code(result.status), result.key_id, result.context)
 }
 
@@ -540,7 +540,7 @@ priv fn handle_mcp_stateless(cfg: GatewayConfig, body: str) -> str
 }
 
 priv fn mcp_admission(servers: Vec<McpServerDef>, body: str) -> AdmissionRequest {
-    let request = AdmissionRequest { endpoint: "/mcp", model: "mcp:invalid" }
+    let request = AdmissionRequest { endpoint: "/mcp", model: "mcp:invalid", tokens: 0 }
     let .Ok { req } = parse_jsonrpc_request(body) else { return request }
     let method = req.method
     if method == "initialize" || method == "notifications/initialized" || method == "ping"

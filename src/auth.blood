@@ -491,11 +491,16 @@ priv fn dummy_login_user() -> User {
     }
 }
 
-priv fn prune_login_failures(mut state: GatewayState, email: str, now: u64) {
+priv const LOGIN_FAILURE_LIMIT: u64 = 10
+priv const LOGIN_FAILURE_WINDOW_SECS: u64 = 300
+// Unknown addresses are counted too, so a 429 never reveals which accounts
+// exist. These bounds keep anonymous callers from growing the state file.
+priv const MAX_LOGIN_FAILURE_ACCOUNTS: u64 = 1024
+priv const MAX_EMAIL_BYTES: u64 = 320
+
+priv fn prune_login_failures(mut state: GatewayState, now: u64) {
     for i in 0..state.login_failures.len() {
-        if state.login_failures[i].email == email {
-            state.login_failures[i].timestamps.retain({ stamp => now < sat_add_u64(stamp, 300) })
-        }
+        state.login_failures[i].timestamps.retain({ stamp => now < sat_add_u64(stamp, LOGIN_FAILURE_WINDOW_SECS) })
     }
     state.login_failures.retain({ failure => !failure.timestamps.is_empty() })
 }
@@ -508,13 +513,45 @@ priv fn login_failure_count(state: GatewayState, email: str) -> u64 {
 }
 
 priv fn record_login_failure(mut state: GatewayState, email: str, now: u64) {
+    if email.len() > MAX_EMAIL_BYTES { return }
     for i in 0..state.login_failures.len() {
         if state.login_failures[i].email == email {
             state.login_failures[i].timestamps.push(now)
             return
         }
     }
+    if state.login_failures.len() >= MAX_LOGIN_FAILURE_ACCOUNTS {
+        // Drop the least suspicious entry so spraying cannot lift a lockout.
+        let at = 0u64
+        for i in 1..state.login_failures.len() {
+            if state.login_failures[i].timestamps.len() < state.login_failures[at].timestamps.len() { at = i }
+        }
+        let _ = state.login_failures.swap_remove(at) catch {
+            std.NotFound { .. } => return
+        }
+    }
     state.login_failures.push(LoginFailure { email: email.clone(), timestamps: [now] })
+}
+
+// Older releases compared addresses byte for byte, so a stored directory may
+// hold two that differ only in case. Each must still reach its own account.
+priv fn login_user(state: GatewayState, email: str) -> Option<User> {
+    for user in state.users {
+        if user.email == email { return .Some(user.clone()) }
+    }
+    let normalized = normalize_login_email(email)
+    for user in state.users {
+        if normalize_login_email(user.email) == normalized { return .Some(user.clone()) }
+    }
+    .None
+}
+
+priv fn email_taken(state: GatewayState, email: str) -> bool {
+    let normalized = normalize_login_email(email)
+    for user in state.users {
+        if normalize_login_email(user.email) == normalized { return true }
+    }
+    false
 }
 
 priv fn clear_login_failures(mut state: GatewayState, email: str) {
@@ -531,19 +568,6 @@ priv fn invalid_password() -> str {
 
 priv fn unauthorized() -> str {
     json_error("401 Unauthorized", "unauthorized", "authentication required")
-}
-
-priv fn configured_bootstrap_token() -> str
-    needs { std.sys.Fs } {
-    // Linux exposes the process environment without adding an Env effect to
-    // the established management call chain. A missing or unreadable snapshot
-    // means the optional token is not configured.
-    let prefix = "BLOODFROST_BOOTSTRAP_TOKEN="
-    let raw = std.sys.Fs.read_text("/proc/self/environ") ?? ""
-    for entry in raw.split("\0") {
-        if entry.starts_with(prefix) { return entry[prefix.len()..].clone() }
-    }
-    ""
 }
 
 priv fn bootstrap_token_allowed(headers: str, expected: str) -> bool {
@@ -570,15 +594,10 @@ priv fn auth_status(dir: str, allow_signup: bool, headers: str) -> str
     json_response("200 OK", body)
 }
 
-priv fn bootstrap(dir: str, body: str, secure: bool) -> str
+priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
-    bootstrap_with_headers(dir, body, secure, "") ?
-}
-
-priv fn bootstrap_with_headers(dir: str, body: str, secure: bool, headers: str) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
-    if !bootstrap_token_allowed(headers, configured_bootstrap_token()) {
-        return json_error("403 Forbidden", "bootstrap_token_required", "a valid bootstrap token is required")
+    if !bootstrap_token_allowed(headers, expected) {
+        return json_error("403 Forbidden", "bootstrap_token_required", "a valid X-Bootstrap-Token header is required")
     }
     let request: CredentialsRequest = std.json.decode(body)?
     let salt = random_hex(16)?
@@ -619,21 +638,20 @@ priv fn login(dir: str, body: str, secure: bool) -> str
     let now = now_epoch_secs()
     let expires_at = sat_add_u64(now, 86400u64)
     transact(dir, { mut state =>
-        prune_login_failures(mut state, normalized.clone(), now)
-        if login_failure_count(state, normalized.clone()) >= 10 {
-            add_audit(mut state, AuditDetails {
-                actor: normalized.clone(), action: "auth.login_rate_limited", target: normalized.clone(),
-                detail: "10 failed logins in 5 minutes",
-            })
+        prune_login_failures(mut state, now)
+        let failures = login_failure_count(state, normalized)
+        if failures >= LOGIN_FAILURE_LIMIT {
+            if failures == LOGIN_FAILURE_LIMIT {
+                // One entry per lockout. Counting this attempt silences the rest.
+                record_login_failure(mut state, normalized, now)
+                add_audit(mut state, AuditDetails {
+                    actor: normalized.clone(), action: "auth.login_rate_limited", target: normalized.clone(),
+                    detail: "10 failed logins in 5 minutes",
+                })
+            }
             return json_error("429 Too Many Requests", "rate_limited", "too many failed login attempts")
         }
-        let matched: Option<User> = .None
-        for user in state.users {
-            if normalize_login_email(user.email) == normalized {
-                matched = .Some(user.clone())
-                break
-            }
-        }
+        let matched = login_user(state, request.email.trim())
         let password_ok = if matched.clone() is .Some(user) {
             verify_password(user, request.password)
         } else {
@@ -736,10 +754,7 @@ priv fn create_user(dir: str, header_block: str, body: str) -> str
             } else if !valid_role(request.role) {
                 json_error("400 Bad Request", "invalid_role", "role must be admin or member")
             } else {
-                let duplicate = false
-                for i in 0..state.users.len() {
-                    if state.users[i].email == request.email { duplicate = true }
-                }
+                let duplicate = email_taken(state, request.email)
                 if duplicate {
                     json_error("409 Conflict", "conflict", "user already exists")
                 } else {
@@ -890,7 +905,9 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
             if !is_admin(actor.role) {
                 forbidden()
             } else if team_index(state, team_id) is .Some(team_at) {
-                if request.name is .Some(raw_name) {
+                // The console always sends the name. Teams that predate these
+                // rules must stay editable until someone renames them.
+                if request.name is .Some(raw_name) && raw_name.trim() != state.teams[team_at].name.trim() {
                     let .Some(name) = normalize_team_name(raw_name.clone()) else { return invalid_team_name() }
                     if team_name_exists(state, name, team_id) {
                         return json_error("409 Conflict", "team_exists", "a team with this name already exists")
@@ -1324,10 +1341,7 @@ priv fn create_invitation(dir: str, header_block: str, body: str) -> str
             } else if !valid_role(request.role) {
                 json_error("400 Bad Request", "invalid_role", "role must be admin or member")
             } else {
-                let duplicate = false
-                for i in 0..state.users.len() {
-                    if state.users[i].email == email { duplicate = true }
-                }
+                let duplicate = email_taken(state, email)
                 if duplicate {
                     json_error("409 Conflict", "conflict", "user already exists")
                 } else if invitation_team_ids(state, request.team_ids.clone()) is .Some(team_ids) {
@@ -1464,10 +1478,7 @@ priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
             } else if invitation.expires_at == 0 || now_secs >= invitation.expires_at {
                 json_error("410 Gone", "invite_expired", "invitation has expired")
             } else {
-                let duplicate = false
-                for i in 0..state.users.len() {
-                    if state.users[i].email == invitation.email { duplicate = true }
-                }
+                let duplicate = email_taken(state, invitation.email)
                 if duplicate {
                     json_error("409 Conflict", "conflict", "user already exists")
                 } else {
@@ -1523,10 +1534,7 @@ priv fn signup(
         if state.users.is_empty() {
             json_error("409 Conflict", "not_bootstrapped", "bootstrap an administrator first")
         } else {
-            let duplicate = false
-            for i in 0..state.users.len() {
-                if state.users[i].email == email { duplicate = true }
-            }
+            let duplicate = email_taken(state, email)
             if duplicate {
                 json_error("409 Conflict", "conflict", "user already exists")
             } else {
@@ -1608,6 +1616,7 @@ pub struct ManagementRequest {
     pub allow_signup: bool = false,
     pub default_signup_team_ids: Vec<u64> = [],
     pub default_signup_team: str = "",
+    pub bootstrap_token: str = "",
 }
 
 pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
@@ -1620,6 +1629,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
         allow_signup,
         default_signup_team_ids,
         default_signup_team,
+        bootstrap_token,
     } = request
     let .Some((method, raw_path)) = request_method_and_path(request_line) else { return .None }
     if !csrf_allowed(method, header_block) { return .Some(csrf_rejected()) }
@@ -1660,7 +1670,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
                 .Some(json_error("404 Not Found", "not_found", "invitation not found"))
             }
         } else if method == "POST" && path == "/api/auth/bootstrap" {
-            .Some(bootstrap_with_headers(dir, body, secure, header_block)?)
+            .Some(bootstrap(dir, body, secure, header_block, bootstrap_token)?)
         } else if method == "POST" && path == "/api/auth/login" {
             .Some(login(dir, body, secure)?)
         } else if method == "POST" && path == "/api/auth/logout" {
@@ -1760,7 +1770,39 @@ priv struct AdmissionRequest {
     stream: bool = false,
     playground_key: u64 = 0,
     mcp_server: Option<McpServerDef> = .None,
-    reservation_active: bool = false,
+    // Estimated cost. Zero marks traffic that consumes no tokens.
+    tokens: u64 = DEFAULT_OUTPUT_TOKENS,
+    in_flight: Vec<TokenReservation> = [],
+}
+
+// Assumed output when a caller sets no limit. Reserving the whole remaining
+// budget instead would reduce every capped key to one request at a time.
+priv const DEFAULT_OUTPUT_TOKENS: u64 = 4096
+// Inline images inflate a body far beyond its token count.
+priv const MAX_PROMPT_ESTIMATE: u64 = 131072
+
+priv fn estimate_tokens(endpoint: str, body: str) -> u64 {
+    let raw = body.len() / 4 + 1
+    let prompt = if raw > MAX_PROMPT_ESTIMATE { MAX_PROMPT_ESTIMATE } else { raw }
+    if endpoint == "/v1/embeddings" { return prompt }
+    let doc = std.json.Doc.parse(body) ?? return sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS)
+    let output = 0u64
+    for name in ["max_tokens", "max_completion_tokens"] {
+        let limit = doc_u64(doc.root(), name)
+        if limit > output { output = limit }
+    }
+    if output == 0 { output = DEFAULT_OUTPUT_TOKENS }
+    let choices = doc_u64(doc.root(), "n")
+    if choices > 1 { output = if output > std.u64.MAX / choices { std.u64.MAX } else { output * choices } }
+    sat_add_u64(prompt, output)
+}
+
+priv fn reserved_tokens(reservations: Vec<TokenReservation>, key_id: u64) -> u64 {
+    let total = 0u64
+    for reservation in reservations {
+        if reservation.key_id == key_id { total = sat_add_u64(total, reservation.amount) }
+    }
+    total
 }
 
 priv struct Admission {
@@ -1770,6 +1812,9 @@ priv struct Admission {
     key_id: u64 = 0,
     team_id: u64 = 0,
     context: McpTeamContext = McpTeamContext {},
+    reserved: u64 = 0,
+    // Refused only because of requests still in flight.
+    contended: bool = false,
 }
 
 priv fn admission_error(access: Admission) -> str {
@@ -1821,9 +1866,6 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
         (!key.allowed_models.is_empty() && !key.allowed_models.contains(request.model)) {
         return reject_known(state, request, at, 403, "model_not_allowed")
     }
-    if request.reservation_active {
-        return reject_known(state, request, at, 429, "token_budget_exceeded")
-    }
     let (ok, start, count) = rpm_allows(key.rpm_limit, key.window_start, key.window_count, now)
     if key.max_requests > 0 && key.requests >= key.max_requests {
         return reject_known(state, request, at, 429, "request_budget_exceeded")
@@ -1832,11 +1874,20 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
         return reject_known(state, request, at, 429, "token_budget_exceeded")
     }
     if !ok { return reject_known(state, request, at, 429, "rpm_exceeded") }
+    let reserving = key.max_tokens > 0 && request.tokens > 0
+    if reserving && sat_add_u64(key.total_tokens, reserved_tokens(request.in_flight, key.id)) >= key.max_tokens {
+        let refused = reject_known(state, request, at, 429, "token_budget_exceeded")
+        refused.contended = true
+        return refused
+    }
     state.keys[at].requests = sat_add_u64(state.keys[at].requests, 1)
     state.keys[at].last_used_at = now
     state.keys[at].window_start = start
     state.keys[at].window_count = count
-    Admission { status: 200, error: "", key_id: key.id, team_id: key.team_id, context: ctx }
+    Admission {
+        status: 200, error: "", key_id: key.id, team_id: key.team_id, context: ctx,
+        reserved: if reserving { request.tokens } else { 0 },
+    }
 }
 
 priv fn authenticate_request(mut state: GatewayState, header: str, request: AdmissionRequest) -> Admission
@@ -2503,6 +2554,98 @@ test "login throttles normalized account failures and records an audit event" {
                 if entry.action == "auth.login_rate_limited" { saw_audit = true }
             }
             assert saw_audit
+            // Later attempts stay blocked without growing the audit log.
+            let before = saved.audit_logs.len()
+            assert login(dir, "{\"email\":\"user@example.test\",\"password\":\"correct-password\"}", false)?.starts_with("HTTP/1.1 429")
+            let after = load_state(dir)?
+            assert after.audit_logs.len() == before && after.login_failures.len() == 1
+            // Other accounts are unaffected, and an unknown one looks the same.
+            assert login(dir, "{\"email\":\"other@example.test\",\"password\":\"wrong-password\"}", false)?.starts_with("HTTP/1.1 401")
+            // The lockout ends once its window has passed.
+            for i in 0..after.login_failures.len() {
+                for j in 0..after.login_failures[i].timestamps.len() { after.login_failures[i].timestamps[j] -= 300 }
+            }
+            save_state(dir, after)?
+            assert login(dir, "{\"email\":\"user@example.test\",\"password\":\"correct-password\"}", false)?.starts_with("HTTP/1.1 200 OK")
+        })?
+    }
+}
+
+test "login failure tracking is bounded and keeps active lockouts" {
+    let state = empty_state()
+    for _ in 0..LOGIN_FAILURE_LIMIT { record_login_failure(mut state, "victim@example.test", 100) }
+    for i in 0..MAX_LOGIN_FAILURE_ACCOUNTS + 50 { record_login_failure(mut state, "spray$i@example.test", 100) }
+    assert state.login_failures.len() == MAX_LOGIN_FAILURE_ACCOUNTS
+    assert login_failure_count(state, "victim@example.test") == LOGIN_FAILURE_LIMIT
+    let long = ""
+    for _ in 0..MAX_EMAIL_BYTES + 1 { long.push("a") }
+    record_login_failure(mut state, long, 100)
+    assert login_failure_count(state, long) == 0
+    prune_login_failures(mut state, 400)
+    assert state.login_failures.is_empty()
+}
+
+test "addresses that differ only in case keep their own accounts" {
+    let upper = make_user(1, NewUser { email: "User@example.test", password: "upper-password", role: "admin" }, "a")
+    let lower = make_user(2, NewUser { email: "user@example.test", password: "lower-password", role: "member" }, "b")
+    let state = GatewayState { users: [upper, lower], sessions: [], teams: [], keys: [], audit_logs: [], next_id: 3 }
+    for (email, id) in [("User@example.test", 1u64), ("user@example.test", 2u64), ("USER@example.test", 1u64)] {
+        let .Some(user) = login_user(state, email) else {
+            assert false
+            return
+        }
+        assert user.id == id
+    }
+    assert login_user(state, "nobody@example.test").is_none()
+    assert email_taken(state, " USER@EXAMPLE.TEST ")
+}
+
+test "teams with legacy names stay editable" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_legacy_teams", { dir =>
+            save_state(dir, GatewayState {
+                users: [User { id: 1, email: "admin@example.test", password_salt: "salt", password_hash: "hash", role: "admin" }],
+                sessions: [Session { token: "admin", user_id: 1, expires_at: now_epoch_secs() + 3600 }],
+                teams: [
+                    Team { id: 10, name: "42", allowed_models: ["model"], members: [] },
+                    Team { id: 11, name: "same", allowed_models: ["model"], members: [] },
+                    Team { id: 12, name: "same", allowed_models: ["model"], members: [] },
+                ],
+                keys: [], audit_logs: [], next_id: 13,
+            })?
+            let header = "Authorization: Bearer admin\r\n"
+            assert update_team(dir, header, "{\"name\":\"42\",\"allowed_models\":[\"other\"]}", 10)?.starts_with("HTTP/1.1 200 OK")
+            assert update_team(dir, header, "{\"name\":\"same\",\"allowed_models\":[\"other\"]}", 12)?.starts_with("HTTP/1.1 200 OK")
+            assert update_team(dir, header, "{\"name\":\"43\"}", 10)?.contains("invalid_team_name")
+            assert update_team(dir, header, "{\"name\":\"same\"}", 10)?.contains("team_exists")
+            assert load_state(dir)?.teams[2].allowed_models == ["other"]
+        })?
+    }
+}
+
+test "admission estimates follow the requested output" {
+    let path = "/v1/chat/completions"
+    assert estimate_tokens(path, "{}") == 1 + DEFAULT_OUTPUT_TOKENS
+    assert estimate_tokens(path, "{\"max_tokens\":100}") == 5 + 100
+    assert estimate_tokens(path, "{\"max_completion_tokens\":100,\"n\":3}") == 9 + 300
+    assert estimate_tokens(path, "{\"max_tokens\":18446744073709551615,\"n\":9}") == std.u64.MAX
+    assert estimate_tokens("/v1/embeddings", "{\"input\":\"hi\"}") == 4
+}
+
+test "a configured bootstrap token guards the management route" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_bootstrap_token", { dir =>
+            let body = "{\"email\":\"admin@example.test\",\"password\":\"admin-password\"}"
+            for (header, status) in [("", "403"), ("X-Bootstrap-Token: wrong\r\n", "403"), ("X-Bootstrap-Token: secret\r\n", "201")] {
+                let .Some(response) = management_response(dir, ManagementRequest {
+                    request_line: "POST /api/auth/bootstrap HTTP/1.1", header_block: header.clone(), body: body.clone(),
+                    bootstrap_token: "secret",
+                }) else {
+                    assert false
+                    return
+                }
+                assert response.starts_with("HTTP/1.1 $status")
+            }
         })?
     }
 }
@@ -2573,13 +2716,13 @@ test "bootstrap token comparison rejects missing and duplicate headers" {
 test "bootstrap rejects short and overlong passwords" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("mini_proxy_password_policy", { dir =>
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"short\"}", false)?.starts_with("HTTP/1.1 400 Bad Request")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"short\"}", false, "", "")?.starts_with("HTTP/1.1 400 Bad Request")
             let long_password = ""
             for _ in 0..129u64 { long_password.push("a") }
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"$long_password\"}", false)?.starts_with("HTTP/1.1 400 Bad Request")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"$long_password\"}", false, "", "")?.starts_with("HTTP/1.1 400 Bad Request")
             assert load_state(dir)?.users.is_empty()
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"12345678\"}", false)?.starts_with("HTTP/1.1 201 Created")
-            assert bootstrap(dir, "{\"email\":\"duplicate@example.test\",\"password\":\"short\"}", false)?.starts_with("HTTP/1.1 409 Conflict")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"12345678\"}", false, "", "")?.starts_with("HTTP/1.1 201 Created")
+            assert bootstrap(dir, "{\"email\":\"duplicate@example.test\",\"password\":\"short\"}", false, "", "")?.starts_with("HTTP/1.1 409 Conflict")
         })?
     }
 }

@@ -2,7 +2,8 @@ namespace mini_proxy
 
 priv const DEFAULT_CACHE_MAX_ENTRY_BYTES: u64 = 1048576
 priv const MAX_CANON_DEPTH: u64 = 64
-priv const MAX_CANON_NODES: u64 = 1024
+// Bounds canonicalization work without excluding long chats or large tool schemas.
+priv const MAX_CANON_NODES: u64 = 16384
 
 @derive(Copy)
 priv struct CacheConfig {
@@ -328,7 +329,8 @@ priv fn fetch_upstream_bounded(
     client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller,
     move incoming: std.bytes.Bytes, mut candidate: CacheCandidate, mut capture: UsageCapture,
 ) -> (UpstreamConn, AttemptResult)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let window = ReadWindow { timer: std.time.Timer.start() }
     let events = Vec.new<std.sys.PollEvent>()
     let response = new_response_framer()
     let line = std.bytes.Bytes.new()
@@ -340,6 +342,7 @@ priv fn fetch_upstream_bounded(
         if start < incoming.len() {
             done = consume_decoded_body(mut response, mut line, mut decoded, incoming.view_range(start, incoming.len()))
             start = incoming.len()
+            window_advance(mut window, response)
             if !valid_buffered_framing(response) { return (conn, .Retry) }
             if body_start == 0 && response.state != HEADERS {
                 let raw = incoming.view_of()
@@ -354,9 +357,12 @@ priv fn fetch_upstream_bounded(
                 break
             }
         }
-        let ready = poll_peer_or_client(client, conn, mut poller, mut events)
-        if ready == 0 { continue }
-        if ready == 2 { return (conn, .Stop) }
+        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+            .Waiting => continue,
+            .ClientGone => return (conn, .Stop),
+            .TimedOut => return (conn, .Retry),
+            .Ready => {}
+        }
         let (next_conn, status) = upstream_recv(move conn, mut incoming)
         conn = next_conn
         match status {
@@ -388,7 +394,7 @@ priv fn fetch_upstream_bounded(
     let initial = std.bytes.Bytes.new()
     initial.push_str(inject_cache_header(headers, "MISS"))
     initial.push_bytes(incoming.view_range(body_start, incoming.len()))
-    stream_response_passthrough(client, move conn, mut poller, initial, mut capture)
+    stream_response_passthrough(client, move conn, mut poller, initial, mut capture, move window)
 }
 
 priv struct CacheForwardRequest {
@@ -408,7 +414,11 @@ priv fn cache_target_fingerprint(targets: Vec<ResolvedTarget>) -> str {
     framed.push("\n")
     for i in 0..targets.len() {
         let target = targets[i]
-        for value in [target.name.clone(), target.addr.clone(), target.model.clone(), target.provider.clone()] {
+        let scheme = if target.tls { "tls" } else { "plain" }
+        for value in [
+            target.name.clone(), target.addr.clone(), target.model.clone(), target.provider.clone(),
+            scheme, target.base_path.clone(), target.api_version.clone(),
+        ] {
             framed.push_u64(value.len())
             framed.push(":")
             framed.push(value)
@@ -703,7 +713,7 @@ test "canonical JSON keeps the last duplicate and bypasses oversized wide object
     assert canonical == "{\"a\":2,\"b\":3}"
 
     let wide = "{"
-    for i in 0u64..1100u64 {
+    for i in 0u64..9000u64 {
         if i > 0 { wide.push(",") }
         wide.push("\"key")
         wide.push_u64(i)
