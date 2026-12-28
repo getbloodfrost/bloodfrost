@@ -166,7 +166,7 @@ export function TeamsPage(): JSX.Element {
     };
   };
   const membership = (team: Team) =>
-    seesMembers(team) ? plural(team.members.length, "member") : <span className="text-muted">You are a member</span>;
+    seesMembers(team) ? plural(team.members.length, "member") : <span className="text-muted">Member</span>;
 
   const words = (search.q ?? "").trim().toLowerCase();
   const rows = teams.filter((team) => `${team.name} ${team.allowed_models.join(" ")}`.toLowerCase().includes(words));

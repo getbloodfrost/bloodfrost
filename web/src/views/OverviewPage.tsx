@@ -25,8 +25,7 @@ function setupKey(userId: number | undefined): string {
 }
 
 function SetupChecklist({ onCreateKey }: { onCreateKey: () => void }): JSX.Element | null {
-  const { user, isGlobalAdmin } = useAuth();
-  const admin = isGlobalAdmin();
+  const { user } = useAuth();
   const providers = useProviders().data;
   const teams = useTeams().data;
   const keys = useKeys().data;
@@ -52,27 +51,24 @@ function SetupChecklist({ onCreateKey }: { onCreateKey: () => void }): JSX.Eleme
   const reachable = served || checks.some((check) => check.status === "reachable");
   const failed = !reachable && checks.length > 0;
   const steps: Array<{ label: string; done: boolean; note?: string; action?: ReactNode }> = [
-    admin
-      ? {
-          label: "Reach an upstream",
-          done: reachable,
-          note: failed ? "No upstream answered. Check its address on Models & Providers." : undefined,
-          action: (
-            <Button size="sm" disabled={probe.isPending} onClick={() => probe.mutate("all")}>
-              {probe.isPending ? "Testing…" : failed ? "Test again" : "Test connection"}
-            </Button>
-          ),
-        }
-      : { label: "Upstream configured", done: Boolean(providers?.upstreams.length) },
     {
-      label: admin ? "Create a team" : "Join a team",
+      label: "Reach an upstream",
+      done: reachable,
+      note: failed ? "No upstream answered. Check its address on Models & Providers." : undefined,
+      action: (
+        <Button size="sm" disabled={probe.isPending} onClick={() => probe.mutate("all")}>
+          {probe.isPending ? "Testing…" : failed ? "Test again" : "Test connection"}
+        </Button>
+      ),
+    },
+    {
+      label: "Create a team",
       done: Boolean(teams?.length),
-      note: admin ? undefined : "A global administrator adds you",
-      action: admin ? (
+      action: (
         <Link to="/teams" search={{ create: true }} className={buttonClass("secondary", "sm")}>
           Create team
         </Link>
-      ) : null,
+      ),
     },
     {
       label: "Create a virtual key",
@@ -197,7 +193,7 @@ export function OverviewPage(): JSX.Element {
         </Button>
       </div>
 
-      <SetupChecklist onCreateKey={() => setCreateOpen(true)} />
+      {admin ? <SetupChecklist onCreateKey={() => setCreateOpen(true)} /> : null}
 
       {failure ? (
         <Card>
@@ -310,11 +306,11 @@ export function OverviewPage(): JSX.Element {
             }
             columns={[
               { id: "time", header: "Time", className: "w-24", cell: (log) => <span title={formatFull(log.timestamp)} className="font-mono tabular-nums">{formatClock(log.timestamp)}</span> },
-              { id: "outcome", header: "Outcome", className: "w-36", cell: (log) => <OutcomeBadge log={log} /> },
+              { id: "outcome", header: "Outcome", card: "head", className: "w-36", cell: (log) => <OutcomeBadge log={log} /> },
               { id: "model", header: "Model", cell: (log) => <Mono>{log.model || log.endpoint}</Mono> },
               { id: "key", header: "Key", className: "hidden @2xl:table-cell", cell: (log) => keyName.get(log.key_id) ?? `#${log.key_id}` },
-              { id: "latency", header: "Latency", numeric: true, className: "w-24", cell: (log) => (hasLatency(log) ? formatMs(log.latency_ms) : "—") },
-              { id: "tokens", header: "Tokens", numeric: true, className: "w-20", cell: (log) => (log.usage_known ? formatCompact(log.total_tokens) : "—") },
+              { id: "latency", header: "Latency", card: "short", numeric: true, className: "w-24", cell: (log) => (hasLatency(log) ? formatMs(log.latency_ms) : "—") },
+              { id: "tokens", header: "Tokens", card: "short", numeric: true, className: "w-20", cell: (log) => (log.usage_known ? formatCompact(log.total_tokens) : "—") },
             ]}
           />
         </section>

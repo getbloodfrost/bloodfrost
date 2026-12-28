@@ -83,18 +83,18 @@ export function KeysPage(): JSX.Element {
       header: "Name",
       sort: (key) => key.name.toLowerCase(),
       cell: (key) => (
-        <span className="flex min-w-0 items-center gap-2">
-          <span className={cn("truncate font-medium", key.revoked && "text-muted")}>{key.name}</span>
+        <span className="flex min-w-0 flex-col items-start @6xl:flex-row @6xl:items-center @6xl:gap-2">
+          <span title={key.name} className={cn("max-w-full truncate font-medium", key.revoked && "text-muted")}>{key.name}</span>
           {key.key_prefix ? <Mono className="shrink-0 rounded bg-hover px-1 text-muted">{key.key_prefix}</Mono> : null}
         </span>
       ),
     },
-    { id: "team", header: "Team", className: "w-28", sort: teamName, cell: teamName },
-    ...(showOwner ? [{ id: "owner", header: "Owner", className: "hidden @6xl:table-cell w-36", sort: owner, cell: (key: VirtualKey) => <span className="text-muted" title={owner(key)}>{owner(key)}</span> }] : []),
+    { id: "team", header: "Team", className: "hidden @min-[52rem]:table-cell w-28", sort: teamName, cell: teamName },
+    ...(showOwner ? [{ id: "owner", header: "Owner", className: "hidden @min-[100rem]:table-cell w-36", sort: owner, cell: (key: VirtualKey) => <span className="text-muted" title={owner(key)}>{owner(key)}</span> }] : []),
     {
       id: "models",
       header: "Models",
-      className: "hidden @5xl:table-cell w-32",
+      className: "hidden @min-[86rem]:table-cell w-40",
       cell: (key) =>
         key.allowed_models.length ? (
           <span title={key.allowed_models.join(", ")}>
@@ -105,12 +105,12 @@ export function KeysPage(): JSX.Element {
           <span className="text-muted">Inherits team</span>
         ),
     },
-    { id: "requests", header: "Requests", className: "w-32", sort: (key) => key.requests, cell: (key) => <Quota used={key.requests} cap={key.max_requests} unit="requests" /> },
-    { id: "tokens", header: "Tokens", className: "hidden @3xl:table-cell w-32", sort: (key) => key.total_tokens, cell: (key) => <Quota used={key.total_tokens} cap={key.max_tokens} unit="tokens" /> },
+    { id: "requests", header: "Requests", className: "w-42", sort: (key) => key.requests, cell: (key) => <Quota used={key.requests} cap={key.max_requests} unit="requests" /> },
+    { id: "tokens", header: "Tokens", className: "hidden @min-[46rem]:table-cell w-42", sort: (key) => key.total_tokens, cell: (key) => <Quota used={key.total_tokens} cap={key.max_tokens} unit="tokens" /> },
     {
       id: "rpm",
       header: "RPM",
-      className: "hidden @4xl:table-cell w-20",
+      className: "hidden @5xl:table-cell w-24",
       sort: (key) => key.rpm_limit,
       cell: (key) =>
         key.rpm_limit ? (
@@ -131,7 +131,7 @@ export function KeysPage(): JSX.Element {
     {
       id: "expiry",
       header: "Expires",
-      className: "hidden @7xl:table-cell w-20",
+      className: "hidden @min-[100rem]:table-cell w-20",
       sort: (key) => key.expires_at || Number.MAX_SAFE_INTEGER,
       cell: (key) => <span className="text-muted" title={key.expires_at ? formatFull(key.expires_at) : undefined}>{key.revoked ? "—" : formatExpiry(key.expires_at)}</span>,
     },

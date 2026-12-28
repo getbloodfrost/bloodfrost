@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type JSX, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useId, useRef, useState, type JSX, type KeyboardEvent, type MouseEvent } from "react";
 import { cn, formatDay, formatHour } from "../../lib/utils";
 
 export interface ChartBucket {
@@ -110,11 +110,17 @@ export function TimeChart({
   const y = (value: number) => pad.top + plotH * (1 - value / max);
   const bar = Math.max(1, Math.min(24, slot - (slot > 6 ? 2 : 1)));
 
-  const point = (event: PointerEvent) => {
+  const columnAt = (clientX: number): number | null => {
     const rect = frame.current?.getBoundingClientRect();
-    if (!rect || !slot) return;
-    const i = Math.floor((event.clientX - rect.left - pad.left) / slot);
-    setActive(i >= 0 && i < count ? i : null);
+    if (!rect || !slot) return null;
+    const i = Math.floor((clientX - rect.left - pad.left) / slot);
+    return i >= 0 && i < count ? i : null;
+  };
+  const canOpen = (i: number | null): i is number => Boolean(onSelect) && i !== null && totals[i] > 0;
+  // Reads the column from the click itself, because a tap may arrive without a pointer move.
+  const openColumn = (event: MouseEvent) => {
+    const i = columnAt(event.clientX);
+    if (canOpen(i)) onSelect?.(buckets[i]);
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -124,9 +130,9 @@ export function TimeChart({
     if (next !== undefined) {
       event.preventDefault();
       setActive(next);
-    } else if (event.key === "Enter" && active !== null && onSelect && totals[active] > 0) {
+    } else if (event.key === "Enter" && canOpen(active)) {
       event.preventDefault();
-      onSelect(buckets[active]);
+      onSelect?.(buckets[active]);
     } else if (event.key === "Escape" && active !== null) {
       event.preventDefault();
       setActive(null);
@@ -142,12 +148,13 @@ export function TimeChart({
     <div>
       <div
         ref={frame}
-        className="relative rounded-sm"
+        className={cn("relative rounded-sm", canOpen(active) && "cursor-pointer")}
         style={{ height }}
         tabIndex={measured ? 0 : undefined}
         role="group"
         aria-label={`${label}. ${measured ? `Use the arrow keys to read each interval${onSelect ? " and Enter to open its requests" : ""}.` : empty}`}
-        onPointerMove={point}
+        onPointerMove={(event) => setActive(columnAt(event.clientX))}
+        onClick={openColumn}
         onPointerLeave={() => setActive(null)}
         onBlur={() => setActive(null)}
         onKeyDown={measured ? onKeyDown : undefined}
@@ -206,7 +213,6 @@ export function TimeChart({
                         height={full > 3 ? full - 1 : full}
                         rx={bar > 5 && full > 5 ? 2 : 0}
                         fill={item.hatched ? `url(#${hatch}-${item.id})` : item.color}
-                        className={onSelect ? "cursor-pointer" : undefined}
                         onClick={
                           onSelect
                             ? (event) => {
@@ -258,7 +264,7 @@ export function TimeChart({
                 </span>
               </p>
             ))}
-            {onSelect && totals[active] > 0 ? <p className="mt-1 text-frost">Click to open these requests</p> : null}
+            {canOpen(active) ? <p className="mt-1 text-frost">Click to open these requests</p> : null}
           </div>
         ) : null}
       </div>

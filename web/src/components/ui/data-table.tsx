@@ -16,6 +16,8 @@ export interface Column<T> {
   numeric?: boolean;
   /** Width and container-query visibility, such as "w-24 hidden @3xl:table-cell". */
   className?: string;
+  /** Placement on phone cards: beside the title, or sharing one line with other short values. */
+  card?: "head" | "short";
 }
 
 export interface DataTableProps<T> {
@@ -204,6 +206,9 @@ export function DataTable<T>({
     );
   } else {
     const [first, ...rest] = columns;
+    const head = rest.filter((column) => column.card === "head");
+    const lines = rest.filter((column) => !column.card);
+    const short = rest.filter((column) => column.card === "short");
     body = (
       <ul aria-label={label} className="divide-y divide-border">
         {visible.map((row) => {
@@ -212,16 +217,29 @@ export function DataTable<T>({
             <li key={id} data-row={id} className={cn("px-3 py-2.5 text-table", selected === id && "bg-frost/10")}>
               <div className="flex min-h-7 items-center justify-between gap-2">
                 <div className="min-w-0 flex-1 text-body font-medium">{open(row, first.cell(row))}</div>
+                {head.map((column) => (
+                  <div key={column.id} className="shrink-0">{column.cell(row)}</div>
+                ))}
                 {actions ? <RowMenu label={`Actions for ${rowLabel(row)}`} actions={actions(row)} /> : null}
               </div>
               <dl className="mt-1 grid grid-cols-[minmax(5rem,auto)_minmax(0,1fr)] items-center gap-x-3 gap-y-1">
-                {rest.map((column) => (
+                {lines.map((column) => (
                   <div key={column.id} className="contents">
                     <dt className="text-meta text-muted">{column.header}</dt>
                     <dd className="min-w-0 truncate">{column.cell(row)}</dd>
                   </div>
                 ))}
               </dl>
+              {short.length ? (
+                <dl className="mt-1 flex flex-wrap gap-x-5">
+                  {short.map((column) => (
+                    <div key={column.id} className="flex items-baseline gap-2">
+                      <dt className="text-meta text-muted">{column.header}</dt>
+                      <dd className="tabular-nums">{column.cell(row)}</dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : null}
             </li>
           );
         })}

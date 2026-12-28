@@ -17,7 +17,7 @@ export function useMediaQuery(query: string): boolean {
   return matches;
 }
 
-export const DOCK_QUERY = "(min-width: 1280px)";
+export const DOCK_QUERY = "(min-width: 1440px)";
 
 /** Dialogs, menus and listboxes that currently own the keyboard. */
 export function overlays(): Element[] {

@@ -47,7 +47,7 @@ export function OutcomeBadge({ log, code = true }: { log: RequestLog; code?: boo
     <Badge variant={variant}>
       <Icon aria-hidden="true" />
       <span className="truncate">{outcome === "failed" ? "Failed" : outcomeLabels[outcome]}</span>
-      {code ? <span className="font-mono tabular-nums opacity-80">{log.status}</span> : null}
+      {code ? <span className="font-mono tabular-nums">{log.status}</span> : null}
     </Badge>
   );
 }

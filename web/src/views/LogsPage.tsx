@@ -174,9 +174,9 @@ export function LogsPage(): JSX.Element {
         </span>
       ),
     },
-    { id: "outcome", header: "Outcome", className: "w-36", cell: (log) => <OutcomeBadge log={log} /> },
+    { id: "outcome", header: "Outcome", card: "head", className: "w-36", cell: (log) => <OutcomeBadge log={log} /> },
     { id: "model", header: "Model", cell: (log) => <Mono title={log.model}>{log.model || log.endpoint}</Mono> },
-    { id: "key", header: "Key", cell: (log) => keyOf(log.key_id)?.name ?? `#${log.key_id}` },
+    { id: "key", header: "Key", cell: (log) => <span title={keyOf(log.key_id)?.name}>{keyOf(log.key_id)?.name ?? `#${log.key_id}`}</span> },
     {
       id: "upstream",
       header: "Upstream",
@@ -191,8 +191,8 @@ export function LogsPage(): JSX.Element {
           <span className="text-muted">{log.cache_status === "hit" ? "Cache" : "—"}</span>
         ),
     },
-    { id: "latency", header: "Latency", numeric: true, className: "w-20", cell: (log) => (hasLatency(log) ? formatMs(log.latency_ms) : "—") },
-    { id: "tokens", header: "Tokens", numeric: true, className: "w-[72px]", cell: (log) => (log.usage_known ? formatCompact(log.total_tokens) : "—") },
+    { id: "latency", header: "Latency", card: "short", numeric: true, className: "w-20", cell: (log) => (hasLatency(log) ? formatMs(log.latency_ms) : "—") },
+    { id: "tokens", header: "Tokens", card: "short", numeric: true, className: "w-[72px]", cell: (log) => (log.usage_known ? formatCompact(log.total_tokens) : "—") },
   ];
 
   const figures = [

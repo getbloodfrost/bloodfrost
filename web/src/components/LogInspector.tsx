@@ -31,6 +31,7 @@ function blockReason(log: RequestLog): ReactNode {
 
 function Verdict({ log }: { log: RequestLog }): JSX.Element {
   const outcome = outcomeOf(log);
+  const failovers = log.failovers > 0 ? ` after ${plural(log.failovers, "failover")}` : "";
   const took = hasLatency(log) ? ` in ${formatMs(log.latency_ms)}` : "";
   const tone = {
     served: "border-success/30 bg-success/10",
@@ -51,13 +52,13 @@ function Verdict({ log }: { log: RequestLog }): JSX.Element {
           Served
           {log.upstream ? <> via <Mono>{log.upstream}</Mono></> : null}
           {log.upstream_model ? <> (<Mono>{log.upstream_model}</Mono>)</> : null}
-          {took}{tokens}
+          {failovers}{took}{tokens}
         </>
       );
   } else if (outcome === "blocked") {
     text = (
       <>
-        Blocked by policy (<Mono>{log.status}</Mono>): {blockReason(log)}.{" "}
+        Blocked by policy (<Mono>{log.status}</Mono>){failovers}: {blockReason(log)}.{" "}
         <Link to="/keys" search={{ key: log.key_id }} className={linkClass}>
           Review the key
         </Link>
@@ -75,14 +76,14 @@ function Verdict({ log }: { log: RequestLog }): JSX.Element {
     text = (
       <>
         Upstream failed (<Mono>{log.status}</Mono>)
-        {log.attempts ? ` after ${plural(log.attempts, "attempt")}` : ""}
+        {failovers || (log.attempts ? ` after ${plural(log.attempts, "attempt")}` : "")}
         {took}
       </>
     );
   } else if (outcome === "cancelled") {
-    text = <>The client disconnected{took ? ` after ${formatMs(log.latency_ms)}` : ""}, before the response finished</>;
+    text = <>The client disconnected{took ? ` after ${formatMs(log.latency_ms)}` : ""}, before the response finished{failovers && ` and${failovers}`}</>;
   } else {
-    text = <>The request could not be processed (<Mono>{log.error_code || log.status}</Mono>)</>;
+    text = <>The request could not be processed (<Mono>{log.error_code || log.status}</Mono>){failovers}</>;
   }
   return <p className={cn("rounded-md border px-3 py-2 text-body", tone)}>{text}</p>;
 }
@@ -168,6 +169,9 @@ export function LogInspector({
   return (
     <div className="space-y-4">
       <Verdict log={log} />
+      <Section title="Route taken">
+        <RoutePath log={log} apiKey={apiKey} />
+      </Section>
       <Facts
         items={[
           { label: "HTTP status", value: log.status, mono: true },
@@ -184,9 +188,6 @@ export function LogInspector({
           { label: "Time", value: formatFull(log.timestamp) },
         ]}
       />
-      <Section title="Route taken">
-        <RoutePath log={log} apiKey={apiKey} />
-      </Section>
       <div className="flex gap-2.5 rounded-md border border-border bg-canvas px-3 py-2 text-table">
         <EyeOff className="mt-0.5 size-4 shrink-0 text-frost" aria-hidden="true" />
         <p>

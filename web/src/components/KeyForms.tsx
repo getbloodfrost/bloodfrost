@@ -28,7 +28,7 @@ interface PolicyDraft {
 }
 
 const LIMITS = [
-  { field: "rpm", label: "Requests per minute" },
+  { field: "rpm", label: "RPM limit" },
   { field: "maxRequests", label: "Total requests" },
   { field: "maxTokens", label: "Total tokens" },
 ] as const;

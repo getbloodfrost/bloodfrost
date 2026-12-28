@@ -18,7 +18,7 @@ export function MetricStrip({ metrics, className }: { metrics: Metric[]; classNa
   return (
     <dl className={cn("flex flex-wrap gap-px overflow-hidden rounded-md border border-border bg-border", className)}>
       {metrics.map((metric) => (
-        <div key={metric.label} className="min-w-32 flex-1 sm:min-w-28 bg-surface px-3 py-2">
+        <div key={metric.label} className="min-w-0 grow basis-[45%] bg-surface px-3 py-2 sm:basis-[30%] lg:basis-0">
           <dt className="truncate text-meta text-muted">{metric.label}</dt>{" "}
           <dd>
             <span
@@ -30,7 +30,7 @@ export function MetricStrip({ metrics, className }: { metrics: Metric[]; classNa
             >
               {metric.value}
             </span>
-            {metric.note ? <span className="block truncate text-meta text-muted">{metric.note}</span> : null}
+            {metric.note ? <span className="block text-pretty text-meta text-muted">{metric.note}</span> : null}
           </dd>
         </div>
       ))}

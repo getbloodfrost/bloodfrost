@@ -32,7 +32,9 @@ export function clearInviteUrl(): void {
 type Theme = "dark" | "light";
 
 function loadTheme(): Theme {
-  return readLocal(THEME_KEY) === "light" ? "light" : "dark";
+  const saved = readLocal(THEME_KEY);
+  if (saved === "light" || saved === "dark") return saved;
+  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
 
 function applyThemeClass(theme: Theme): void {
@@ -78,7 +80,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     applyThemeClass(theme);
-    writeLocal(THEME_KEY, theme);
   }, [theme]);
 
   const clearSessionCache = useCallback(() => {
@@ -158,7 +159,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [resetSessionUI]);
 
-  const toggleTheme = useCallback(() => setTheme((prev) => (prev === "dark" ? "light" : "dark")), []);
+  // Only an explicit choice is saved. Until then each visit follows the system preference.
+  const toggleTheme = useCallback(() => {
+    const next = theme === "dark" ? "light" : "dark";
+    writeLocal(THEME_KEY, next);
+    setTheme(next);
+  }, [theme]);
 
   const isGlobalAdmin = useCallback(function isGlobalAdmin(): boolean {
     return user?.role === "admin";

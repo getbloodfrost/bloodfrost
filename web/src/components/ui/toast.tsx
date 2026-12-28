@@ -75,7 +75,7 @@ export function AppToastProvider({ children }: { children: React.ReactNode }): J
     <Toast.Provider toastManager={manager} limit={4}>
       {children}
       <Toast.Portal>
-        <Toast.Viewport className="pointer-events-none fixed inset-x-4 bottom-4 z-[100] flex flex-col sm:left-auto sm:w-96 gap-2 outline-none">
+        <Toast.Viewport className="pointer-events-none fixed inset-x-4 top-14 z-[100] flex flex-col gap-2 sm:left-auto sm:w-96 outline-none">
           <ToastList />
         </Toast.Viewport>
       </Toast.Portal>
