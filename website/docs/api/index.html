@@ -75,7 +75,7 @@
           <tr><th scope="row"><span class="method">POST</span> <code>/v1/chat/completions</code></th><td>Send a public <code>model</code> and <code>messages</code> array. Set <code>stream</code> to <code>true</code> for incremental SSE.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/v1/embeddings</code></th><td>Send <code>model</code> and <code>input</code> to an embeddings-capable upstream.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/v1/messages</code></th><td>Send Anthropic messages with <code>model</code>, <code>max_tokens</code> and <code>messages</code>. Supports streaming and translation to OpenAI chat.</td></tr>
-          <tr><th scope="row"><span class="method">GET</span> <code>/v1/models</code></th><td>List configured public aliases without authentication. The list does not imply access to every model.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/v1/models</code></th><td>List configured public aliases without authentication. Also available at <code>/openai/v1/models</code> and <code>/anthropic/v1/models</code>. The list does not imply access to every model.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/providers</code></th><td>Inspect upstreams and routes without key values. Requires a console session when state is enabled. Public in stateless mode.</td></tr>
         </tbody>
       </table>
@@ -112,12 +112,14 @@
       <table class="reference">
         <thead><tr><th scope="col">Method &amp; path</th><th scope="col">Behavior</th></tr></thead>
         <tbody>
-          <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/status</code></th><td>Check whether an administrator has been bootstrapped and whether self-serve signup is enabled.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/status</code></th><td>Check setup, signup, passkey availability and whether the current session is authenticated.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/bootstrap</code></th><td>Create the first administrator with <code>email</code> and <code>password</code> before any users exist.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/login</code></th><td>Exchange <code>email</code> and <code>password</code> for a session <code>token</code> valid for 24 hours.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/logout</code></th><td>Invalidate the supplied session.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/me</code></th><td>Read the signed-in user’s details.</td></tr>
-          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/change-password</code></th><td>Update your password with <code>current_password</code> and <code>new_password</code>.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/impersonate</code></th><td>Start an audited 30-minute session as an enabled member using <code>user_id</code>.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/impersonate/stop</code></th><td>End impersonation and restore a valid administrator session.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/change-password</code></th><td>Update your password and revoke your other sessions.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/invite?token=…</code></th><td>Validate an invitation token and return invited <code>email</code>, <code>role</code>, <code>team_names</code> and <code>expires_at</code> (<code>404</code> unknown, <code>410</code> expired/used/revoked).</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/accept-invite</code></th><td>Accept an invitation with <code>token</code> and <code>password</code>, join assigned teams and return a session token immediately.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/signup</code></th><td>Register a <code>member</code> account when <code>allow_signup</code> is enabled (returns <code>403</code> by default).</td></tr>
@@ -132,19 +134,21 @@
           <tr><th scope="row"><span class="method">GET</span> <code>/api/users</code></th><td>List user IDs, email addresses, roles and disabled status.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/users</code></th><td>Create a user with <code>email</code>, <code>password</code> and <code>role</code>.</td></tr>
           <tr><th scope="row"><span class="method">PUT</span> <code>/api/users/{id}/status</code></th><td>Set the boolean <code>disabled</code> to suspend or restore access.</td></tr>
+          <tr><th scope="row"><span class="method">PUT</span> <code>/api/users/{id}/role</code></th><td>Set the global role to <code>admin</code> or <code>member</code>. Keep at least one enabled admin.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/invitations</code></th><td>Create an expiring invitation for <code>email</code>, <code>role</code> and <code>team_ids</code>; returns a one-time <code>bfinv_</code> token and link.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/invitations</code></th><td>List pending, accepted, expired and revoked invitations without exposing tokens or hashes.</td></tr>
           <tr><th scope="row"><span class="method">DELETE</span> <code>/api/invitations/{id}</code></th><td>Revoke a pending invitation.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/teams</code></th><td>List visible teams and their model allowlists. Administrators see all teams.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/teams</code></th><td>Create a team with <code>name</code> and an <code>allowed_models</code> array.</td></tr>
-          <tr><th scope="row"><span class="method">PUT</span> <code>/api/teams/{id}</code></th><td>Update a team’s <code>name</code> and <code>allowed_models</code>.</td></tr>
+          <tr><th scope="row"><span class="method">PUT</span> <code>/api/teams/{id}</code></th><td>Update the team name, allowed models or member key limits. PATCH also accepts partial updates.</td></tr>
+          <tr><th scope="row"><span class="method">DELETE</span> <code>/api/teams/{id}</code></th><td>Delete a team after revoking all of its keys.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/teams/{id}/members</code></th><td>Add or update a membership with <code>user_id</code> and <code>role</code>.</td></tr>
           <tr><th scope="row"><span class="method">DELETE</span> <code>/api/teams/{id}/members/{user_id}</code></th><td>Remove a member from a team.</td></tr>
         </tbody>
       </table>
 
       <h2 id="keys">Virtual keys</h2>
-      <p>Administrators can manage every key. Members can manage keys for their teams. Store the returned <code>key</code> immediately after creation or rotation. The secret appears only once.</p>
+      <p>Administrators can manage every key. Members can manage their own keys within team policy. Store the returned <code>key</code> immediately after creation or rotation. The secret appears only once.</p>
       <table class="reference">
         <thead><tr><th scope="col">Method &amp; path</th><th scope="col">Behavior</th></tr></thead>
         <tbody>
@@ -168,7 +172,7 @@
         <thead><tr><th scope="col">Method &amp; path</th><th scope="col">Behavior</th></tr></thead>
         <tbody>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/usage</code></th><td>View request counts, token totals and limits for visible keys.</td></tr>
-          <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/logs</code></th><td>Read team-visible request metadata from the last 500 retained entries.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/logs</code></th><td>Read team-visible request metadata from the retained window of 5,000 requests by default.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/audit-logs</code></th><td>Inspect audit events with actor, action, target and detail. Administrators only.</td></tr>
         </tbody>
       </table>

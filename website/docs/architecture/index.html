@@ -83,7 +83,7 @@
       <p>Administrators manage users, memberships and team model lists. Members can manage keys and inspect usage and request logs for their own teams. Only administrators can read audit logs. Omitting state removes these access controls.</p>
 
       <h2 id="privacy">What zero-log retains</h2>
-      <p>Use <code>--zero-log</code> or set <code>"zero_log": true</code> for metadata-only request logging. Prompts and completions stay out of request logs. IDs, model name, timestamp, status and token counts remain available. Bloodfrost keeps up to 500 request entries.</p>
+      <p>Use <code>--zero-log</code> or set <code>"zero_log": true</code> for metadata-only request logging. Prompts and completions stay out of request logs. IDs, model name, timestamp, status and token counts remain available. Bloodfrost retains 5,000 requests by default. Change the window with <code>--max-logs</code>. Back up <code>request_logs.jsonl</code> alongside <code>state.json</code>.</p>
       <p>Budgets, audit records and metrics still operate. The response cache is independent. Leave <code>cache_max_entries</code> at zero to avoid keeping cached response bodies in memory. Review logging separately at the reverse proxy and provider.</p>
 
       <h2 id="plugins">Enterprise plugin lifecycle</h2>

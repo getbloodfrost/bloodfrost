@@ -6,7 +6,7 @@ Global admins see all keys, usage and request logs. Team admins see their teams'
 
 ## Browser sessions and passkeys
 
-The console checks `GET /api/auth/me` at startup. Successful bootstrap, invite acceptance, signup, password login and passkey login set a host-only `bf_session` cookie with `Path=/`, `HttpOnly`, `SameSite=Lax` and a 24-hour lifetime. The JSON token remains available to CLI clients. An explicit bearer token takes precedence. Logout revokes the session and expires the cookie. Virtual keys still require an explicit request header.
+At startup the console checks `GET /api/auth/status` and requests `GET /api/auth/me` only when `authenticated` is true. Changing a password revokes the user’s other sessions. Successful bootstrap, invite acceptance, signup, password login and passkey login set a host-only `bf_session` cookie with `Path=/`, `HttpOnly`, `SameSite=Lax` and a 24-hour lifetime. The JSON token remains available to CLI clients. An explicit bearer token takes precedence. Logout revokes the session and expires the cookie. Virtual keys still require an explicit request header.
 
 Terminate TLS at a trusted reverse proxy. Restrict access to the gateway listener, validate the public hostname, preserve the external `Host` including any nondefault port, and overwrite `X-Forwarded-Proto` with the actual scheme. Bloodfrost uses `https` to set `Secure`. Serve the console on a dedicated, trusted origin. For cookie mutations, send `X-Bloodfrost-CSRF: 1` or JSON content type. The browser must supply a matching Origin or same-origin Fetch Metadata (`same-origin` or `none`). Conflicting signals return `403 csrf_rejected`.
 
@@ -16,13 +16,35 @@ Choose **Account menu → Passkeys** to register, rename or delete a passkey. Th
 | --- | --- |
 | `POST /api/auth/passkey/register/options` | Signed-in user. Returns creation options with a five-minute, single-use `challenge_id`. |
 | `POST /api/auth/passkey/register/verify` | Send `challenge_id`, `name` and `response` containing `clientDataJSON`, `attestationObject` and optional `transports`. Returns 201 with metadata. |
-| `POST /api/auth/passkey/login/options` | Leave empty for discoverable credentials or send `email` to restrict the list. Returns assertion options and `challenge_id`. |
+| `POST /api/auth/passkey/login/options` | Send an optional `email` to restrict verification to that account. All email-scoped requests return an empty `allowCredentials` list to keep credential IDs private. Returns assertion options and `challenge_id`. |
 | `POST /api/auth/passkey/login/verify` | Send `challenge_id`, `credential_id` and `response` containing `clientDataJSON`, `authenticatorData`, `signature` and `userHandle`. Discoverable login requires the user handle. Returns a session. |
 | `GET /api/auth/passkeys` | Lists the current user's passkey metadata across domains. |
 | `PATCH /api/auth/passkeys/{id}` | Send a nonempty `name` for an owned passkey. |
 | `DELETE /api/auth/passkeys/{id}` | Delete an owned passkey. Global admins may delete any passkey by ID. |
 
-Encode binary fields as unpadded base64url. Request fresh options after any failed verification. Registration requests no attestation and supports ES256, Ed25519 and RS256. User presence is required and user verification is preferred. The gateway retains up to 512 outstanding challenges and prunes expired ones during subsequent ceremonies.
+Encode binary fields as unpadded base64url. Request fresh options after any failed verification. Registration requests no attestation and supports ES256, Ed25519 and RS256. Registration and login require user presence and verification. Use a discoverable passkey. For a legacy non-discoverable credential, sign in with a password and register a new passkey. Each ceremony type has its own limit of 512 live challenges. Login options allow 60 requests per rolling minute per gateway process. A 429 leaves registration and password sign-in available.
+
+## Administration
+
+Global admins can change a user's role with `PUT /api/users/{id}/role` and a JSON `role` of `admin` or `member`. Demoting the last enabled admin returns `409 last_admin`. The audit action is `user.role_update`.
+
+Use `POST /api/auth/impersonate` with `{"user_id":2}` to act as an enabled member for up to 30 minutes. The browser receives a temporary `bf_session` and keeps the original session in a second HttpOnly cookie, `bf_admin_session`. The response and `/api/auth/me` include `impersonating` and the administrator’s ID and email in `impersonated_by`. Changes take effect on the member account. Password, passkey and global role changes and nested impersonation are forbidden.
+
+`POST /api/auth/impersonate/stop` revokes the temporary session and restores the original session only if it still belongs to the enabled global admin. An invalid original session clears both cookies. Signing out instead ends the temporary session and clears both cookies. The audit actions are `auth.impersonate_start` and `auth.impersonate_stop`.
+
+Use `POST /api/teams` to create a team and `PUT` or `PATCH /api/teams/{id}` to update it. Omitted fields on update stay unchanged. These controls apply to new keys created by plain members. Team and global admins are exempt.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `members_can_create_keys` | true | False rejects creation with `403 member_key_creation_disabled`. |
+| `max_keys_per_member` | 0 | Counts all non-revoked keys owned by that member in this team. At the limit, creation returns `409 key_limit_reached`. |
+| `default_key_max_requests` | 0 | Total request ceiling per key. |
+| `default_key_max_tokens` | 0 | Total token ceiling per key. |
+| `default_key_rpm_limit` | 0 | Requests per minute per key. |
+
+Zero means unlimited on the team. A zero or omitted key limit inherits the corresponding team ceiling. A higher limit returns `403 limit_exceeds_team_policy`. A lower limit is allowed.
+
+`DELETE /api/teams/{id}` requires a global admin and returns `409 team_has_active_keys` until all keys are revoked. Deletion removes the team from pending invitations and records `team.delete`.
 
 ## Keys and usage
 
@@ -70,11 +92,13 @@ The gateway removes `key_id`, rewrites the model, and returns the normal `/v1/ch
 
 ## Request logs
 
-`GET /api/governance/logs` without parameters returns `{"logs":[RequestLog]}` for all visible retained records. Any supported query selects a page. Use `?page_format=envelope` for the default first page.
+Back up `state.json` and `request_logs.jsonl` together. Startup migrates legacy records with their original IDs. New metadata appends under `request_logs.lock` and the gateway periodically compacts the file by atomic replacement. The API always enforces the configured window, even while the journal contains up to 499 additional records between compactions.
+
+`GET /api/governance/logs` without parameters returns `{"logs":[RequestLog],"retention_limit":5000}` by default for all visible retained records. Any supported query selects a page. Use `?page_format=envelope` for the default first page.
 
 - `limit` defaults to 50 and caps at 100. Use the returned `next_before_id` as the exclusive `before_id` cursor and keep filters unchanged.
 - `status`, `model`, `key_id`, `team_id`, `outcome` match exactly. `since` and `until` include their endpoints. `search` matches a case-insensitive substring in the serialized visible record. URL-encode values.
-- Rows sort by timestamp descending, then ID descending. A cursor absent from the filtered records yields an empty page. `total_matched` ignores the cursor. `total_retained` counts visible records before filtering. The latest 500 records are retained across the gateway.
+- Rows sort by timestamp descending, then ID descending. A cursor absent from the filtered records yields an empty page. `total_matched` ignores the cursor. `total_retained` counts visible records before filtering. The default window is 5,000 records across the gateway. Set `--max-logs` to a positive count to change it.
 - `GET /api/governance/logs/{id}` returns the single object below or 404 for both missing and inaccessible IDs.
 
 ```json
@@ -88,7 +112,7 @@ The gateway removes `key_id`, rewrites the model, and returns the normal `/v1/ch
     "latency_ms":250, "status":200, "outcome":"ok", "error_code":"",
     "usage_known":true, "prompt_tokens":4, "completion_tokens":6, "total_tokens":10
   }],
-  "next_before_id":91, "has_more":true, "total_matched":3, "total_retained":5, "retention_limit":500
+  "next_before_id":91, "has_more":true, "total_matched":3, "total_retained":5, "retention_limit":5000
 }
 ```
 
@@ -112,7 +136,7 @@ The example shows one bucket for brevity.
 ```json
 {
   "window":"24h", "bucket_seconds":3600, "coverage_start":1700000010,
-  "retention_limit":500, "partial":true,
+  "retention_limit":5000, "partial":true,
   "summary":{"requests":1,"errors":0,"error_rate":0,"prompt_tokens":4,"completion_tokens":6,
     "total_tokens":10,"latency_avg_ms":250,"latency_p50_ms":250,"latency_p95_ms":250,"failovers":1},
   "by_model":[{"model":"chat","requests":1,"errors":0,"total_tokens":10,"latency_avg_ms":250,"latency_samples":1}],

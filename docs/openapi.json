@@ -63,6 +63,40 @@
         }
       }
     },
+    "/openai/v1/models": {
+      "get": {
+        "tags": ["Gateway"],
+        "summary": "List public model aliases",
+        "operationId": "listOpenAIModels",
+        "responses": {
+          "200": {
+            "description": "Configured public model aliases",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ModelList"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/anthropic/v1/models": {
+      "get": {
+        "tags": ["Gateway"],
+        "summary": "List public model aliases",
+        "operationId": "listAnthropicModels",
+        "responses": {
+          "200": {
+            "description": "Configured public model aliases",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ModelList"}
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/chat/completions": {
       "post": {
         "tags": ["Gateway"],
@@ -226,8 +260,9 @@
             "description": "Public authentication settings",
             "content": {"application/json": {"schema": {
               "type": "object",
-              "required": ["bootstrapped", "signup_enabled", "passkeys_enabled"],
+              "required": ["authenticated", "bootstrapped", "signup_enabled", "passkeys_enabled"],
               "properties": {
+                "authenticated": {"type": "boolean"},
                 "bootstrapped": {"type": "boolean"},
                 "signup_enabled": {"type": "boolean"},
                 "passkeys_enabled": {"type": "boolean"}
@@ -426,6 +461,38 @@
         }
       }
     },
+    "/api/auth/impersonate": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Start an audited 30-minute session as a member",
+        "operationId": "startImpersonation",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "required": ["user_id"], "properties": {"user_id": {"type": "integer", "minimum": 1}}
+        }}}},
+        "responses": {
+          "200": {"description": "Member identity and two HttpOnly session cookies", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"}
+        }
+      }
+    },
+    "/api/auth/impersonate/stop": {
+      "post": {
+        "tags": ["Authentication"],
+        "summary": "Revoke impersonation and restore the original administrator session",
+        "operationId": "stopImpersonation",
+        "security": [{"sessionCookie": []}],
+        "responses": {
+          "200": {"description": "Restored administrator", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
     "/api/auth/logout": {
       "post": {
         "tags": ["Authentication"],
@@ -480,7 +547,7 @@
         },
         "responses": {
           "200": {
-            "description": "Password changed",
+            "description": "Password changed and other sessions revoked",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/Ok"}
@@ -567,6 +634,31 @@
         }
       }
     },
+    "/api/users/{id}/role": {
+      "put": {
+        "tags": ["Users"],
+        "summary": "Change a global role while preserving at least one enabled administrator",
+        "description": "Administrator only.",
+        "operationId": "setUserRole",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"type": "object", "required": ["role"], "properties": {"role": {"enum": ["admin", "member"]}}}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Updated user",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"}
+        }
+      }
+    },
     "/api/teams": {
       "get": {
         "tags": ["Teams"],
@@ -612,6 +704,50 @@
           "400": {"$ref": "#/components/responses/BadRequest"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
+    "/api/teams/{id}": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
+      "put": {
+        "tags": ["Teams"],
+        "summary": "Update team settings and member key limits",
+        "operationId": "updateTeam",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TeamUpdate"}}}},
+        "responses": {
+          "200": {"description": "Updated team", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Team"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "patch": {
+        "tags": ["Teams"],
+        "summary": "Update team settings and member key limits",
+        "operationId": "patchTeam",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TeamUpdate"}}}},
+        "responses": {
+          "200": {"description": "Updated team", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Team"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "tags": ["Teams"],
+        "summary": "Delete a team after all its keys are revoked",
+        "operationId": "deleteTeam",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "responses": {
+          "200": {"description": "Team deleted", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ok"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"}
         }
       }
     },
@@ -680,7 +816,7 @@
       "post": {
         "tags": ["Virtual keys"],
         "summary": "Create a virtual key",
-        "description": "Administrators and members of the specified team may create a key. The secret is returned once.",
+        "description": "Global and team administrators are exempt from member key policies. Members inherit team ceilings on omitted or zero limits. The secret is returned once.",
         "operationId": "createVirtualKey",
         "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "requestBody": {
@@ -695,7 +831,8 @@
           "400": {"$ref": "#/components/responses/BadRequest"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/NotFound"}
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"}
         }
       }
     },
@@ -780,7 +917,7 @@
       "get": {
         "tags": ["Governance"],
         "summary": "List request logs",
-        "description": "Global administrators see all records. Team administrators see team records. Members see their own keys while on the team. Newest first by timestamp and id. Bare requests return the logs field. Any query selects a cursor page.",
+        "description": "Global administrators see all records. Team administrators see team records. Members see their own keys while on the team. Newest first by timestamp and id. Bare requests return logs and retention_limit. Any query selects a cursor page.",
         "operationId": "listRequestLogs",
         "security": [{"sessionAuth": []}, {"sessionCookie": []}],
         "responses": {
@@ -1207,6 +1344,10 @@
           "id": {"type": "integer", "minimum": 1},
           "email": {"type": "string", "format": "email"},
           "role": {"type": "string", "enum": ["admin", "member"]},
+          "impersonating": {"type": "boolean"},
+          "impersonated_by": {"type": "object", "required": ["id", "email"], "properties": {
+            "id": {"type": "integer"}, "email": {"type": "string", "format": "email"}
+          }},
           "disabled": {"type": "boolean"}
         }
       },
@@ -1217,27 +1358,28 @@
           "disabled": {"type": "boolean"}
         }
       },
-      "TeamInput": {
+      "TeamUpdate": {
         "type": "object",
-        "required": ["name", "allowed_models"],
         "properties": {
           "name": {"type": "string"},
-          "allowed_models": {
-            "type": "array",
-            "items": {"type": "string"}
-          }
+          "allowed_models": {"type": "array", "items": {"type": "string"}},
+          "members_can_create_keys": {"type": "boolean", "default": true},
+          "max_keys_per_member": {"type": "integer", "minimum": 0, "default": 0},
+          "default_key_max_requests": {"type": "integer", "minimum": 0, "default": 0},
+          "default_key_max_tokens": {"type": "integer", "minimum": 0, "default": 0},
+          "default_key_rpm_limit": {"type": "integer", "minimum": 0, "default": 0}
         }
       },
+      "TeamInput": {
+        "allOf": [{"$ref": "#/components/schemas/TeamUpdate"}],
+        "required": ["name", "allowed_models"]
+      },
       "Team": {
-        "type": "object",
-        "required": ["id", "name", "allowed_models"],
+        "allOf": [{"$ref": "#/components/schemas/TeamInput"}],
+        "required": ["id", "members"],
         "properties": {
           "id": {"type": "integer", "minimum": 1},
-          "name": {"type": "string"},
-          "allowed_models": {
-            "type": "array",
-            "items": {"type": "string"}
-          }
+          "members": {"type": "array", "items": {"$ref": "#/components/schemas/Member"}}
         }
       },
       "MemberInput": {
@@ -1272,7 +1414,7 @@
       },
       "PasskeyOptions": {
         "type": "object",
-        "description": "WebAuthn options with unpadded base64url binary fields. Discard challenge_id before calling the browser API and submit it with the proof.",
+        "description": "WebAuthn requires user verification and discoverable passkeys. Email-scoped login returns an empty allowCredentials list. Binary fields use unpadded base64url. Discard challenge_id before calling the browser API and submit it with the proof.",
         "required": ["challenge_id", "challenge", "timeout"],
         "properties": {
           "challenge_id": {"type": "string"},
@@ -1497,7 +1639,7 @@
       },
       "LogsResponse": {
         "type": "object",
-        "required": ["logs"],
+        "required": ["logs", "retention_limit"],
         "properties": {
           "logs": {"type": "array", "items": {"$ref": "#/components/schemas/RequestLog"}},
           "next_before_id": {"type": ["integer", "null"]},

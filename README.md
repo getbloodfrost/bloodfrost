@@ -80,7 +80,7 @@ python3 tools/extract_bifrost.py \
   --out-config ./gateway.json
 ```
 
-- **Imported:** teams, plaintext/decrypted `sk-bf-*` virtual keys (hashed with BLAKE3 and accepted via both `Authorization: Bearer` and `x-bf-vk`), 1-minute (`1m`/`60s`) request RPM limits, plain-HTTP OpenAI-compatible upstreams & routes, cumulative key usage totals, recent request logs (up to the 500-entry retention cap), and audit logs.
+- **Imported:** teams, plaintext/decrypted `sk-bf-*` virtual keys (hashed with BLAKE3 and accepted via both `Authorization: Bearer` and `x-bf-vk`), 1-minute (`1m`/`60s`) request RPM limits, plain-HTTP OpenAI-compatible upstreams & routes, cumulative key usage totals, recent request logs (up to the 5,000-entry import cap), and audit logs.
 - **Explicitly skipped & reported:** HTTPS/API-key cloud providers and non-OpenAI provider protocols, USD rolling budgets, customer hierarchies, non-1m rate limits, wildcard `"*"` or conflicting per-key model allowlists, encrypted/unresolved `env.*` secrets, user password hashes/SSO identities, and unsupported feature sections (MCP, plugins, guardrails, cache, webhooks, etc.).
 
 ## Supported API Endpoints
@@ -89,11 +89,13 @@ See the [Console v2 API guide](docs/console-v2-api.md) for permissions, paginati
 
 | Group | Endpoints |
 |---|---|
-| Gateway | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /mcp`, `GET /api/providers`, `POST /api/providers/health` |
-| Auth | `GET /api/auth/status`, `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password` |
+| Gateway | `GET /health`, `GET /v1/models`, `GET /openai/v1/models`, `GET /anthropic/v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /mcp`, `GET /api/providers`, `POST /api/providers/health` |
+| Auth | `GET /api/auth/status`, `POST /api/auth/bootstrap`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password`, `POST /api/auth/impersonate`, `POST /api/auth/impersonate/stop` |
 | Passkeys | `POST /api/auth/passkey/{register,login}/{options,verify}`, `GET /api/auth/passkeys`, `PATCH/DELETE /api/auth/passkeys/{id}` |
-| Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `POST/GET /api/teams`, `PUT/PATCH /api/teams/{id}`, `POST /api/teams/{id}/members`, `DELETE /api/teams/{id}/members/{user_id}`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `PATCH/DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/logs/{id}`, `GET /api/governance/timeseries`, `GET /api/governance/audit-logs` |
+| Governance | `POST/GET /api/users`, `PUT /api/users/{id}/status`, `PUT /api/users/{id}/role`, `POST/GET /api/teams`, `PUT/PATCH/DELETE /api/teams/{id}`, `POST /api/teams/{id}/members`, `DELETE /api/teams/{id}/members/{user_id}`, `POST/GET /api/virtual-keys`, `POST /api/virtual-keys/{id}/rotate`, `PATCH/DELETE /api/virtual-keys/{id}`, `GET /api/governance/usage`, `GET /api/governance/logs`, `GET /api/governance/logs/{id}`, `GET /api/governance/timeseries`, `GET /api/governance/audit-logs` |
 | Console | `GET /admin`, `GET /`, `POST /api/playground/chat` |
+
+Back up the entire state directory. On startup, Bloodfrost migrates legacy request history into `request_logs.jsonl`. Use `--max-logs COUNT` to change the default 5,000-record window. See the [console API](docs/console-v2-api.md) for team key policies, administrator impersonation and passkey requirements.
 
 ## Open-Core, Enterprise Plugins & Cloud
 
