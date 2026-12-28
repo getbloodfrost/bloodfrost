@@ -390,6 +390,8 @@ pub fn is_reserved_oss_route(path: str) -> bool {
         || clean == "/health"
         || clean == "/metrics"
         || clean == "/v1/models"
+        || clean == "/openai/v1/models"
+        || clean == "/anthropic/v1/models"
         || clean == "/v1/chat/completions"
         || clean == "/v1/embeddings"
         || clean == "/v1/messages"

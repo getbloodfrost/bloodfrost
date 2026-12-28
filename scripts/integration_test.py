@@ -186,6 +186,9 @@ def test_health_models_and_routing(binary: Path) -> None:
             code, _, models = http_json(port, "GET", "/v1/models")
             ids = [m["id"] for m in models.get("data", [])] if isinstance(models, dict) else []
             expect(code == 200 and ids == ["alpha/chat", "embed-1"], f"bad /v1/models: {code} {models!r}")
+            for prefix in ("/openai", "/anthropic"):
+                code, _, aliases = http_json(port, "GET", prefix + "/v1/models")
+                expect(code == 200 and aliases == models, f"bad {prefix} models")
             expect(not select.select([up], [], [], 0.05)[0], "/health or /v1/models hit upstream")
 
             # Unknown model and wrong method rejected locally with 404

@@ -407,7 +407,7 @@ priv fn handle_client_stateful(
         std.sys.Net.send(client, metrics_response(metrics))?
         return
     }
-    if request_line == "GET /v1/models HTTP/1.1" {
+    if method == "GET" && (path == "/v1/models" || path == "/openai/v1/models" || path == "/anthropic/v1/models") {
         std.sys.Net.send(client, models_response(configured_model_aliases(cfg)))?
         return
     }
@@ -535,7 +535,7 @@ priv fn handle_client(
         std.sys.Net.send(client, metrics_response(metrics))?
         return
     }
-    if request_line == "GET /v1/models HTTP/1.1" {
+    if method == "GET" && (path == "/v1/models" || path == "/openai/v1/models" || path == "/anthropic/v1/models") {
         std.sys.Net.send(client, models_response(configured_model_aliases(cfg)))?
         return
     }
