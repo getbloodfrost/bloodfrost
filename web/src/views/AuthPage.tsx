@@ -190,6 +190,7 @@ function BootstrapCard({ onComplete }: { onComplete: CompleteSession }): JSX.Ele
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
+  const [checkUpdates, setCheckUpdates] = useState(false);
   const { busy, error, submit } = useSessionForm(onComplete, "Administrator created");
 
   return (
@@ -198,7 +199,7 @@ function BootstrapCard({ onComplete }: { onComplete: CompleteSession }): JSX.Ele
         className="space-y-3"
         onSubmit={(event) =>
           void submit(event, newPasswordProblem(password, confirmation), async () => {
-            const credentials = { email: email.trim(), password };
+            const credentials = { email: email.trim(), password, check_updates: checkUpdates };
             return post<LoginResponse>("/api/auth/bootstrap", credentials);
           })
         }
@@ -207,6 +208,21 @@ function BootstrapCard({ onComplete }: { onComplete: CompleteSession }): JSX.Ele
         <EmailField value={email} onChange={setEmail} />
         <PasswordField label="Password" value={password} onChange={setPassword} autoComplete="new-password" showStrength />
         <PasswordField label="Confirm password" value={confirmation} onChange={setConfirmation} autoComplete="new-password" />
+        <div className="rounded-md border border-border p-3">
+          <label className="flex cursor-pointer items-start gap-2 text-table">
+            <input
+              type="checkbox"
+              className="mt-0.5 size-4 shrink-0 accent-primary"
+              checked={checkUpdates}
+              aria-describedby="bootstrap-update-hint"
+              onChange={(event) => setCheckUpdates(event.target.checked)}
+            />
+            <span>Check daily for new Bloodfrost releases</span>
+          </label>
+          <p id="bootstrap-update-hint" className="ml-6 mt-1 text-meta text-muted">
+            Optional (off by default). Sends only version, platform, and runtime. Can be changed anytime.
+          </p>
+        </div>
         <SubmitButton busy={busy} label="Create administrator" busyLabel="Creating administrator…" />
       </form>
     </AuthCard>

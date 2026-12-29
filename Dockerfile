@@ -24,6 +24,7 @@ COPY --from=state-dir --chown=65532:65532 /data /data
 COPY --chmod=0755 ${TARGETOS}/${TARGETARCH}/bloodfrost /usr/local/bin/bloodfrost
 
 WORKDIR /data
+ENV BLOODFROST_RUNTIME=docker
 VOLUME ["/data"]
 EXPOSE 8081
 STOPSIGNAL SIGTERM

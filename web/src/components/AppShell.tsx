@@ -6,6 +6,7 @@ import { ChevronsLeft, ChevronsRight, Fingerprint, Lock, LogOut, Menu, Moon, Ref
 import { BrandMark } from "@/components/BrandMark";
 import { VirtualKeysInfoTooltip } from "@/components/VirtualKeysInfoTooltip";
 import { PasskeysDialog } from "@/components/PasskeysDialog";
+import { UpdatesDialog } from "@/components/UpdatesDialog";
 import { CommandPalette } from "@/components/CommandPalette";
 import { RoleBadge } from "@/components/ui/badge";
 import { Button, buttonClass } from "@/components/ui/button";
@@ -19,7 +20,7 @@ import type { User } from "@/types";
 import { api, ApiError, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { navGroups, navItems } from "@/lib/navigation";
-import { useChangePasswordMutation, useSystemInfo } from "@/lib/queries";
+import { useChangePasswordMutation, useCheckUpdatesMutation, useSystemInfo, useUpdateStatus } from "@/lib/queries";
 import { cn, readLocal, writeLocal } from "@/lib/utils";
 
 const SIDEBAR_KEY = "bf_sidebar";
@@ -130,11 +131,15 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [passkeysOpen, setPasskeysOpen] = useState(false);
+  const [updatesOpen, setUpdatesOpen] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const main = useRef<HTMLElement>(null);
+  const updateCheckAttempted = useRef(false);
   const admin = isGlobalAdmin();
   const systemInfo = useSystemInfo(admin);
+  const updates = useUpdateStatus(admin);
+  const checkUpdates = useCheckUpdatesMutation();
   const email = user?.email ?? "";
   const page = navItems.find((item) => item.to === pathname);
 
@@ -142,6 +147,21 @@ export function AppShell({ children }: { children: ReactNode }) {
     document.title = `${page?.tab ?? page?.label ?? "Not found"} · Bloodfrost`;
     main.current?.scrollTo(0, 0);
   }, [page, pathname]);
+
+  useEffect(() => {
+    const status = updates.data;
+    if (
+      !admin ||
+      updateCheckAttempted.current ||
+      !status?.enabled ||
+      status.disabled_by_env ||
+      Math.floor(Date.now() / 1000) - status.last_checked_at < 86400
+    ) {
+      return;
+    }
+    updateCheckAttempted.current = true;
+    checkUpdates.mutate({ auto: true }, { onError: () => undefined });
+  }, [admin, updates.data, checkUpdates.mutate]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -210,10 +230,33 @@ export function AppShell({ children }: { children: ReactNode }) {
         <Navigation admin={admin} rail={rail} />
         <div className="border-t border-border p-2">
           {systemInfo.data ? (
-            <Tooltip
-              text={`Build ${systemInfo.data.display} · ${systemInfo.data.channel} · ${systemInfo.data.commit}`}
-              side="right"
-            >
+            admin ? (
+              <Tooltip
+                text={`Build ${systemInfo.data.display} · ${systemInfo.data.channel} · ${systemInfo.data.commit}`}
+                side="right"
+              >
+                <button
+                  type="button"
+                  data-testid="build-info"
+                  onClick={() => setUpdatesOpen(true)}
+                  aria-label={`Open update settings for ${systemInfo.data.display}${updates.data?.update_available ? ", update available" : ""}`}
+                  className={cn(
+                    "mb-1.5 flex w-full items-center rounded text-left text-meta text-muted hover:bg-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-frost",
+                    rail ? "justify-center px-1" : "gap-1.5 px-2",
+                  )}
+                >
+                  <span className={cn("truncate font-mono", rail ? "text-[10px]" : "select-all")}>
+                    {rail ? systemInfo.data.short_commit : systemInfo.data.display}
+                  </span>
+                  {updates.data?.update_available ? (
+                    <>
+                      <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-frost" />
+                      {rail ? <span className="sr-only">Update available</span> : <span className="shrink-0 text-frost">Update</span>}
+                    </>
+                  ) : null}
+                </button>
+              </Tooltip>
+            ) : (
               <div
                 data-testid="build-info"
                 className={cn(
@@ -225,7 +268,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                   {rail ? systemInfo.data.short_commit : systemInfo.data.display}
                 </span>
               </div>
-            </Tooltip>
+            )
           ) : null}
           <Tooltip text="Expand sidebar" side="right" disabled={!rail}>
             <button
@@ -254,9 +297,30 @@ export function AppShell({ children }: { children: ReactNode }) {
             </div>
             <Navigation admin={admin} onNavigate={() => setMobileOpen(false)} />
             {systemInfo.data ? (
-              <div className="border-t border-border px-4 py-2.5 font-mono text-meta text-muted">
-                {systemInfo.data.display}
-              </div>
+              admin ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileOpen(false);
+                    setUpdatesOpen(true);
+                  }}
+                  className="w-full border-t border-border px-4 py-2.5 text-left font-mono text-meta text-muted hover:bg-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-frost"
+                >
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="truncate">{systemInfo.data.display}</span>
+                    {updates.data?.update_available ? (
+                      <span className="flex shrink-0 items-center gap-1 text-frost">
+                        <span aria-hidden="true" className="size-1.5 rounded-full bg-frost" />
+                        Update
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              ) : (
+                <div className="border-t border-border px-4 py-2.5 font-mono text-meta text-muted">
+                  {systemInfo.data.display}
+                </div>
+              )
             ) : null}
           </Dialog.Popup>
         </Dialog.Portal>
@@ -325,6 +389,9 @@ export function AppShell({ children }: { children: ReactNode }) {
               </div>
             }
             actions={[
+              ...(admin ? [
+                { label: "Updates", icon: <RefreshCw aria-hidden="true" />, onSelect: () => setUpdatesOpen(true) },
+              ] : []),
               ...(user?.impersonating ? [] : [
                 { label: "Passkeys", icon: <Fingerprint aria-hidden="true" />, onSelect: () => setPasskeysOpen(true) },
                 { label: "Change password", icon: <Lock aria-hidden="true" />, onSelect: () => setPasswordOpen(true) },
@@ -348,6 +415,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
       {passkeysOpen && <PasskeysDialog onOpenChange={setPasskeysOpen} />}
+      {admin && updatesOpen ? <UpdatesDialog open onOpenChange={setUpdatesOpen} systemInfo={systemInfo.data} /> : null}
       <ChangePasswordDialog open={passwordOpen} onOpenChange={setPasswordOpen} />
     </div>
   );

@@ -26,6 +26,7 @@ import type {
   Team,
   TeamMember,
   TimeSeries,
+  UpdateStatus,
   User,
   UserRole,
   VirtualKey,
@@ -45,6 +46,7 @@ export const queryKeys = {
   providers: ["providers"] as const,
   health: ["health"] as const,
   systemInfo: ["system", "info"] as const,
+  updates: ["system", "updates"] as const,
 };
 
 function queryString(params: Record<string, string | number | undefined>): string {
@@ -252,6 +254,45 @@ export function useSystemInfo(enabled = true) {
     enabled,
     staleTime: 60_000,
     retry: false,
+  });
+}
+
+export function useUpdateStatus(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.updates,
+    queryFn: ({ signal }) => api<UpdateStatus>("/api/system/updates", { signal }),
+    enabled,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+export function useUpdateSettingsMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    onMutate: captureSession,
+    mutationFn: (enabled: boolean) =>
+      api<UpdateStatus>("/api/system/updates", { method: "PATCH", body: { enabled } }),
+    onSuccess: (status, _enabled, context) => {
+      if (!isCurrentSession(context)) return;
+      qc.setQueryData(queryKeys.updates, status);
+    },
+  });
+}
+
+export function useCheckUpdatesMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    onMutate: captureSession,
+    mutationFn: (opts?: { auto?: boolean }) =>
+      api<UpdateStatus>("/api/system/updates/check", {
+        method: "POST",
+        body: opts?.auto ? { auto: true } : {},
+      }),
+    onSuccess: (status, _variables, context) => {
+      if (!isCurrentSession(context)) return;
+      qc.setQueryData(queryKeys.updates, status);
+    },
   });
 }
 

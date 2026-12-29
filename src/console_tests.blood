@@ -293,7 +293,7 @@ test "console MCP grants intersect key and team policies before charging" {
 }
 
 test "console reserves management paths with queries and checks config targets" {
-    for path in ["/api/providers/health", "/api/playground/chat", "/api/system/info", "/api/virtual-keys/42", "/api/governance/logs/9", "/api/governance/timeseries?window=1h", "/mcp"] {
+    for path in ["/api/providers/health", "/api/playground/chat", "/api/system/info", "/api/system/updates", "/api/system/updates/check", "/api/virtual-keys/42", "/api/governance/logs/9", "/api/governance/timeseries?window=1h", "/mcp"] {
         assert is_reserved_oss_route(path)
     }
     let cfg = FileGatewayConfig {

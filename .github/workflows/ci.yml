@@ -55,8 +55,14 @@ jobs:
 
       - name: Check Python tools and scripts compile and pass tests
         run: |
-          python3 -m py_compile scripts/integration_test.py scripts/stamp_build_info.py tools/extract_bifrost.py tools/test_extract_bifrost.py tools/test_stamp_build_info.py
+          python3 -m py_compile scripts/integration_test.py scripts/stamp_build_info.py scripts/collect_github_metrics.py scripts/test_collect_github_metrics.py tools/extract_bifrost.py tools/test_extract_bifrost.py tools/test_stamp_build_info.py
           python3 -m unittest discover -s tools -p "test_*.py" -v
+          python3 -m unittest -v scripts/test_collect_github_metrics.py
+
+      - name: Typecheck and test website API (TypeScript / Bun)
+        run: |
+          ./web/node_modules/.bin/tsc -p scripts/tsconfig.website-api.json --noEmit
+          bun test ./scripts/test_website_api.ts
 
       - name: Check admin_ui self-containment and security invariants
         run: |

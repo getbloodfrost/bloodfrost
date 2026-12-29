@@ -418,7 +418,7 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {"$ref": "#/components/schemas/Credentials"}
+              "schema": {"$ref": "#/components/schemas/BootstrapRequest"}
             }
           }
         },
@@ -1029,6 +1029,72 @@
           },
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
+    "/api/system/updates": {
+      "get": {
+        "tags": ["Management"],
+        "summary": "Get opt-in release update check status as a global administrator",
+        "operationId": "getSystemUpdates",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "responses": {
+          "200": {
+            "description": "Current update check preference and cached latest release metadata",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateStatus"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      },
+      "patch": {
+        "tags": ["Management"],
+        "summary": "Enable or disable opt-in daily release update checks as a global administrator",
+        "operationId": "patchSystemUpdates",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateSettingsPatch"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Updated release update check status",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateStatus"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"$ref": "#/components/responses/Conflict"}
+        }
+      }
+    },
+    "/api/system/updates/check": {
+      "post": {
+        "tags": ["Management"],
+        "summary": "Run a one-shot release update check as a global administrator",
+        "operationId": "checkSystemUpdates",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "auto": {"type": "boolean", "default": false}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Refreshed update check status",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateStatus"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"$ref": "#/components/responses/Conflict"}
         }
       }
     },
@@ -1846,6 +1912,55 @@
           "short_commit": {"type": "string"},
           "channel": {"type": "string"},
           "display": {"type": "string"}
+        }
+      },
+      "BootstrapRequest": {
+        "type": "object",
+        "required": ["email", "password"],
+        "properties": {
+          "email": {"type": "string", "format": "email"},
+          "password": {"type": "string", "minLength": 8, "maxLength": 128},
+          "check_updates": {"type": "boolean", "default": false}
+        }
+      },
+      "UpdateSettingsPatch": {
+        "type": "object",
+        "required": ["enabled"],
+        "properties": {
+          "enabled": {"type": "boolean"}
+        }
+      },
+      "UpdateStatus": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "enabled_by_config",
+          "disabled_by_env",
+          "is_dev_build",
+          "current_version",
+          "current_channel",
+          "last_checked_at",
+          "latest_tag",
+          "latest_version",
+          "latest_channel",
+          "latest_published_at",
+          "update_available",
+          "last_error"
+        ],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "enabled_by_config": {"type": "boolean"},
+          "disabled_by_env": {"type": "boolean"},
+          "is_dev_build": {"type": "boolean"},
+          "current_version": {"type": "string"},
+          "current_channel": {"type": "string"},
+          "last_checked_at": {"type": "integer", "minimum": 0},
+          "latest_tag": {"type": "string"},
+          "latest_version": {"type": "string"},
+          "latest_channel": {"type": "string"},
+          "latest_published_at": {"type": "string"},
+          "update_available": {"type": "boolean"},
+          "last_error": {"type": "string"}
         }
       },
       "JsonRpcRequest": {

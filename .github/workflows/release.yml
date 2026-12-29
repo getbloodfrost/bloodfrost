@@ -173,31 +173,10 @@ jobs:
                   "Re-run with force=true to overwrite."
               )
 
-          # Check if we can promote verified binaries from an earlier channel of the exact same commit
+          # Always build and stamp fresh binaries for every channel so compiled
+          # BUILD_VERSION, BUILD_CHANNEL, and BUILD_TARGET match the published tag.
           mode = "build"
           promote_from_tag = ""
-          required_targets = ("linux-x86_64", "linux-arm64", "macos-arm64")
-          if event == "workflow_dispatch" and not skip_promote and channel in {"beta", "stable"}:
-              commit_count = git("rev-list", "--count", commit).stdout.strip()
-              candidates = (
-                  [f"v{base_ver}-alpha.{commit_count}"]
-                  if channel == "beta"
-                  else [f"v{base_ver}-beta.{commit_count}", f"v{base_ver}-alpha.{commit_count}"]
-              )
-              for cand in candidates:
-                  rel = gh_json(f"repos/{repo}/releases/tags/{cand}")
-                  if not rel:
-                      continue
-                  tag_rev = git("rev-parse", f"refs/tags/{cand}^{{commit}}", check=False)
-                  if tag_rev.returncode != 0 or tag_rev.stdout.strip().lower() != commit:
-                      continue
-                  asset_names = {a["name"] for a in rel.get("assets", [])}
-                  cand_ver = cand.removeprefix("v")
-                  expected = {f"bloodfrost-{cand_ver}-{t}.tar.gz" for t in required_targets} | {"SHA256SUMS.txt"}
-                  if expected.issubset(asset_names):
-                      mode = "promote"
-                      promote_from_tag = cand
-                      break
 
           short_sha = commit[:7]
           title = f"Bloodfrost {tag}"
@@ -264,11 +243,13 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
           COMMIT_SHA: ${{ needs.plan.outputs.commit }}
           CHANNEL: ${{ needs.plan.outputs.channel }}
+          TARGET: ${{ matrix.target }}
         run: |
           python3 scripts/stamp_build_info.py \
             --version "$VERSION" \
             --commit "$COMMIT_SHA" \
-            --channel "$CHANNEL"
+            --channel "$CHANNEL" \
+            --target "$TARGET"
 
       - name: Setup Blood 0.0.26
         uses: ./.github/actions/setup-blood

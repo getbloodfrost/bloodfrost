@@ -4,6 +4,7 @@ namespace mini_proxy
 pub struct CredentialsRequest {
     pub email: str,
     pub password: str,
+    pub check_updates: bool = false,
 }
 
 @derive(std.Json)
@@ -674,7 +675,7 @@ priv fn auth_status(dir: str, allow_signup: bool, headers: str) -> str
     json_response("200 OK", body)
 }
 
-priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str) -> str
+priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str, updates_disabled_by_env: bool) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     if !bootstrap_token_allowed(headers, expected) {
         return json_error("403 Forbidden", "bootstrap_token_required", "a valid X-Bootstrap-Token header is required")
@@ -709,6 +710,9 @@ priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str
             prune_expired_sessions(mut state, now_secs)
             state.sessions.push(make_session(id, token.clone(), now_secs + 86400u64))
             state.users.push(user)
+            if request.check_updates && !updates_disabled_by_env {
+                state.update_settings.enabled = true
+            }
             add_audit(mut state, AuditDetails {
                 actor: request.email.clone(),
                 action: "user.create",
@@ -1828,6 +1832,7 @@ pub struct ManagementRequest {
     pub default_signup_team_ids: Vec<u64> = [],
     pub default_signup_team: str = "",
     pub bootstrap_token: str = "",
+    pub updates_disabled_by_env: bool = false,
 }
 
 pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
@@ -1841,6 +1846,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
         default_signup_team_ids,
         default_signup_team,
         bootstrap_token,
+        updates_disabled_by_env,
     } = request
     let .Some((method, raw_path)) = request_method_and_path(request_line) else { return .None }
     if !csrf_allowed(method, header_block) { return .Some(csrf_rejected()) }
@@ -1881,7 +1887,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
                 .Some(json_error("404 Not Found", "not_found", "invitation not found"))
             }
         } else if method == "POST" && path == "/api/auth/bootstrap" {
-            .Some(bootstrap(dir, body, secure, header_block, bootstrap_token)?)
+            .Some(bootstrap(dir, body, secure, header_block, bootstrap_token, updates_disabled_by_env)?)
         } else if method == "POST" && path == "/api/auth/login" {
             .Some(login(dir, body, secure)?)
         } else if method == "POST" && path == "/api/auth/logout" {
@@ -3006,13 +3012,13 @@ test "bootstrap token comparison rejects missing and duplicate headers" {
 test "bootstrap rejects short and overlong passwords" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("mini_proxy_password_policy", { dir =>
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"short\"}", false, "", "")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"short\"}", false, "", "", false)?.starts_with("HTTP/1.1 400 Bad Request")
             let long_password = ""
             for _ in 0..129u64 { long_password.push("a") }
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"$long_password\"}", false, "", "")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"$long_password\"}", false, "", "", false)?.starts_with("HTTP/1.1 400 Bad Request")
             assert load_state(dir)?.users.is_empty()
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"12345678\"}", false, "", "")?.starts_with("HTTP/1.1 201 Created")
-            assert bootstrap(dir, "{\"email\":\"duplicate@example.test\",\"password\":\"short\"}", false, "", "")?.starts_with("HTTP/1.1 409 Conflict")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"12345678\"}", false, "", "", false)?.starts_with("HTTP/1.1 201 Created")
+            assert bootstrap(dir, "{\"email\":\"duplicate@example.test\",\"password\":\"short\"}", false, "", "", false)?.starts_with("HTTP/1.1 409 Conflict")
         })?
     }
 }
