@@ -1,4 +1,6 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "bunVersion": "1.4.x",
   "redirects": [
     {
       "source": "/:path*",
@@ -50,6 +52,20 @@
       "source": "/agb/",
       "destination": "/de/agb/",
       "statusCode": 301
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/install.sh",
+      "destination": "/api/install"
+    },
+    {
+      "source": "/dl/:arch",
+      "destination": "/api/dl?arch=:arch"
+    },
+    {
+      "source": "/dl/:tag/:arch",
+      "destination": "/api/dl?tag=:tag&arch=:arch"
     }
   ]
 }
