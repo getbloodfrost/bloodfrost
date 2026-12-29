@@ -259,6 +259,17 @@ jobs:
           bun --cwd web run build
           git diff --exit-code -- src/admin_ui.blood
 
+      - name: Stamp release build metadata
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT_SHA: ${{ needs.plan.outputs.commit }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+        run: |
+          python3 scripts/stamp_build_info.py \
+            --version "$VERSION" \
+            --commit "$COMMIT_SHA" \
+            --channel "$CHANNEL"
+
       - name: Setup Blood 0.0.26
         uses: ./.github/actions/setup-blood
         with:
@@ -299,11 +310,21 @@ jobs:
 
       - name: Compile portable release binary
         working-directory: src
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
         run: |
           set -euo pipefail
           blood build --release -o "${RUNNER_TEMP}/bloodfrost"
           chmod 0755 "${RUNNER_TEMP}/bloodfrost"
           ls -lh "${RUNNER_TEMP}/bloodfrost"
+          got="$("${RUNNER_TEMP}/bloodfrost" --version)"
+          expected="bloodfrost ${VERSION} (${SHORT_SHA})"
+          echo "version: ${got}"
+          if [[ "${got}" != "${expected}" ]]; then
+            echo "::error::Expected --version '${expected}', got '${got}'"
+            exit 1
+          fi
 
       - name: Run integration suite against compiled binary
         run: python3 scripts/integration_test.py --binary "${RUNNER_TEMP}/bloodfrost"
@@ -471,4 +492,156 @@ jobs:
             echo '```text'
             cat dist/SHA256SUMS.txt
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-image:
+    name: Publish GHCR Multi-Arch Image (${{ needs.plan.outputs.channel }})
+    needs: [plan, publish]
+    if: needs.plan.result == 'success' && needs.publish.result == 'success'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Stage verified Linux binaries for multi-arch image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf release_dl docker-context
+          mkdir -p release_dl docker-context/linux/amd64 docker-context/linux/arm64
+
+          gh release download "$RELEASE_TAG" \
+            --pattern "bloodfrost-${VERSION}-linux-x86_64.tar.gz" \
+            --pattern "bloodfrost-${VERSION}-linux-arm64.tar.gz" \
+            --pattern "SHA256SUMS.txt" \
+            --dir release_dl
+
+          (
+            cd release_dl
+            grep -E "bloodfrost-${VERSION}-linux-(x86_64|arm64)\.tar\.gz$" SHA256SUMS.txt | sha256sum -c -
+          )
+
+          tar -xzf "release_dl/bloodfrost-${VERSION}-linux-x86_64.tar.gz" -C release_dl
+          tar -xzf "release_dl/bloodfrost-${VERSION}-linux-arm64.tar.gz" -C release_dl
+          install -m 0755 "release_dl/bloodfrost-${VERSION}-linux-x86_64/bloodfrost" docker-context/linux/amd64/bloodfrost
+          install -m 0755 "release_dl/bloodfrost-${VERSION}-linux-arm64/bloodfrost" docker-context/linux/arm64/bloodfrost
+          ls -lh docker-context/linux/amd64/bloodfrost docker-context/linux/arm64/bloodfrost
+
+      - name: Compute GHCR image tags
+        id: meta
+        env:
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          image = f"ghcr.io/{os.environ['REPO'].lower()}"
+          version = os.environ["VERSION"]
+          release_tag = os.environ["RELEASE_TAG"]
+          short_sha = os.environ["SHORT_SHA"]
+          channel = os.environ["CHANNEL"]
+
+          tags = [
+              f"{image}:{release_tag}",
+              f"{image}:{version}",
+              f"{image}:sha-{short_sha}",
+          ]
+          if channel in {"alpha", "beta"}:
+              tags.append(f"{image}:{channel}")
+          elif channel == "stable":
+              tags.append(f"{image}:latest")
+              m = re.match(r"^([0-9]+)\.([0-9]+)\.[0-9]+$", version)
+              if m:
+                  major, minor = int(m.group(1)), int(m.group(2))
+                  tags.append(f"{image}:v{major}.{minor}")
+                  if major >= 1:
+                      tags.append(f"{image}:v{major}")
+
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"image={image}\n")
+              fh.write("tags<<EOF\n")
+              for tag in tags:
+                  fh.write(f"{tag}\n")
+              fh.write("EOF\n")
+          print("Image:", image)
+          for tag in tags:
+              print(" -", tag)
+          PY
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Smoke-test linux/amd64 image before push
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT_SHA: ${{ needs.plan.outputs.commit }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --file Dockerfile \
+            --build-arg "VERSION=${VERSION}" \
+            --build-arg "COMMIT=${COMMIT_SHA}" \
+            --tag bloodfrost:smoke \
+            --load \
+            docker-context
+
+          got="$(docker run --rm bloodfrost:smoke --version)"
+          echo "container --version: ${got}"
+          if [[ "${got}" != *"(${SHORT_SHA})"* ]]; then
+            echo "::error::Container --version '${got}' does not include commit '${SHORT_SHA}'"
+            exit 1
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch GHCR image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-context
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ needs.plan.outputs.version }}
+            COMMIT=${{ needs.plan.outputs.commit }}
+
+      - name: Summarize GHCR image publish
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "## Bloodfrost Container Image Published"
+            echo ""
+            echo "- **Registry:** \`${IMAGE}\`"
+            echo "- **Platforms:** \`linux/amd64\`, \`linux/arm64\`"
+            echo "- **Digest:** \`${DIGEST}\`"
+            echo ""
+            echo "### Tags"
+            while IFS= read -r tag; do
+              [[ -n "$tag" ]] && echo "- \`${tag}\`"
+            done <<< "$TAGS"
           } >> "$GITHUB_STEP_SUMMARY"

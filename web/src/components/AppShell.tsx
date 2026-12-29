@@ -19,7 +19,7 @@ import type { User } from "@/types";
 import { api, ApiError, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { navGroups, navItems } from "@/lib/navigation";
-import { useChangePasswordMutation } from "@/lib/queries";
+import { useChangePasswordMutation, useSystemInfo } from "@/lib/queries";
 import { cn, readLocal, writeLocal } from "@/lib/utils";
 
 const SIDEBAR_KEY = "bf_sidebar";
@@ -134,6 +134,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [refreshing, setRefreshing] = useState(false);
   const main = useRef<HTMLElement>(null);
   const admin = isGlobalAdmin();
+  const systemInfo = useSystemInfo(admin);
   const email = user?.email ?? "";
   const page = navItems.find((item) => item.to === pathname);
 
@@ -208,6 +209,24 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
         <Navigation admin={admin} rail={rail} />
         <div className="border-t border-border p-2">
+          {systemInfo.data ? (
+            <Tooltip
+              text={`Build ${systemInfo.data.display} · ${systemInfo.data.channel} · ${systemInfo.data.commit}`}
+              side="right"
+            >
+              <div
+                data-testid="build-info"
+                className={cn(
+                  "mb-1.5 flex items-center text-meta text-muted",
+                  rail ? "justify-center px-1" : "px-2",
+                )}
+              >
+                <span className={cn("truncate font-mono", rail ? "text-[10px]" : "select-all")}>
+                  {rail ? systemInfo.data.short_commit : systemInfo.data.display}
+                </span>
+              </div>
+            </Tooltip>
+          ) : null}
           <Tooltip text="Expand sidebar" side="right" disabled={!rail}>
             <button
               type="button"
@@ -234,6 +253,11 @@ export function AppShell({ children }: { children: ReactNode }) {
               </Dialog.Close>
             </div>
             <Navigation admin={admin} onNavigate={() => setMobileOpen(false)} />
+            {systemInfo.data ? (
+              <div className="border-t border-border px-4 py-2.5 font-mono text-meta text-muted">
+                {systemInfo.data.display}
+              </div>
+            ) : null}
           </Dialog.Popup>
         </Dialog.Portal>
       </Dialog.Root>

@@ -55,7 +55,7 @@ jobs:
 
       - name: Check Python tools and scripts compile and pass tests
         run: |
-          python3 -m py_compile scripts/integration_test.py tools/extract_bifrost.py tools/test_extract_bifrost.py
+          python3 -m py_compile scripts/integration_test.py scripts/stamp_build_info.py tools/extract_bifrost.py tools/test_extract_bifrost.py tools/test_stamp_build_info.py
           python3 -m unittest discover -s tools -p "test_*.py" -v
 
       - name: Check admin_ui self-containment and security invariants

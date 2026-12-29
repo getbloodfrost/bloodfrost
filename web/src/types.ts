@@ -245,3 +245,11 @@ export interface ModelItem {
   id: string;
   object: string;
 }
+
+export interface SystemInfo {
+  version: string;
+  commit: string;
+  short_commit: string;
+  channel: string;
+  display: string;
+}

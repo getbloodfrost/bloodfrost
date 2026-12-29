@@ -1016,6 +1016,22 @@
         }
       }
     },
+    "/api/system/info": {
+      "get": {
+        "tags": ["Management"],
+        "summary": "Get running gateway build metadata as a global administrator",
+        "operationId": "getSystemInfo",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "responses": {
+          "200": {
+            "description": "Compiled version, commit SHA, and release channel",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SystemInfo"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
     "/api/playground/chat": {
       "post": {
         "tags": ["Console"],
@@ -1819,6 +1835,17 @@
           "summary": {"$ref": "#/components/schemas/UsageSummary"},
           "by_model": {"type": "array", "items": {"$ref": "#/components/schemas/ModelUsage"}},
           "buckets": {"type": "array", "items": {"$ref": "#/components/schemas/UsageBucket"}}
+        }
+      },
+      "SystemInfo": {
+        "type": "object",
+        "required": ["version", "commit", "short_commit", "channel", "display"],
+        "properties": {
+          "version": {"type": "string"},
+          "commit": {"type": "string"},
+          "short_commit": {"type": "string"},
+          "channel": {"type": "string"},
+          "display": {"type": "string"}
         }
       },
       "JsonRpcRequest": {

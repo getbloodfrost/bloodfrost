@@ -944,6 +944,18 @@ priv fn create_user(dir: str, header_block: str, body: str) -> str
     })?
 }
 
+priv fn system_info(dir: str, header_block: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = session_credential(header_block)
+    if principal(state, token) is .Some(actor) {
+        if !is_admin(actor.role) { return forbidden() }
+        json_response("200 OK", system_info_json(current_build_metadata()))
+    } else {
+        unauthorized()
+    }
+}
+
 priv fn list_users(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = load_state(dir)?
@@ -1936,6 +1948,8 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             } else {
                 .Some(json_error("404 Not Found", "not_found", "key not found"))
             }
+        } else if method == "GET" && path == "/api/system/info" {
+            .Some(system_info(dir, header_block)?)
         } else if method == "GET" && path == "/api/governance/usage" {
             .Some(list_usage(dir, header_block)?)
         } else if method == "GET" && path.starts_with("/api/governance/") {
