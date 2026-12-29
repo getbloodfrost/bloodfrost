@@ -36,6 +36,7 @@
     <a class="brand" href="/"><picture><source srcset="/assets/bloodfrost-logo-dark.svg" media="(prefers-color-scheme: dark)"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></picture></a>
     <nav aria-label="Main">
       <a href="/#features">Features</a>
+      <a href="/download/">Download</a>
       <a href="/docs/" aria-current="location">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="/#editions">Editions</a>
@@ -100,9 +101,9 @@
   ]
 }</code></pre>
       </div>
-      <p>Check the file if you built from current source. Skip this check on <code>v0.1.0-alpha.19</code>, which predates the validation flag.</p>
+      <p>Validate the file before starting the gateway:</p>
       <div class="sample">
-        <div class="sample-bar">Source build only</div>
+        <div class="sample-bar">Validate configuration</div>
         <pre class="code-card"><code>./bloodfrost --validate-config gateway.json</code></pre>
       </div>
       <div class="sample">
@@ -122,12 +123,14 @@
           <tr><th scope="row"><code>--state DIR</code></th><td>Enable persistence and access controls. Overrides <code>state_dir</code>.</td></tr>
           <tr><th scope="row"><code>--config FILE</code></th><td>Load upstreams, model routes and optional services from JSON.</td></tr>
           <tr><th scope="row"><code>--zero-log</code></th><td>Force metadata-only request logging even if <code>zero_log</code> is false.</td></tr>
-          <tr><th scope="row"><code>--validate-config FILE</code></th><td>Check JSON decoding, listener, provider kinds, upstream endpoints and MCP names and addresses. Print a summary and exit. This does not test credentials, reachability or route references.</td></tr>
+          <tr><th scope="row"><code>--max-logs COUNT</code></th><td>Override the retained request log window (default <code>5000</code> records).</td></tr>
+          <tr><th scope="row"><code>--validate-config FILE</code></th><td>Check JSON decoding, listener, provider kinds, upstream endpoints, route upstream references, and MCP names and addresses. Print a summary and exit. This does not test credentials or upstream reachability.</td></tr>
+          <tr><th scope="row"><code>healthcheck [ADDR]</code></th><td>Probe <code>GET /health</code> on a local listener (default <code>127.0.0.1:8081</code>) and exit <code>0</code> on HTTP 200 with JSON <code>{"status":"ok"}</code>. Used by the Docker image healthcheck.</td></tr>
           <tr><th scope="row"><code>-h, --help</code></th><td>Print usage and exit.</td></tr>
-          <tr><th scope="row"><code>-V, --version</code></th><td>Print the binary version and exit.</td></tr>
+          <tr><th scope="row"><code>-V, --version</code></th><td>Print the binary version and build metadata and exit.</td></tr>
         </tbody>
       </table>
-      <p class="note">The last three options require a <a href="/docs/#build">current source build</a>. Run each on its own. For <code>import-bifrost</code> options, see the <a href="/migrate/bifrost/">migration guide</a>.</p>
+      <p class="note">Run <code>--validate-config</code>, <code>healthcheck</code>, <code>--help</code> and <code>--version</code> on their own. For <code>import-bifrost</code> options, see the <a href="/migrate/bifrost/">migration guide</a>.</p>
 
       <h2 id="fields">JSON fields</h2>
       <table class="reference">
@@ -194,12 +197,12 @@
         <li>Send <code>Cache-Control: no-store</code> or <code>X-Bloodfrost-Cache: bypass</code> to skip lookup and storage. The latter also accepts <code>disable</code>, <code>off</code>, <code>false</code> and <code>0</code>.</li>
         <li>The response header <code>X-Bloodfrost-Cache</code> reports <code>HIT</code> or <code>MISS</code>. Only non-SSE HTTP 200 bodies up to 1 MiB enter the cache. Entries expire after the TTL, with least-recently-used eviction at capacity.</li>
       </ul>
-      <p class="note">The cache key combines the path, public model and canonical JSON body. It has no team or key identifier. Leave caching disabled when teams require separate response storage.</p>
+      <p class="note">The cache key combines the path, public model, resolved target fingerprint, canonical JSON body, and (in stateful mode) the team ID and virtual key ID, isolating cached entries per team and virtual key.</p>
 
       <h2 id="mcp">MCP isolation</h2>
       <p>Each <code>mcp_servers</code> entry needs a <code>name</code> and a plain HTTP <code>addr</code> in host:port form. The <code>path</code> defaults to <code>/mcp</code>. A missing or empty <code>prefix</code> uses the server name. Give servers distinct prefixes.</p>
       <p>For example, <code>tools/list</code> exposes <code>search</code> from the catalog as <code>docs__search</code>. Send that name to <code>tools/call</code>. The gateway removes the prefix before forwarding.</p>
-      <p>With state enabled, <code>allowed_teams</code> accepts team names or decimal IDs as strings. An empty list adds no server restriction. If the team has any <code>mcp:</code> grants in its model allowlist, it also needs <code>mcp:catalog</code>, <code>mcp:docs</code> or <code>mcp:*</code> in this example. Stateless mode skips team checks.</p>
+      <p>With state enabled, <code>allowed_teams</code> accepts team names, <code>name:&lt;team&gt;</code>, <code>id:&lt;num&gt;</code>, or a bare numeric team ID (a bare number matches only a team ID). An empty list adds no server restriction. If the team has any <code>mcp:</code> grants in its model allowlist — or if the virtual key defines a nonempty per-key model allowlist — it must also allow <code>mcp:catalog</code>, <code>mcp:docs</code> or <code>mcp:*</code> in this example. Stateless mode skips team checks.</p>
       <nav class="pager" aria-label="Continue reading">
         <a href="/docs/" rel="prev"><small>← Previous</small>Getting started</a>
         <a href="/docs/api/" rel="next"><small>Next →</small>API &amp; metrics</a>
@@ -209,6 +212,7 @@
   <footer>
     <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
     <div>
+      <a href="/download/">Download</a>
       <a href="/docs/">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>

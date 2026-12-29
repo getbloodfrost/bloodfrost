@@ -36,6 +36,7 @@
     <a class="brand" href="/"><picture><source srcset="/assets/bloodfrost-logo-dark.svg" media="(prefers-color-scheme: dark)"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></picture></a>
     <nav aria-label="Main">
       <a href="/#features">Features</a>
+      <a href="/download/">Download</a>
       <a href="/docs/" aria-current="location">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="/#editions">Editions</a>
@@ -84,7 +85,7 @@
       <h2 id="state">State &amp; identity</h2>
       <p>Set <code>--state DIR</code> or <code>state_dir</code> to enable the single-node store. Bloodfrost coordinates readers and writers through shared and exclusive file locks. Atomic updates to <code>state.json</code> use <code>fsync</code> for durability. Restrict access to this directory and its backups. The core requires neither Postgres nor Redis.</p>
       <p>Local accounts use salted Argon2id password hashes and constant-time secret verification. Sessions expire after 24 hours. Virtual keys use a separate hashed secret and can be rotated or revoked independently of account passwords.</p>
-      <p>Administrators manage users, memberships and team model lists. Members can manage keys and inspect usage and request logs for their own teams. Only administrators can read audit logs. Omitting state removes these access controls.</p>
+      <p>Global administrators manage users, memberships, team model lists and audit logs. Team administrators can manage keys and inspect usage and request logs across their teams. Ordinary members see and manage only their own keys, usage and request logs within their current teams. Omitting state removes these access controls.</p>
 
       <h2 id="privacy">What zero-log retains</h2>
       <p>Use <code>--zero-log</code> or set <code>"zero_log": true</code> for metadata-only request logging. Prompts and completions stay out of request logs. IDs, model name, timestamp, status and token counts remain available. Bloodfrost retains 5,000 requests by default. Change the window with <code>--max-logs</code>. Back up <code>request_logs.jsonl</code> alongside <code>state.json</code>.</p>
@@ -114,6 +115,7 @@
   <footer>
     <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
     <div>
+      <a href="/download/">Download</a>
       <a href="/docs/">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>

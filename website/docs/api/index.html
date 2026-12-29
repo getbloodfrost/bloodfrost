@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>API &amp; metrics reference · Bloodfrost</title>
-  <meta name="description" content="HTTP methods, authentication and payloads for all 25 Bloodfrost paths, plus the seven Prometheus metrics exposed at /metrics.">
+  <meta name="description" content="HTTP methods, authentication and payloads for Bloodfrost gateway, passkey, governance and console APIs, plus the seven Prometheus metrics exposed at /metrics.">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="canonical" href="https://www.bloodfrost.ai/docs/api/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Bloodfrost">
   <meta property="og:title" content="API &amp; metrics reference · Bloodfrost">
-  <meta property="og:description" content="HTTP methods, authentication and payloads for all 25 Bloodfrost paths, plus the seven Prometheus metrics exposed at /metrics.">
+  <meta property="og:description" content="HTTP methods, authentication and payloads for Bloodfrost gateway, passkey, governance and console APIs, plus the seven Prometheus metrics exposed at /metrics.">
   <meta property="og:url" content="https://www.bloodfrost.ai/docs/api/">
   <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
   <meta property="og:image:type" content="image/png">
@@ -24,7 +24,7 @@
   <meta property="og:video:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="API &amp; metrics reference · Bloodfrost">
-  <meta name="twitter:description" content="HTTP methods, authentication and payloads for all 25 Bloodfrost paths, plus the seven Prometheus metrics exposed at /metrics.">
+  <meta name="twitter:description" content="HTTP methods, authentication and payloads for Bloodfrost gateway, passkey, governance and console APIs, plus the seven Prometheus metrics exposed at /metrics.">
   <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
   <meta name="twitter:image:alt" content="Bloodfrost, a single-binary AI gateway. The request inspector shows a successful failover and a live latency chart.">
   <link rel="stylesheet" href="/assets/site.css">
@@ -36,6 +36,7 @@
     <a class="brand" href="/"><picture><source srcset="/assets/bloodfrost-logo-dark.svg" media="(prefers-color-scheme: dark)"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></picture></a>
     <nav aria-label="Main">
       <a href="/#features">Features</a>
+      <a href="/download/">Download</a>
       <a href="/docs/" aria-current="location">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="/#editions">Editions</a>
@@ -69,7 +70,7 @@
     <article id="main">
       <p class="eyebrow">Reference · Self-hosted gateway</p>
       <h1>Gateway API &amp; metrics</h1>
-      <p class="lead">The self-hosted Bloodfrost binary exposes 25 HTTP paths. Use a virtual key for model and tool calls, and a console session for management requests. The machine-readable OpenAPI 3.1 schema lives in <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/docs/openapi.json"><code>docs/openapi.json</code> on GitHub</a>.</p>
+      <p class="lead">The self-hosted Bloodfrost binary exposes gateway proxy, MCP, auth, passkey, governance and console endpoints. Use a virtual key for model and tool calls, and a console session for management requests. The machine-readable OpenAPI 3.1 schema lives in <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/docs/openapi.json"><code>docs/openapi.json</code> on GitHub</a>.</p>
       <p>Send JSON bodies with <code>Content-Type: application/json</code>. Replace <code>{id}</code> with the resource’s numeric ID. In stateful mode, pass the appropriate credential as <code>Authorization: Bearer &lt;token&gt;</code>. Stateless mode leaves the proxy and MCP open and omits account and governance APIs.</p>
 
       <h2 id="gateway">Gateway proxy</h2>
@@ -81,6 +82,7 @@
           <tr><th scope="row"><span class="method">POST</span> <code>/v1/messages</code></th><td>Send Anthropic messages with <code>model</code>, <code>max_tokens</code> and <code>messages</code>. Supports streaming and translation to OpenAI chat.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/v1/models</code></th><td>List configured public aliases without authentication. Also available at <code>/openai/v1/models</code> and <code>/anthropic/v1/models</code>. The list does not imply access to every model.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/providers</code></th><td>Inspect upstreams and routes without key values. Requires a console session when state is enabled. Public in stateless mode.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/providers/health</code></th><td>Probe configured upstreams on demand and return per-upstream health status. Requires an administrator session and a valid JSON probe body (for example <code>{}</code>).</td></tr>
         </tbody>
       </table>
       <p>For proxy POSTs, the gateway checks <code>x-bf-vk</code>, then bearer authorization, then <code>x-api-key</code>. Send one credential. Missing or invalid keys return <code>401</code>, blocked models <code>403</code>, unknown routes <code>404</code>, oversized requests <code>413</code> and exhausted budgets <code>429</code>.</p>
@@ -117,7 +119,7 @@
         <thead><tr><th scope="col">Method &amp; path</th><th scope="col">Behavior</th></tr></thead>
         <tbody>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/status</code></th><td>Check setup, signup, passkey availability and whether the current session is authenticated.</td></tr>
-          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/bootstrap</code></th><td>Create the first administrator with <code>email</code> and <code>password</code> before any users exist.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/bootstrap</code></th><td>Create the first administrator with <code>email</code> and <code>password</code> before any users exist. When <code>BLOODFROST_BOOTSTRAP_TOKEN</code> is set, requires a matching <code>X-Bootstrap-Token</code> header.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/login</code></th><td>Exchange <code>email</code> and <code>password</code> for a session <code>token</code> valid for 24 hours.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/logout</code></th><td>Invalidate the supplied session.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/me</code></th><td>Read the signed-in user’s details.</td></tr>
@@ -127,6 +129,8 @@
           <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/invite?token=…</code></th><td>Validate an invitation token and return invited <code>email</code>, <code>role</code>, <code>team_names</code> and <code>expires_at</code> (<code>404</code> unknown, <code>410</code> expired/used/revoked).</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/accept-invite</code></th><td>Accept an invitation with <code>token</code> and <code>password</code>, join assigned teams and return a session token immediately.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/signup</code></th><td>Register a <code>member</code> account when <code>allow_signup</code> is enabled (returns <code>403</code> by default).</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/auth/passkey/{register,login}/{options,verify}</code></th><td>WebAuthn passkey registration and passwordless login ceremonies with single-use five-minute challenges.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/auth/passkeys</code></th><td>List the current user’s registered passkeys. Use <code>PATCH</code> or <code>DELETE /api/auth/passkeys/{id}</code> to rename or remove one.</td></tr>
         </tbody>
       </table>
 
@@ -157,7 +161,8 @@
         <thead><tr><th scope="col">Method &amp; path</th><th scope="col">Behavior</th></tr></thead>
         <tbody>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/virtual-keys</code></th><td>List visible key metadata, including team ID and revocation status.</td></tr>
-          <tr><th scope="row"><span class="method">POST</span> <code>/api/virtual-keys</code></th><td>Supply <code>team_id</code> and <code>name</code>. Optional limits are <code>max_requests</code>, <code>max_tokens</code> and <code>rpm_limit</code>.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/virtual-keys</code></th><td>Supply <code>team_id</code> and <code>name</code>. Optional policy fields: <code>max_requests</code>, <code>max_tokens</code>, <code>rpm_limit</code>, <code>expires_at</code> and <code>allowed_models</code>.</td></tr>
+          <tr><th scope="row"><span class="method">PATCH</span> <code>/api/virtual-keys/{id}</code></th><td>Rename an owned key, or (as a team/global admin) update limits, expiry or model allowlist.</td></tr>
           <tr><th scope="row"><span class="method">POST</span> <code>/api/virtual-keys/{id}/rotate</code></th><td>Replace the secret immediately and return the new value.</td></tr>
           <tr><th scope="row"><span class="method">DELETE</span> <code>/api/virtual-keys/{id}</code></th><td>Revoke a key to block further requests.</td></tr>
         </tbody>
@@ -175,8 +180,9 @@
       <table class="reference">
         <thead><tr><th scope="col">Method &amp; path</th><th scope="col">Behavior</th></tr></thead>
         <tbody>
-          <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/usage</code></th><td>View request counts, token totals and limits for visible keys.</td></tr>
-          <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/logs</code></th><td>Read team-visible request metadata from the retained window of 5,000 requests by default.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/usage</code></th><td>View request counts, token totals and limits for visible keys (global admins see all keys, team admins see team-wide keys, members see only their own keys).</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/logs</code></th><td>Read visible request metadata from the retained window of 5,000 requests by default (global admins see all logs, team admins see team-wide logs, members see only their own keys’ logs). Use <code>GET /api/governance/logs/{id}</code> for a single record.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/timeseries</code></th><td>Bucketed request, token and error aggregates for console analytics charts.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/api/governance/audit-logs</code></th><td>Inspect audit events with actor, action, target and detail. Administrators only.</td></tr>
         </tbody>
       </table>
@@ -187,6 +193,8 @@
         <tbody>
           <tr><th scope="row"><span class="method">GET</span> <code>/admin</code></th><td>Serve the embedded administration console.</td></tr>
           <tr><th scope="row"><span class="method">GET</span> <code>/</code></th><td>Serve the same console at the gateway root.</td></tr>
+          <tr><th scope="row"><span class="method">POST</span> <code>/api/playground/chat</code></th><td>Run interactive streaming or non-streaming chat tests from the console using an owned virtual key; requires JSON <code>key_id</code>, <code>model</code> and <code>messages</code>.</td></tr>
+          <tr><th scope="row"><span class="method">GET</span> <code>/api/system/info</code></th><td>Return gateway build version, commit metadata and runtime info. Global administrators only.</td></tr>
         </tbody>
       </table>
 
@@ -220,6 +228,7 @@
   <footer>
     <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
     <div>
+      <a href="/download/">Download</a>
       <a href="/docs/">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>

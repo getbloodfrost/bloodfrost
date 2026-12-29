@@ -36,6 +36,7 @@
     <a class="brand" href="/"><picture><source srcset="/assets/bloodfrost-logo-dark.svg" media="(prefers-color-scheme: dark)"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></picture></a>
     <nav aria-label="Main">
       <a href="/#features">Features</a>
+      <a href="/download/">Download</a>
       <a href="/docs/">Docs</a>
       <a href="/migrate/bifrost/" aria-current="page">Migrate</a>
       <a href="/#editions">Editions</a>
@@ -126,9 +127,9 @@ python3 tools/extract_bifrost.py \
   --out-config ./gateway.json</code></pre>
       </div>
       <p>Check <code>config_written</code>. Bloodfrost writes <code>--out-config</code> only when at least one upstream imports. If the value is false, <a href="/docs/configuration/#example">create your own configuration</a> with the imported state directory. Rebuild any skipped routes and policies before sending traffic.</p>
-      <p>A current source build can check the file without starting the listener. Skip this command on <code>v0.1.0-alpha.19</code>, which predates the flag.</p>
+      <p>Validate the generated configuration before starting the listener:</p>
       <div class="sample">
-        <div class="sample-bar">Source build only</div>
+        <div class="sample-bar">Validate configuration</div>
         <pre class="code-card"><code>./bloodfrost --validate-config ./gateway.json</code></pre>
       </div>
       <p>Start on a separate loopback port so the original listener stays available. Confirm that port 8082 is free.</p>
@@ -176,6 +177,7 @@ python3 tools/extract_bifrost.py \
   <footer>
     <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
     <div>
+      <a href="/download/">Download</a>
       <a href="/docs/">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>

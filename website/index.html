@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Bloodfrost — A single-binary LLM gateway</title>
-  <meta name="description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses, route across providers and manage team budgets in one native binary.">
+  <meta name="description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 6 providers and manage team budgets in one native binary.">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="canonical" href="https://www.bloodfrost.ai/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Bloodfrost">
   <meta property="og:title" content="Bloodfrost — A single-binary LLM gateway">
-  <meta property="og:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses, route across providers and manage team budgets in one native binary.">
+  <meta property="og:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 6 providers and manage team budgets in one native binary.">
   <meta property="og:url" content="https://www.bloodfrost.ai/">
   <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
   <meta property="og:image:type" content="image/png">
@@ -24,7 +24,7 @@
   <meta property="og:video:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Bloodfrost — A single-binary LLM gateway">
-  <meta name="twitter:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses, route across providers and manage team budgets in one native binary.">
+  <meta name="twitter:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 6 providers and manage team budgets in one native binary.">
   <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
   <meta name="twitter:image:alt" content="Bloodfrost, a single-binary AI gateway. The request inspector shows a successful failover and a live latency chart.">
   <link rel="stylesheet" href="/assets/site.css">
@@ -36,6 +36,8 @@
     <a class="brand" href="/"><picture><source srcset="/assets/bloodfrost-logo-dark.svg" media="(prefers-color-scheme: dark)"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></picture></a>
     <nav aria-label="Main">
       <a href="#features">Features</a>
+      <a href="#performance">Performance</a>
+      <a href="/download/">Download</a>
       <a href="/docs/">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="#editions">Editions</a>
@@ -47,11 +49,18 @@
   </header>
   <main id="main">
     <div class="hero">
+      <a class="release-pill" href="/download/">
+        <span class="dot" aria-hidden="true"></span>
+        <span>Release <span data-release-tag>v0.1.0-alpha.68</span></span>
+      </a>
       <h1>An LLM gateway<br>in a single binary<span>.</span></h1>
-      <p>Route OpenAI and Anthropic API calls, stream responses, and set per-key budgets. Bloodfrost is open source with zero runtime dependencies.</p>
+      <p>Route OpenAI and Anthropic API calls across 6 providers, stream responses with microsecond mock-benchmark overhead, and enforce per-key budgets. Open source under Apache-2.0 — no external database or language runtime.</p>
       <div class="actions">
-        <a class="primary" href="#quickstart">Run locally
-          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1V14M2.5 8.5 8 14l5.5-5.5" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
+        <a class="primary" href="/download/">Download
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1V11M3.5 7 8 11.5 12.5 7M2 14h12" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
+        </a>
+        <a href="#quickstart">Quickstart
+          <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1V14M2.5 8.5 8 14l5.5-5.5" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
         </a>
         <a href="/docs/">Read the docs
           <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 8H14M8 2L14 8 8 14" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
@@ -70,7 +79,7 @@
           <path class="accent" d="M3 14h5"/>
         </svg>
         <h2>6 providers &amp; translation</h2>
-        <p>Translate between OpenAI <code>/v1/chat/completions</code> and Anthropic <code>/v1/messages</code>. Route <code>/v1/embeddings</code> to compatible models. Get TLS 1.3, incremental SSE and automatic failover.</p>
+        <p>Translate between OpenAI <code>/v1/chat/completions</code> and Anthropic <code>/v1/messages</code>. Route <code>/v1/embeddings</code> to compatible models with upstream TLS 1.3, incremental SSE and automatic failover.</p>
         <p><a href="/docs/configuration/#providers">Provider guide</a></p>
       </div>
       <div>
@@ -88,15 +97,15 @@
           <circle cx="7" cy="21" r="1.3" class="accent"/>
         </svg>
         <h2>Virtual keys &amp; budgets</h2>
-        <p>Rotate <code>bfrost_</code> keys instantly. Set team model allowlists and cap requests, tokens or RPM per key. Clients get <code>429</code> at the limit. Imported <code>sk-bf-*</code> keys work with <code>x-bf-vk</code>.</p>
+        <p>Rotate <code>bfrost_</code> keys instantly. Set team and key model allowlists and cap requests, tokens or RPM per key with <code>429</code> enforcement. Imported <code>sk-bf-*</code> keys work with <code>x-bf-vk</code>.</p>
         <p><a href="/docs/api/#keys">Manage keys</a></p>
       </div>
       <div>
         <svg viewBox="0 0 28 28" aria-hidden="true">
           <path d="M3 4v20h22M7 17l6-6 4 4 8-10"/><path class="accent" d="M19 5h6v6"/>
         </svg>
-        <h2>Exact-match cache &amp; metrics</h2>
-        <p>Bound local response caching by entry count and TTL. Scrape <code>bloodfrost_*</code> metrics with Prometheus at <code>/metrics</code>. Use <code>--zero-log</code> for metadata-only request logs.</p>
+        <h2>Cache, metrics &amp; privacy</h2>
+        <p>Bound local exact-match response caching by entry count and TTL. Scrape unauthenticated <code>bloodfrost_*</code> Prometheus metrics at <code>/metrics</code>. Request logs stay metadata-only, enforced by <code>--zero-log</code>.</p>
         <p><a href="/docs/api/#metrics">See all metrics</a></p>
       </div>
       <div>
@@ -105,7 +114,7 @@
           <path d="M2 10h24M9 10v14"/><path d="M6 7h2" class="accent"/>
         </svg>
         <h2>Zero-DB admin console</h2>
-        <p>Manage Argon2id accounts, teams and role-based access at <code>/admin</code>. The embedded console needs no CDN. File locks, atomic writes and <code>fsync</code> keep state on disk without Postgres or Redis.</p>
+        <p>Manage Argon2id accounts, WebAuthn passkeys, team invitations, RBAC and an interactive Playground at <code>/admin</code> with zero external CDN requests and file-locked state on disk.</p>
         <p><a href="/docs/architecture/#state">Explore storage</a></p>
       </div>
       <div>
@@ -119,24 +128,85 @@
       <p class="provider-list"><strong>Providers</strong> <code>openai</code> <code>anthropic</code> <code>gemini</code> <code>openrouter</code> <code>azure_openai</code> <code>openai_compat</code> (vLLM, Ollama)</p>
     </section>
 
+    <section class="split" id="performance">
+      <div class="intro">
+        <h2>Microsecond overhead</h2>
+        <p>Measured 1:1 against a local <code>0 ms</code> mock SSE upstream on Linux (Ryzen 9 9950X, encrypted NVMe btrfs) with virtual-key auth and persistent governance enabled on both gateways.</p>
+        <p><a href="https://github.com/getbloodfrost/bloodfrost/blob/main/benchmarks/README.md">Reproduce the benchmark</a></p>
+      </div>
+      <div>
+        <div class="stats" aria-label="Headline benchmark numbers">
+          <div class="stat">
+            <strong>+42 µs</strong>
+            <span>Median added TTFB at <code>C = 1</code> (vs. +403 µs)</span>
+          </div>
+          <div class="stat">
+            <strong>58,976 req/s</strong>
+            <span>Streaming SSE throughput at <code>C = 50</code> (3.7×)</span>
+          </div>
+          <div class="stat">
+            <strong>7.3 MiB</strong>
+            <span>Post-burst RSS at <code>C = 50</code> (1/45 of Bifrost)</span>
+          </div>
+        </div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Streaming SSE benchmark comparison">
+          <table class="perf-table">
+            <thead>
+              <tr>
+                <th scope="col">Streaming SSE</th>
+                <th scope="col">Bloodfrost added TTFB (p50 / p99)</th>
+                <th scope="col">Bifrost added TTFB (p50 / p99)</th>
+                <th scope="col">Throughput</th>
+                <th scope="col">Post-burst RSS</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row"><code>C = 1</code></th>
+                <td><strong>+42 / +67 µs</strong></td>
+                <td>+403 / +554 µs</td>
+                <td><strong>11,698</strong> vs. 2,100 req/s</td>
+                <td><strong>6.1</strong> vs. 293 MiB</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>C = 10</code></th>
+                <td><strong>+74 / +232 µs</strong></td>
+                <td>+585 / +4,638 µs</td>
+                <td><strong>41,906</strong> vs. 9,625 req/s</td>
+                <td><strong>7.0</strong> vs. 303 MiB</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>C = 50</code></th>
+                <td><strong>+235 / +665 µs</strong></td>
+                <td>+1,907 / +5,091 µs</td>
+                <td><strong>58,976</strong> vs. 15,926 req/s</td>
+                <td><strong>7.3</strong> vs. 329 MiB</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="perf-note">Added TTFB vs. direct local mock upstream, median of 3 trials with 0 errors (<code>v0.1.0-alpha.59</code> on Blood 0.0.25 vs. <code>maximhq/bifrost:latest</code>). Short bursts can complete before a 250 ms usage/log flush; policy mutations remain synchronously <code>fsync</code>’d.</p>
+      </div>
+    </section>
+
     <section class="split" id="quickstart">
       <div class="intro">
         <h2>Quickstart</h2>
-        <p>Run a gateway on loopback with an OpenAI API key and a local model for failover. For a local-only setup, follow <a href="/docs/">Getting started</a>.</p>
+        <p>Run a gateway on loopback with an OpenAI API key and a local model for failover. Need direct links or checksums? Visit <a href="/download/">Download</a> or <a href="/docs/">Getting started</a>.</p>
         <p class="security"><strong>Pre-alpha.</strong> Blood 0.0.26 uses unaudited cryptography. Terminate TLS at a hardened reverse proxy and keep management endpoints private. <a href="/docs/architecture/#security">Security guidance</a></p>
       </div>
       <ol class="steps">
         <li>
-          <h3>Download a single binary</h3>
-          <p>Choose your platform for <a href="https://github.com/getbloodfrost/bloodfrost/releases/tag/v0.1.0-alpha.31">v0.1.0-alpha.31</a>. Run these commands in an empty directory to download, verify and unpack the archive.</p>
-          <div class="tabs" data-label="Operating system and architecture">
+          <h3>Download a single binary or run Docker</h3>
+          <p>Release: <a href="https://github.com/getbloodfrost/bloodfrost/releases/tag/v0.1.0-alpha.68" data-release-tag>v0.1.0-alpha.68</a> (<a href="/download/">all download options</a>). Run in an empty directory to download, verify and unpack.</p>
+          <div class="tabs" data-label="Operating system and architecture" data-auto-platform>
             <div class="panel" id="linux-x86_64" data-tab="Linux x86_64">
-              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/bloodfrost-0.1.0-alpha.31-linux-x86_64.tar.gz">Linux x86_64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/bloodfrost-0.1.0-alpha.68-linux-x86_64.tar.gz" data-release-download="linux-x86_64">Linux x86_64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/SHA256SUMS.txt" data-release-checksums>SHA256SUMS.txt</a></p>
               <div class="sample">
                 <div class="sample-bar">Linux x86_64</div>
-                <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
-release=$repo/releases/download/v0.1.0-alpha.31
-pkg=bloodfrost-0.1.0-alpha.31-linux-x86_64
+                <pre class="code-card"><code data-release-code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.68
+pkg=bloodfrost-0.1.0-alpha.68-linux-x86_64
 curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
 curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
 grep -F "  $pkg.tar.gz" SHA256SUMS.txt | sha256sum -c - &amp;&amp;
@@ -145,12 +215,12 @@ cd "$pkg"</code></pre>
               </div>
             </div>
             <div class="panel" id="linux-arm64" data-tab="Linux arm64">
-              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/bloodfrost-0.1.0-alpha.31-linux-arm64.tar.gz">Linux arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/bloodfrost-0.1.0-alpha.68-linux-arm64.tar.gz" data-release-download="linux-arm64">Linux arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/SHA256SUMS.txt" data-release-checksums>SHA256SUMS.txt</a></p>
               <div class="sample">
                 <div class="sample-bar">Linux arm64</div>
-                <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
-release=$repo/releases/download/v0.1.0-alpha.31
-pkg=bloodfrost-0.1.0-alpha.31-linux-arm64
+                <pre class="code-card"><code data-release-code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.68
+pkg=bloodfrost-0.1.0-alpha.68-linux-arm64
 curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
 curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
 grep -F "  $pkg.tar.gz" SHA256SUMS.txt | sha256sum -c - &amp;&amp;
@@ -159,12 +229,12 @@ cd "$pkg"</code></pre>
               </div>
             </div>
             <div class="panel" id="macos-arm64" data-tab="macOS arm64">
-              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/bloodfrost-0.1.0-alpha.31-macos-arm64.tar.gz">macOS arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.31/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+              <p class="release-links"><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/bloodfrost-0.1.0-alpha.68-macos-arm64.tar.gz" data-release-download="macos-arm64">macOS arm64 tar.gz</a><a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/SHA256SUMS.txt" data-release-checksums>SHA256SUMS.txt</a></p>
               <div class="sample">
                 <div class="sample-bar">macOS arm64</div>
-                <pre class="code-card"><code>repo=https://github.com/getbloodfrost/bloodfrost
-release=$repo/releases/download/v0.1.0-alpha.31
-pkg=bloodfrost-0.1.0-alpha.31-macos-arm64
+                <pre class="code-card"><code data-release-code>repo=https://github.com/getbloodfrost/bloodfrost
+release=$repo/releases/download/v0.1.0-alpha.68
+pkg=bloodfrost-0.1.0-alpha.68-macos-arm64
 curl -fLO "$release/$pkg.tar.gz" &amp;&amp;
 curl -fLO "$release/SHA256SUMS.txt" &amp;&amp;
 grep -F "  $pkg.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - &amp;&amp;
@@ -172,18 +242,26 @@ tar -xzf "$pkg.tar.gz" &amp;&amp;
 cd "$pkg"</code></pre>
               </div>
             </div>
+            <div class="panel" id="docker-ghcr" data-tab="Docker">
+              <p>Multi-arch distroless image (<code>linux/amd64</code> and <code>linux/arm64</code>). Save <code>gateway.json</code> from step 2 first (using container-reachable upstream addresses or hosted APIs only), export <code>OPENAI_API_KEY</code>, then skip the native binary start command in step 2 and continue to step 3.</p>
+              <div class="sample">
+                <div class="sample-bar">Docker (GHCR)</div>
+                <pre class="code-card"><code data-release-code>docker run --rm -p 127.0.0.1:8081:8081 \
+  -e OPENAI_API_KEY \
+  -v bloodfrost-data:/data \
+  -v "$PWD/gateway.json:/config/gateway.json:ro" \
+  ghcr.io/getbloodfrost/bloodfrost:v0.1.0-alpha.68</code></pre>
+              </div>
+            </div>
           </div>
           <details>
             <summary>Build from source</summary>
-            <p>Install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26">Blood 0.0.26</a>, then build from a fresh checkout. The final command puts you in the repository root with the binary.</p>
+            <p>Install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26">Blood 0.0.26</a>, then build from a fresh checkout.</p>
             <div class="sample">
               <div class="sample-bar">Shell</div>
               <pre class="code-card"><code>git clone https://github.com/getbloodfrost/bloodfrost.git
 cd bloodfrost/src
 blood pkg fetch
-TERM=dumb blood check
-TERM=dumb blood --json lint
-TERM=dumb blood test
 TERM=dumb blood build --release -o ../bloodfrost
 cd ..</code></pre>
             </div>
@@ -191,7 +269,7 @@ cd ..</code></pre>
         </li>
         <li>
           <h3>Configure failover, cache &amp; MCP</h3>
-          <p>Save this as <code>gateway.json</code>. Set <code>OPENAI_API_KEY</code> in the gateway environment. Replace <code>local-model</code> with the model served on port 8000 and point <code>catalog</code> at your MCP server, or omit <code>mcp_servers</code>.</p>
+          <p>Save this as <code>gateway.json</code>. Set <code>OPENAI_API_KEY</code> in the gateway environment. Replace <code>local-model</code> with the model served on port 8000 (or 11434 for Ollama) and point <code>catalog</code> at your MCP server, or omit <code>mcp_servers</code>.</p>
           <div class="sample">
             <div class="sample-bar">gateway.json</div>
             <pre class="code-card"><code>{
@@ -220,20 +298,16 @@ cd ..</code></pre>
   ]
 }</code></pre>
           </div>
-          <p>The <code>chat</code> route tries OpenAI first. The separate <code>local-chat</code> route can use the <a href="/docs/configuration/#cache">cache</a>.</p>
-          <p>Check the file if you built from current source. Skip this check on <code>v0.1.0-alpha.31</code>, which predates the validation flag.</p>
+          <p>The <code>chat</code> route tries OpenAI first. The separate <code>local-chat</code> route can use the <a href="/docs/configuration/#cache">cache</a>. Validate the configuration, then start the gateway:</p>
           <div class="sample">
-            <div class="sample-bar">Source build only</div>
-            <pre class="code-card"><code>./bloodfrost --validate-config gateway.json</code></pre>
-          </div>
-          <div class="sample">
-            <div class="sample-bar">Start the gateway</div>
-            <pre class="code-card"><code>./bloodfrost --config gateway.json</code></pre>
+            <div class="sample-bar">Validate &amp; start</div>
+            <pre class="code-card"><code>./bloodfrost --validate-config gateway.json
+./bloodfrost --config gateway.json</code></pre>
           </div>
         </li>
         <li>
           <h3>Swap your SDK <code>base_url</code></h3>
-          <p>Open <a href="http://127.0.0.1:8081/admin">/admin</a>, choose <strong>First-run setup</strong> and create an administrator. Sign in, add the <code>engineering</code> team, allow <code>chat</code> and <code>local-chat</code>, then issue a virtual key. In a second terminal, set <code>BLOODFROST_KEY</code> to that key.</p>
+          <p>Open <a href="http://127.0.0.1:8081/admin">/admin</a>. On a fresh state directory, <strong>Set up Bloodfrost</strong> opens automatically — click <strong>Create administrator</strong>, then add the <code>engineering</code> team with <code>chat</code> and <code>local-chat</code> and issue a <code>bfrost_</code> virtual key. In a second terminal, export <code>BLOODFROST_KEY</code>.</p>
           <div class="tabs" data-label="Client example">
             <div class="panel" id="openai-python" data-tab="OpenAI · Python">
               <div class="sample">
@@ -247,7 +321,7 @@ client = OpenAI(
 )
 reply = client.chat.completions.create(
     model="chat",
-    messages=[{"role": "user", "content": "Hello"}],
+    messages=[{"role":"user","content":"Hello"}],
 )
 print(reply.choices[0].message.content)</code></pre>
               </div>
@@ -306,27 +380,31 @@ print(reply.content[0].text)</code></pre>
     <section class="split editions" id="editions">
       <div class="intro">
         <h2>Editions</h2>
-        <p>Bloodfrost follows an open-core model. The gateway is a clean-room implementation written in Blood. <a href="https://github.com/getbloodfrost/bloodfrost">Star on GitHub</a> to follow releases, or <a href="/docs/">read the docs</a>.</p>
+        <p>Bloodfrost follows an open-core model. The single-binary gateway is clean-room open source under Apache-2.0, with commercial self-hosted and EU-sovereign managed editions layered cleanly on top.</p>
       </div>
-      <dl>
-        <div>
-          <dt><img class="edition-icon" src="/assets/bloodfrost-oss-mark.svg" width="22" height="22" alt="" aria-hidden="true">Bloodfrost OSS</dt>
-          <dd>Free under <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/LICENSE">Apache-2.0</a>, including multi-user RBAC, budgets and the console. <a href="/migrate/bifrost/">Migrate from Bifrost</a>.</dd>
-        </div>
-        <div>
-          <dt><img class="edition-icon" src="/assets/bloodfrost-enterprise-mark.svg" width="22" height="22" alt="" aria-hidden="true">Bloodfrost Enterprise</dt>
-          <dd>Commercial plugins for SSO via OIDC or SAML, SCIM provisioning, EU PII/DLP guardrails, high-availability clustering, and SIEM exports.</dd>
-        </div>
-        <div>
-          <dt><img class="edition-icon" src="/assets/bloodfrost-cloud-mark.svg" width="22" height="22" alt="" aria-hidden="true">Bloodfrost Cloud</dt>
-          <dd>Managed, EU-sovereign hosting on Hetzner infrastructure in Germany.</dd>
-        </div>
-      </dl>
+      <div>
+        <dl>
+          <div>
+            <dt><img class="edition-icon" src="/assets/bloodfrost-oss-mark.svg" width="22" height="22" alt="" aria-hidden="true">Bloodfrost OSS</dt>
+            <dd>Free under <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/LICENSE">Apache-2.0</a> — 6 providers, OpenAI ↔ Anthropic translation, MCP gateway, passkeys, multi-user RBAC, virtual key budgets, cache, Prometheus metrics and the embedded console. <a href="/download/">Download</a> or <a href="/migrate/bifrost/">migrate from Bifrost</a>.</dd>
+          </div>
+          <div>
+            <dt><img class="edition-icon" src="/assets/bloodfrost-enterprise-mark.svg" width="22" height="22" alt="" aria-hidden="true">Bloodfrost Enterprise</dt>
+            <dd>Self-hosted commercial binary adding OIDC / SAML 2.0 SSO, SCIM 2.0 provisioning &amp; offboarding, organization hierarchies &amp; chargeback budgets, custom RBAC policies, in-flight PII/DLP &amp; prompt guardrails, SIEM/webhook audit exports, multi-node HA clustering and commercial support.</dd>
+          </div>
+          <div>
+            <dt><img class="edition-icon" src="/assets/bloodfrost-cloud-mark.svg" width="22" height="22" alt="" aria-hidden="true">Bloodfrost Cloud <span class="badge badge-accent">Early access</span></dt>
+            <dd>Managed, EU-sovereign hosting on Hetzner infrastructure in Germany, built on Bloodfrost Enterprise in shared multi-tenant or isolated dedicated deployments.</dd>
+          </div>
+        </dl>
+        <p class="cta"><strong>Interested in Enterprise or Cloud?</strong> Contact <a href="mailto:contact@bloodfrost.ai">contact@bloodfrost.ai</a> for commercial licensing, Enterprise evaluation, or Bloodfrost Cloud early access.</p>
+      </div>
     </section>
   </main>
   <footer>
     <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
     <div>
+      <a href="/download/">Download</a>
       <a href="/docs/">Docs</a>
       <a href="/migrate/bifrost/">Migrate</a>
       <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
