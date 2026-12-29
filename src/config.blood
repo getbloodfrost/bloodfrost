@@ -11,6 +11,10 @@ pub struct GatewayConfig {
     pub state_override: bool,
     pub zero_log: bool = false,
     pub allow_signup: bool = false,
+    pub check_updates: bool = false,
+    pub updates_disabled_by_env: bool = false,
+    pub update_check_url: str = "",
+    pub runtime_kind: str = "binary",
     pub file_config: FileGatewayConfig,
     // Optional. When set, first-run setup needs a matching X-Bootstrap-Token.
     pub bootstrap_token: str = "",
@@ -21,6 +25,7 @@ pub enum CliAction {
     Version,
     Validate { path: str },
     Healthcheck { addr: str },
+    CheckUpdate,
 }
 
 pub fn version_text() -> str {
@@ -37,6 +42,7 @@ Usage:
   bloodfrost --config FILE [--listen ADDR] [--state DIR]
   bloodfrost --validate-config FILE
   bloodfrost healthcheck [ADDR]
+  bloodfrost check-update
   bloodfrost import-bifrost --input FILE --state DIR [--max-logs COUNT] [--out-config FILE] [--dry-run]
 
 Options:
@@ -48,11 +54,14 @@ Options:
   --state DIR                Persistent state directory
   --max-logs COUNT           Retain this many recent requests (default 5000)
   --allow-signup             Enable self-serve sign-up
+  --check-updates            Opt in to daily release update checks (off by default)
   --config FILE              Load gateway JSON configuration
   --validate-config FILE     Validate JSON configuration without starting the server
 
 Environment:
   BLOODFROST_BOOTSTRAP_TOKEN  Require this value in X-Bootstrap-Token for first-run setup
+  BLOODFROST_CHECK_UPDATES    Set to 1 to opt in to release update checks (off by default)
+  DO_NOT_TRACK                Set to 1 to disable all release update checks globally
 
 Config JSON:
   listen, state_dir, upstreams, routes, cache_max_entries,
@@ -102,6 +111,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     let state_override = false
     let zero_log = false
     let allow_signup = false
+    let check_updates = false
     let positional_port: Option<str> = .None
     let positional_models: Option<str> = .None
     let i = 0u64
@@ -111,6 +121,8 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             zero_log = true
         } else if arg == "--allow-signup" {
             allow_signup = true
+        } else if arg == "--check-updates" {
+            check_updates = true
         } else if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--max-logs" || arg == "--state" || arg == "--config" {
             i += 1
             if i >= args.len() { return .None }
@@ -160,6 +172,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             state_override: state_override,
             zero_log: zero_log,
             allow_signup: allow_signup,
+            check_updates: check_updates,
             file_config: empty_file_config(listen, state_dir, zero_log, allow_signup),
         })
     }
@@ -195,6 +208,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         state_override: state_override,
         zero_log: zero_log,
         allow_signup: allow_signup,
+        check_updates: check_updates,
         file_config: empty_file_config(listen, state_dir, zero_log, allow_signup),
     })
 }
@@ -204,6 +218,7 @@ pub fn parse_cli_action(args: Vec<str>) -> Option<CliAction> {
         if args[0] == "--help" || args[0] == "-h" { return .Some(.Help) }
         if args[0] == "--version" || args[0] == "-V" { return .Some(.Version) }
         if args[0] == "healthcheck" { return .Some(.Healthcheck { addr: "127.0.0.1:8081" }) }
+        if args[0] == "check-update" { return .Some(.CheckUpdate) }
     }
     if args.len() == 2 && args[0] == "healthcheck" {
         let addr = args[1].clone()
@@ -381,23 +396,32 @@ priv fn run_healthcheck_cli(addr: str) -> u8
 }
 
 pub fn run_cli_action(action: CliAction) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     match action {
         .Help => write_cli_text(help_text()),
         .Version => write_cli_text(version_text()),
         .Validate { path } => run_validate_config_cli(path),
         .Healthcheck { addr } => run_healthcheck_cli(addr),
+        .CheckUpdate => run_check_update_cli(),
     }
 }
 
 pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     needs { std.sys.Fs, std.sys.Env } {
     let .Some(bootstrap_token) = bootstrap_token_from_env() else { return .None }
+    let dnt = update_checks_disabled_by_env()
+    let env_updates = update_checks_env_enabled()
+    let update_url = update_check_url()
+    let runtime_kind = detect_runtime_kind()
     if cfg.config_path.is_empty() {
         let resolved = cfg.clone()
         if resolved.allow_signup { resolved.file_config.allow_signup = true }
         resolved.allow_signup = resolved.file_config.allow_signup
         resolved.bootstrap_token = bootstrap_token
+        resolved.updates_disabled_by_env = dnt
+        resolved.check_updates = !dnt && (resolved.check_updates || env_updates)
+        resolved.update_check_url = update_url
+        resolved.runtime_kind = runtime_kind
         return .Some(resolved)
     }
     let resolved = cfg.clone()
@@ -426,6 +450,10 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     resolved.models = config_model_list(file)
     resolved.file_config = file
     resolved.bootstrap_token = bootstrap_token
+    resolved.updates_disabled_by_env = dnt
+    resolved.check_updates = !dnt && (resolved.check_updates || env_updates)
+    resolved.update_check_url = update_url
+    resolved.runtime_kind = runtime_kind
     .Some(resolved)
 }
 

@@ -154,9 +154,21 @@ pub struct WebAuthnChallenge {
 }
 
 @derive(std.Json)
+pub struct UpdateSettings {
+    pub enabled: bool = false,
+    pub last_checked_at: u64 = 0,
+    pub latest_tag: str = "",
+    pub latest_version: str = "",
+    pub latest_channel: str = "",
+    pub latest_published_at: str = "",
+    pub last_error: str = "",
+}
+
+@derive(std.Json)
 pub struct GatewayState {
     pub passkeys: Vec<PasskeyCredential> = [],
     pub webauthn_challenges: Vec<WebAuthnChallenge> = [],
+    pub update_settings: UpdateSettings = UpdateSettings {},
     pub users: Vec<User>,
     pub sessions: Vec<Session>,
     pub teams: Vec<Team>,

@@ -1,0 +1,731 @@
+namespace mini_proxy
+
+priv const UPDATE_CHECK_ENDPOINT: str = "https://www.bloodfrost.ai/api/latest-release?client=gateway"
+priv const UPDATE_CHECK_TIMEOUT_MS: u64 = 5000
+priv const UPDATE_CHECK_MAX_BYTES: u64 = 16384
+priv const UPDATE_CHECK_INTERVAL_SECS: u64 = 86400
+priv const UPDATE_SCHEDULER_POLL_SECS: u64 = 60
+
+@derive(std.Json)
+priv struct LatestReleaseDoc {
+    pub tag: str = "",
+    pub version: str = "",
+    pub prerelease: bool = false,
+    pub publishedAt: str = "",
+}
+
+@derive(std.Json, Copy)
+priv struct UpdateSettingsPatch {
+    pub enabled: bool,
+}
+
+@derive(std.Json, Copy)
+priv struct UpdateCheckRequest {
+    pub auto: bool = false,
+}
+
+@derive(std.Json)
+priv struct UpdateStatusResponse {
+    pub enabled: bool,
+    pub enabled_by_config: bool,
+    pub disabled_by_env: bool,
+    pub is_dev_build: bool,
+    pub current_version: str,
+    pub current_channel: str,
+    pub last_checked_at: u64,
+    pub latest_tag: str,
+    pub latest_version: str,
+    pub latest_channel: str,
+    pub latest_published_at: str,
+    pub update_available: bool,
+    pub last_error: str,
+}
+
+priv fn env_flag_truthy(name: str) -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return false }
+    let trimmed = raw.trim()
+    trimmed == "1"
+        || std.text.eq_ignore_ascii_case(trimmed, "true")
+        || std.text.eq_ignore_ascii_case(trimmed, "yes")
+}
+
+// Any non-empty DO_NOT_TRACK value except "0" or "false" opts out.
+priv fn do_not_track_value_active(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed == "0" || std.text.eq_ignore_ascii_case(trimmed, "false") { return false }
+    true
+}
+
+priv fn update_checks_disabled_by_env() -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("DO_NOT_TRACK") else { return false }
+    do_not_track_value_active(raw)
+}
+
+priv fn update_checks_env_enabled() -> bool needs { std.sys.Env } {
+    !update_checks_disabled_by_env() && env_flag_truthy("BLOODFROST_CHECK_UPDATES")
+}
+
+priv fn update_check_url() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODFROST_UPDATE_URL") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    UPDATE_CHECK_ENDPOINT
+}
+
+priv fn detect_runtime_kind() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("BLOODFROST_RUNTIME") is .Some(raw) {
+        let trimmed = raw.trim()
+        if std.text.eq_ignore_ascii_case(trimmed, "docker") { return "docker" }
+        if std.text.eq_ignore_ascii_case(trimmed, "binary") { return "binary" }
+    }
+    if (std.sys.Fs.exists("/.dockerenv") ?? false) { "docker" } else { "binary" }
+}
+
+priv fn is_safe_semver_token(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let ok = (c >= '0' && c <= '9')
+            || (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || c == '.'
+            || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn build_update_user_agent(version: str, target: str, runtime: str) -> str {
+    let clean_ver = version.trim()
+    if clean_ver.starts_with("v") { clean_ver = clean_ver[1..].clone() }
+    if !is_safe_semver_token(clean_ver) { clean_ver = "0.1.0" }
+    let clean_target = target.trim()
+    let allowed_target = if clean_target == "linux-x86_64"
+        || clean_target == "linux-arm64"
+        || clean_target == "macos-arm64" {
+        clean_target
+    } else {
+        "unknown"
+    }
+    let clean_runtime = if runtime.trim() == "docker" { "docker" } else { "binary" }
+    "bloodfrost/$clean_ver ($allowed_target; $clean_runtime)"
+}
+
+priv struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<str>,
+}
+
+priv fn parse_semver(raw: str) -> Option<ParsedSemver> {
+    let text = raw.trim()
+    if text.starts_with("v") { text = text[1..].clone() }
+    if (try text.split_once("+")) is .Ok(parts) {
+        text = parts.before.clone()
+    }
+    if text.is_empty() { return .None }
+    let core = text.clone()
+    let pre_raw = ""
+    if (try text.split_once("-")) is .Ok(parts) {
+        core = parts.before.clone()
+        pre_raw = parts.after.clone()
+        if pre_raw.is_empty() { return .None }
+    }
+    let nums = core.split(".")
+    if nums.len() != 3 { return .None }
+    let major = std.num.parse_u64(nums[0]) ?? return .None
+    let minor = std.num.parse_u64(nums[1]) ?? return .None
+    let patch = std.num.parse_u64(nums[2]) ?? return .None
+    let prerelease: Vec<str> = []
+    if !pre_raw.is_empty() {
+        for part in pre_raw.split(".") {
+            if part.is_empty() { return .None }
+            prerelease.push(part.clone())
+        }
+    }
+    .Some(ParsedSemver { major: major, minor: minor, patch: patch, prerelease: prerelease })
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn compare_ascii_str(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+    }
+    if a.len() < b.len() { -1i64 } else if a.len() > b.len() { 1i64 } else { 0i64 }
+}
+
+priv fn is_newer_version(current: str, latest: str) -> bool {
+    let .Some(cur) = parse_semver(current) else { return false }
+    let .Some(lat) = parse_semver(latest) else { return false }
+    if lat.major != cur.major { return lat.major > cur.major }
+    if lat.minor != cur.minor { return lat.minor > cur.minor }
+    if lat.patch != cur.patch { return lat.patch > cur.patch }
+    let cur_pre = !cur.prerelease.is_empty()
+    let lat_pre = !lat.prerelease.is_empty()
+    if !cur_pre && !lat_pre { return false }
+    if cur_pre && !lat_pre { return true }
+    if !cur_pre && lat_pre { return false }
+    let n = if cur.prerelease.len() < lat.prerelease.len() { cur.prerelease.len() } else { lat.prerelease.len() }
+    for i in 0..n {
+        let a = cur.prerelease[i]
+        let b = lat.prerelease[i]
+        if a == b { continue }
+        let a_num = is_ascii_digits(a)
+        let b_num = is_ascii_digits(b)
+        if a_num && b_num {
+            let av = std.num.parse_u64(a) ?? 0
+            let bv = std.num.parse_u64(b) ?? 0
+            return bv > av
+        }
+        if a_num != b_num { return !b_num }
+        return compare_ascii_str(b, a) > 0
+    }
+    lat.prerelease.len() > cur.prerelease.len()
+}
+
+priv fn parse_hex_size(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let val = 0u64
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        let digit = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if val > (UPDATE_CHECK_MAX_BYTES / 16) + 1 { return .None }
+        val = val * 16 + digit
+    }
+    .Some(val)
+}
+
+priv fn decode_chunked_body(raw: str) -> Option<str> {
+    let out = ""
+    let rest = raw.clone()
+    loop {
+        let .Ok(line_parts) = try rest.split_once("\r\n") else { return .None }
+        let size_token = if (try line_parts.before.split_once(";")) is .Ok(ext) {
+            ext.before
+        } else {
+            line_parts.before
+        }
+        let .Some(size) = parse_hex_size(size_token) else { return .None }
+        if size == 0 { return .Some(out) }
+        let after = line_parts.after
+        if after.len() < size + 2 { return .None }
+        if after.byte(size) != '\r' || after.byte(size + 1) != '\n' { return .None }
+        if out.len() + size > UPDATE_CHECK_MAX_BYTES { return .None }
+        out.push(after[0..size].clone())
+        rest = after[size + 2..].clone()
+    }
+}
+
+priv fn has_chunked_transfer_encoding(headers: str) -> bool {
+    for line in headers.split("\r\n") {
+        let .Ok(parts) = try line.split_once(":") else { continue }
+        if std.text.eq_ignore_ascii_case(parts.before.trim(), "transfer-encoding") {
+            let value = std.text.ascii_lower_str(parts.after)
+            if value.contains("chunked") { return true }
+        }
+    }
+    false
+}
+
+priv fn valid_iso_date_or_empty(value: str) -> bool {
+    if value.is_empty() { return true }
+    if value.len() != 10 { return false }
+    for i in 0..10 {
+        let c = value.byte(i)
+        if i == 4 || i == 7 {
+            if c != '-' { return false }
+        } else if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_latest_release_http(raw: str) -> Result<LatestReleaseDoc, str> {
+    let .Ok(parts) = try raw.split_once("\r\n\r\n") else {
+        return .Err("malformed response from release service")
+    }
+    let headers = parts.before
+    let status_line = if (try headers.split_once("\r\n")) is .Ok(first) {
+        first.before
+    } else {
+        headers
+    }
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        return .Err("release service returned unexpected status")
+    }
+    let body = if has_chunked_transfer_encoding(headers) {
+        let .Some(decoded) = decode_chunked_body(parts.after) else {
+            return .Err("malformed chunked response from release service")
+        }
+        decoded
+    } else {
+        parts.after.clone()
+    }
+    let doc: LatestReleaseDoc = std.json.decode(body.trim()) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON from release service")
+    }
+    if !is_safe_semver_token(doc.tag) || !is_safe_semver_token(doc.version) {
+        return .Err("invalid release metadata returned")
+    }
+    if parse_semver(doc.version).is_none() || doc.tag != "v${doc.version}" {
+        return .Err("invalid release semver returned")
+    }
+    if !valid_iso_date_or_empty(doc.publishedAt) {
+        return .Err("invalid release date returned")
+    }
+    .Ok(doc)
+}
+
+priv fn read_update_response(move conn: UpstreamConn, timer: std.time.Timer) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer upstream_close(move conn)
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return .Err("poll setup failed")
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let interest = std.sys.Interest.of(.Readable)
+    if upstream_wants_write(conn) {
+        interest = interest.with(.Writable)
+    }
+    upstream_poll_register(conn, mut poller, std.sys.Token { raw: 1 }, interest) catch {
+        std.sys.IoError { .. } => return .Err("poll registration failed")
+    }
+    defer upstream_poll_deregister(conn, mut poller)
+    let events = Vec.new<std.sys.PollEvent>()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if buf.len() >= UPDATE_CHECK_MAX_BYTES { break }
+        if !upstream_has_buffered(conn) {
+            let .Some(slice_ms) = deadline_slice(timer, UPDATE_CHECK_TIMEOUT_MS) else {
+                return .Err("update check timed out")
+            }
+            let next_interest = std.sys.Interest.of(.Readable)
+            if upstream_wants_write(conn) {
+                next_interest = next_interest.with(.Writable)
+            }
+            upstream_poll_modify(conn, mut poller, std.sys.Token { raw: 1 }, next_interest) catch {
+                std.sys.IoError { .. } => return .Err("poll update failed")
+            }
+            let ready = std.sys.Poll.wait(mut poller, mut events, .Some(slice_ms * 1000000)) catch {
+                std.sys.IoError { .. } => return .Err("poll wait failed")
+            }
+            if ready == 0 { continue }
+        }
+        let (next_conn, status) = upstream_recv(move conn, mut buf)
+        conn = next_conn
+        match status {
+            .Data { .. } => {},
+            .Blocked => continue,
+            .Eof => break,
+            .Error => return .Err("connection failed while reading release metadata"),
+        }
+    }
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .Err("non-UTF-8 response from release service")
+    }
+    .Ok(text)
+}
+
+priv fn fetch_latest_release(url: str, user_agent: str) -> Result<LatestReleaseDoc, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(ep) = parse_endpoint(url, false) else {
+        return .Err("invalid update endpoint URL")
+    }
+    let timer = std.time.Timer.start()
+    let .Some(conn) = dial_endpoint(ep, UPDATE_CHECK_TIMEOUT_MS) else {
+        return .Err("could not reach release service")
+    }
+    let path = if ep.base_path.is_empty() { "/api/latest-release?client=gateway" } else { ep.base_path.clone() }
+    let host_hdr = endpoint_host_header(ep)
+    let head = "GET $path HTTP/1.1\r\nHost: $host_hdr\r\nUser-Agent: $user_agent\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    let (conn2, sent) = upstream_send_request(move conn, head, "")
+    if !sent {
+        upstream_close(move conn2)
+        return .Err("failed to send update check request")
+    }
+    let raw = read_update_response(move conn2, timer)?
+    parse_latest_release_http(raw)
+}
+
+priv struct UpdateRuntimeConfig {
+    cli_enabled: bool = false,
+    disabled_by_env: bool = false,
+    endpoint_url: str = "",
+    runtime_kind: str = "binary",
+}
+
+priv fn update_runtime_from_gateway(cfg: GatewayConfig) -> UpdateRuntimeConfig {
+    UpdateRuntimeConfig {
+        cli_enabled: cfg.check_updates,
+        disabled_by_env: cfg.updates_disabled_by_env,
+        endpoint_url: if cfg.update_check_url.is_empty() { UPDATE_CHECK_ENDPOINT } else { cfg.update_check_url.clone() },
+        runtime_kind: if cfg.runtime_kind == "docker" { "docker" } else { "binary" },
+    }
+}
+
+priv fn update_status_response(settings: UpdateSettings, rt: UpdateRuntimeConfig) -> UpdateStatusResponse {
+    let meta = current_build_metadata()
+    let is_dev = meta.channel == "dev"
+    let enabled_by_config = !rt.disabled_by_env && rt.cli_enabled
+    let effective_enabled = !rt.disabled_by_env && (settings.enabled || rt.cli_enabled)
+    let update_available = !is_dev
+        && !settings.latest_version.is_empty()
+        && is_newer_version(meta.version, settings.latest_version)
+    UpdateStatusResponse {
+        enabled: effective_enabled,
+        enabled_by_config: enabled_by_config,
+        disabled_by_env: rt.disabled_by_env,
+        is_dev_build: is_dev,
+        current_version: meta.version,
+        current_channel: meta.channel,
+        last_checked_at: settings.last_checked_at,
+        latest_tag: settings.latest_tag.clone(),
+        latest_version: settings.latest_version.clone(),
+        latest_channel: settings.latest_channel.clone(),
+        latest_published_at: settings.latest_published_at.clone(),
+        update_available: update_available,
+        last_error: settings.last_error.clone(),
+    }
+}
+
+priv fn system_updates_get(dir: str, header_block: str, rt: UpdateRuntimeConfig) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = load_state(dir)?
+    let token = session_credential(header_block)
+    let .Some(actor) = principal(state, token) else { return unauthorized() }
+    if !is_admin(actor.role) { return forbidden() }
+    let resp = update_status_response(state.update_settings, rt)
+    json_response("200 OK", std.json.encode(resp))
+}
+
+priv fn system_updates_patch(dir: str, header_block: str, body: str, rt: UpdateRuntimeConfig) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let patch: UpdateSettingsPatch = std.json.decode(body)?
+    let token = session_credential(header_block)
+    transact(dir, { mut state =>
+        let .Some(actor) = principal(state, token) else { return unauthorized() }
+        if !is_admin(actor.role) { return forbidden() }
+        if patch.enabled && rt.disabled_by_env {
+            return json_error("409 Conflict", "update_checks_disabled", "update checks are disabled by DO_NOT_TRACK")
+        }
+        if !patch.enabled && rt.cli_enabled && !rt.disabled_by_env {
+            return json_error(
+                "409 Conflict",
+                "update_checks_managed_by_config",
+                "update checks are enabled by --check-updates or BLOODFROST_CHECK_UPDATES",
+            )
+        }
+        state.update_settings.enabled = patch.enabled
+        let impersonated_by = impersonated_by_for_session(state, token)
+        add_audit(mut state, AuditDetails {
+            actor: actor.email.clone(),
+            action: "system.update_checks",
+            target: "update_checks",
+            detail: if patch.enabled { "enabled" } else { "disabled" },
+            impersonated_by: impersonated_by,
+        })
+        let resp = update_status_response(state.update_settings, rt)
+        json_response("200 OK", std.json.encode(resp))
+    })?
+}
+
+priv fn apply_update_outcome(mut settings: UpdateSettings, outcome: Result<LatestReleaseDoc, str>, checked_at: u64) {
+    settings.last_checked_at = checked_at
+    match outcome {
+        .Ok(doc) => {
+            settings.latest_tag = doc.tag.clone()
+            settings.latest_version = doc.version.clone()
+            settings.latest_channel = if doc.prerelease { "prerelease" } else { "stable" }
+            settings.latest_published_at = doc.publishedAt.clone()
+            settings.last_error = ""
+        }
+        .Err(msg) => {
+            settings.last_error = msg.clone()
+        }
+    }
+}
+
+priv fn system_updates_check(dir: str, header_block: str, body: str, rt: UpdateRuntimeConfig) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let check_req = if body.trim().is_empty() {
+        UpdateCheckRequest {}
+    } else {
+        std.json.decode(body)?
+    }
+    let state = load_state(dir)?
+    let token = session_credential(header_block)
+    let .Some(actor) = principal(state, token) else { return unauthorized() }
+    if !is_admin(actor.role) { return forbidden() }
+    if rt.disabled_by_env {
+        return json_error("409 Conflict", "update_checks_disabled", "update checks are disabled by DO_NOT_TRACK")
+    }
+    if check_req.auto && !(state.update_settings.enabled || rt.cli_enabled) {
+        let resp = update_status_response(state.update_settings, rt)
+        return json_response("200 OK", std.json.encode(resp))
+    }
+    let meta = current_build_metadata()
+    let ua = build_update_user_agent(meta.version, current_build_target(), rt.runtime_kind)
+    let url = if rt.endpoint_url.is_empty() { UPDATE_CHECK_ENDPOINT } else { rt.endpoint_url.clone() }
+    let outcome = fetch_latest_release(url, ua)
+    let checked_at = now_epoch_secs()
+    let audit_detail = match outcome {
+        .Ok(doc) => doc.tag.clone(),
+        .Err(msg) => "error: $msg",
+    }
+    let impersonated_by = impersonated_by_for_session(state, token)
+    transact(dir, { mut st =>
+        apply_update_outcome(mut st.update_settings, outcome.clone(), checked_at)
+        if !check_req.auto {
+            add_audit(mut st, AuditDetails {
+                actor: actor.email.clone(),
+                action: "system.update_check",
+                target: "update_checks",
+                detail: audit_detail.clone(),
+                impersonated_by: impersonated_by.clone(),
+            })
+        }
+        let resp = update_status_response(st.update_settings, rt)
+        json_response("200 OK", std.json.encode(resp))
+    })?
+}
+
+priv fn run_scheduled_update_check_if_due(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, rt: UpdateRuntimeConfig)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if rt.disabled_by_env { return }
+    let state = load_state(dir) ?? return
+    if !(state.update_settings.enabled || rt.cli_enabled) { return }
+    let now = now_epoch_secs()
+    if state.update_settings.last_checked_at > 0 && now < state.update_settings.last_checked_at + UPDATE_CHECK_INTERVAL_SECS {
+        return
+    }
+    let meta = current_build_metadata()
+    let ua = build_update_user_agent(meta.version, current_build_target(), rt.runtime_kind)
+    let url = if rt.endpoint_url.is_empty() { UPDATE_CHECK_ENDPOINT } else { rt.endpoint_url.clone() }
+    let outcome = fetch_latest_release(url, ua)
+    let checked_at = now_epoch_secs()
+    flush_usage(dir, store) ?? return
+    let saved = try {
+        let _ = transact(dir, { mut st =>
+            if !(st.update_settings.enabled || rt.cli_enabled) { return "" }
+            apply_update_outcome(mut st.update_settings, outcome.clone(), checked_at)
+            ""
+        })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    if saved {
+        std.sync.Shared.with_mutex(store, { mut hot => refresh_store(dir, mut hot) ?? () })
+    }
+}
+
+priv fn update_check_loop(cfg: GatewayConfig, store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    defer std.sync.Shared.with_mutex(store, { mut hot => hot.workers -= 1 })
+    let rt = update_runtime_from_gateway(cfg)
+    if rt.disabled_by_env { return }
+    provide { std.sys.Poll.Live } {
+        let elapsed_ticks = UPDATE_SCHEDULER_POLL_SECS * 10
+        loop {
+            if std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(store, { mut hot => hot.stopping }) {
+                return
+            }
+            if elapsed_ticks >= UPDATE_SCHEDULER_POLL_SECS * 10 {
+                elapsed_ticks = 0
+                run_scheduled_update_check_if_due(cfg.state_dir, store, rt)
+            }
+            std.sys.Clock.sleep(std.time.millis(100))
+            elapsed_ticks += 1
+        }
+    }
+}
+
+priv fn run_check_update_cli() -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if update_checks_disabled_by_env() {
+        std.sys.Stdio.eprintln("bloodfrost: update check skipped because DO_NOT_TRACK is set")
+        return 0u8
+    }
+    let meta = current_build_metadata()
+    let ua = build_update_user_agent(meta.version, current_build_target(), detect_runtime_kind())
+    match fetch_latest_release(update_check_url(), ua) {
+        .Ok(doc) => {
+            let line = if is_newer_version(meta.version, doc.version) {
+                "Update available: ${doc.tag} (current: v${meta.version})\n"
+            } else {
+                "Bloodfrost is up to date (current: v${meta.version}, latest: ${doc.tag})\n"
+            }
+            write_cli_text(line)
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bloodfrost: update check failed: $msg")
+            1u8
+        }
+    }
+}
+
+test "semver comparison handles alpha, numeric prerelease, and stable promotion" {
+    assert is_newer_version("0.1.0-alpha.68", "0.1.0-alpha.69")
+    assert is_newer_version("0.1.0-alpha.9", "0.1.0-alpha.10")
+    assert is_newer_version("0.1.0-alpha.68", "0.1.0-beta.1")
+    assert is_newer_version("0.1.0-alpha.68", "0.1.0")
+    assert is_newer_version("0.1.0", "0.1.1")
+    assert is_newer_version("0.1.0", "0.2.0-alpha.1")
+    assert !is_newer_version("0.1.0-alpha.68", "0.1.0-alpha.68")
+    assert !is_newer_version("0.1.0-alpha.69", "0.1.0-alpha.68")
+    assert !is_newer_version("0.1.0", "0.1.0-alpha.99")
+    assert !is_newer_version("0.1.0", "not-a-version")
+}
+
+test "update user-agent sanitizes version, target, and runtime" {
+    assert build_update_user_agent("v0.1.0-alpha.68", "linux-x86_64", "docker") == "bloodfrost/0.1.0-alpha.68 (linux-x86_64; docker)"
+    assert build_update_user_agent("0.1.0-alpha.68", "macos-arm64", "binary") == "bloodfrost/0.1.0-alpha.68 (macos-arm64; binary)"
+    assert build_update_user_agent("bad\r\nheader", "evil-host", "weird") == "bloodfrost/0.1.0 (unknown; binary)"
+}
+
+test "latest release HTTP parser decodes plain and chunked responses" {
+    let plain = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"tag\":\"v0.1.0-alpha.70\",\"version\":\"0.1.0-alpha.70\",\"prerelease\":true,\"publishedAt\":\"2026-12-29\"}"
+    let .Ok(doc) = parse_latest_release_http(plain) else {
+        assert false
+        return
+    }
+    assert doc.tag == "v0.1.0-alpha.70"
+    assert doc.version == "0.1.0-alpha.70"
+    assert doc.prerelease
+    assert doc.publishedAt == "2026-12-29"
+
+    let body = "{\"tag\":\"v0.2.0\",\"version\":\"0.2.0\",\"prerelease\":false,\"publishedAt\":\"2026-12-30\"}"
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${hex_u64(body.len())}\r\n$body\r\n0\r\n\r\n"
+    let .Ok(doc2) = parse_latest_release_http(chunked) else {
+        assert false
+        return
+    }
+    assert doc2.tag == "v0.2.0"
+    assert !doc2.prerelease
+    assert parse_latest_release_http("HTTP/1.1 503 Service Unavailable\r\n\r\n{}").is_err()
+    assert parse_latest_release_http("HTTP/1.1 200 OK\r\n\r\n{\"tag\":\"zzz\",\"version\":\"abc\"}").is_err()
+    assert parse_latest_release_http("HTTP/1.1 200 OK\r\n\r\n{\"tag\":\"v0.2.0\",\"version\":\"0.2.1\"}").is_err()
+    assert parse_latest_release_http("HTTP/1.1 200 OK\r\n\r\n{\"tag\":\"v0.2.0\",\"version\":\"0.2.0\",\"publishedAt\":\"bad-date\"}").is_err()
+    assert do_not_track_value_active("1")
+    assert do_not_track_value_active("on")
+    assert do_not_track_value_active("true")
+    assert !do_not_track_value_active("")
+    assert !do_not_track_value_active("0")
+    assert !do_not_track_value_active("false")
+}
+
+test "fetch_latest_release sends minimal user-agent and parses mock server" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let received = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move received)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let srv = fork {
+                    if (try std.sys.Net.accept(listener)) is .Ok(peer) {
+                        defer std.sys.Net.close_quiet(move peer)
+                        let req = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv_upto(peer, mut req, 4096) ?? 0
+                        let text = req.to_str() ?? ""
+                        std.sync.Shared.with_mutex(received, { mut r => r = text })
+                        let payload = "{\"tag\":\"v9.9.9\",\"version\":\"9.9.9\",\"prerelease\":false,\"publishedAt\":\"2026-12-30\"}"
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n$payload"
+                        std.sys.Net.send(peer, resp) ?? ()
+                    }
+                }
+                let ua = build_update_user_agent("0.1.0-alpha.68", "linux-x86_64", "binary")
+                let result = fetch_latest_release("http://127.0.0.1:$port/api/latest-release?client=gateway", ua)
+                std.tasks.Task.join_ok(move srv)
+                let .Ok(doc) = result else {
+                    assert false
+                    return
+                }
+                assert doc.tag == "v9.9.9"
+                assert doc.version == "9.9.9"
+                let raw_req = std.sync.Shared.with_mutex(received, { mut r => r.clone() })
+                assert raw_req.contains("GET /api/latest-release?client=gateway HTTP/1.1\r\n")
+                assert raw_req.contains("User-Agent: bloodfrost/0.1.0-alpha.68 (linux-x86_64; binary)\r\n")
+                assert !raw_req.contains("Cookie:")
+                assert !raw_req.contains("Authorization:")
+            }
+        }
+    }
+}
+
+test "system updates endpoints enforce admin RBAC and default off" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("system_updates", { dir =>
+            let future = now_epoch_secs() + 3600
+            let state = GatewayState {
+                users: [
+                    User { id: 1, email: "admin@example.test", password_salt: "s", password_hash: "h", role: "admin" },
+                    User { id: 2, email: "member@example.test", password_salt: "s", password_hash: "h", role: "member" },
+                ],
+                sessions: [
+                    make_session(1, "upd-admin-tok", future),
+                    make_session(2, "upd-member-tok", future),
+                ],
+                teams: [],
+                keys: [],
+                audit_logs: [],
+                next_id: 3,
+            }
+            save_state(dir, state)?
+            let rt = UpdateRuntimeConfig {}
+            assert system_updates_get(dir, "", rt)?.contains("401 Unauthorized")
+            assert system_updates_get(dir, "Authorization: Bearer upd-member-tok\r\n", rt)?.contains("403 Forbidden")
+            let initial = system_updates_get(dir, "Authorization: Bearer upd-admin-tok\r\n", rt)?
+            assert initial.contains("200 OK")
+            assert initial.contains("\"enabled\":false")
+            let patched = system_updates_patch(dir, "Authorization: Bearer upd-admin-tok\r\n", "{\"enabled\":true}", rt)?
+            assert patched.contains("200 OK")
+            assert patched.contains("\"enabled\":true")
+            let saved = load_state(dir)?
+            assert saved.update_settings.enabled
+            assert saved.audit_logs.len() == 1
+            assert saved.audit_logs[0].action == "system.update_checks"
+            let dnt = UpdateRuntimeConfig { disabled_by_env: true }
+            let blocked = system_updates_patch(dir, "Authorization: Bearer upd-admin-tok\r\n", "{\"enabled\":true}", dnt)?
+            assert blocked.contains("409 Conflict")
+            let blocked_check = system_updates_check(dir, "Authorization: Bearer upd-admin-tok\r\n", "", dnt)?
+            assert blocked_check.contains("409 Conflict")
+            let cli_on = UpdateRuntimeConfig { cli_enabled: true }
+            let blocked_disable = system_updates_patch(dir, "Authorization: Bearer upd-admin-tok\r\n", "{\"enabled\":false}", cli_on)?
+            assert blocked_disable.contains("409 Conflict")
+            let auto_disabled = system_updates_patch(dir, "Authorization: Bearer upd-admin-tok\r\n", "{\"enabled\":false}", rt)?
+            assert auto_disabled.contains("\"enabled\":false")
+            let skipped = system_updates_check(dir, "Authorization: Bearer upd-admin-tok\r\n", "{\"auto\":true}", rt)?
+            assert skipped.contains("200 OK") && skipped.contains("\"last_checked_at\":0")
+        })?
+    }
+}

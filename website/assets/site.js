@@ -72,7 +72,7 @@ function applyReleaseToDom(info) {
   for (const el of document.querySelectorAll('[data-release-download]')) {
     const arch = el.getAttribute('data-release-download');
     if (arch && ARCH_RE.test(arch)) {
-      el.setAttribute('href', `${downloadBase}/bloodfrost-${version}-${arch}.tar.gz`);
+      el.setAttribute('href', `/dl/${tag}/${arch}?source=web`);
     }
   }
   for (const el of document.querySelectorAll('[data-release-code]')) {
@@ -180,6 +180,19 @@ for (const sample of document.querySelectorAll('.sample')) {
       button.focus({ preventScroll: true });
       label.textContent = 'Copied';
       timer = setTimeout(() => { label.textContent = 'Copy'; }, 2000);
+      const target = sample.dataset.copyTarget;
+      if (target) {
+        const page = window.location.pathname;
+        try {
+          const request = fetch('/api/event', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ event: 'copy_snippet', target, page }),
+            keepalive: true,
+          });
+          if (request && typeof request.catch === 'function') request.catch(() => {});
+        } catch { /* Copy tracking is best-effort and never affects copying. */ }
+      }
     }
   });
 }

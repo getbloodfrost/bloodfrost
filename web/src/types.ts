@@ -253,3 +253,19 @@ export interface SystemInfo {
   channel: string;
   display: string;
 }
+
+export interface UpdateStatus {
+  enabled: boolean;
+  disabled_by_env: boolean;
+  enabled_by_config: boolean;
+  is_dev_build: boolean;
+  current_version: string;
+  current_channel: string;
+  last_checked_at: number;
+  latest_tag: string;
+  latest_version: string;
+  latest_channel: string;
+  latest_published_at: string;
+  update_available: boolean;
+  last_error: string;
+}

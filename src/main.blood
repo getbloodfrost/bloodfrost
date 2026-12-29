@@ -252,7 +252,7 @@ priv fn serve_stateful(cfg: GatewayConfig)
     let shared = claim_directory(cfg.state_dir, lease)?
     let (initial, records) = prepare_journal(cfg.state_dir, cfg.max_logs)?
     initial.shared_files = shared
-    initial.workers = 16
+    initial.workers = 17
     let store = std.sync.Shared.new_mutex(move initial)
     defer std.sync.Shared.release_mutex(move store)
     let history = std.sync.Shared.new_mutex(move records)
@@ -281,6 +281,7 @@ priv fn serve_stateful(cfg: GatewayConfig)
                 accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
                 accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
                 accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                update_check_loop(cfg, store),
             }
         }
         loop {
@@ -687,7 +688,10 @@ priv fn handle_client_stateful(
         send_client_deadline(client, models_response(configured_model_aliases(cfg)))?
         return
     }
-    if (path == "/api/providers/health" || path == "/api/playground/chat") && !csrf_allowed(method, header) {
+    if (path == "/api/providers/health"
+        || path == "/api/playground/chat"
+        || path == "/api/system/updates"
+        || path == "/api/system/updates/check") && !csrf_allowed(method, header) {
         send_client_deadline(client, csrf_rejected())?
         return
     }
@@ -702,6 +706,32 @@ priv fn handle_client_stateful(
             send_client_deadline(client, custom.http_response)?
             return
         }
+    }
+    if (method == "GET" && path == "/api/system/updates")
+        || (method == "PATCH" && path == "/api/system/updates")
+        || (method == "POST" && path == "/api/system/updates/check") {
+        let rt = update_runtime_from_gateway(cfg)
+        let reply_text = try {
+            if method == "GET" {
+                system_updates_get(cfg.state_dir, header, rt)?
+            } else {
+                flush_usage(cfg.state_dir, store)?
+                let out = if method == "PATCH" {
+                    system_updates_patch(cfg.state_dir, header, body, rt)?
+                } else {
+                    system_updates_check(cfg.state_dir, header, body, rt)?
+                }
+                std.sync.Shared.with_mutex(store, { mut hot => refresh_store(cfg.state_dir, mut hot) ?? () })
+                deliver_audits(store, cfg.state_dir)
+                out
+            }
+        } catch {
+            std.json.Bad { .. } => json_error("400 Bad Request", "invalid_json", "malformed JSON body"),
+            std.Malformed { .. } => json_error("400 Bad Request", "invalid_request", "malformed request"),
+            std.sys.IoError { .. } => json_error("500 Internal Server Error", "error", "state I/O failed"),
+        }
+        send_client_deadline(client, reply_text)?
+        return
     }
     if (method == "GET" && path == "/api/providers") || (method == "POST" && path == "/api/providers/health") {
         let .Some(actor) = management_actor(cfg.state_dir, header) else {
@@ -788,6 +818,7 @@ priv fn handle_client_stateful(
             default_signup_team_ids: cfg.file_config.default_signup_team_ids.clone(),
             default_signup_team: cfg.file_config.default_signup_team.clone(),
             bootstrap_token: cfg.bootstrap_token.clone(),
+            updates_disabled_by_env: cfg.updates_disabled_by_env,
         })
         // Before the response, so a caller that hangs up cannot hide its change.
         if method != "GET" { deliver_audits(store, cfg.state_dir) }

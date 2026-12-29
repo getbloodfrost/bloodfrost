@@ -53,6 +53,7 @@
         <p class="eyebrow">Download</p>
         <a href="#binaries" aria-current="page">Prebuilt binaries</a>
         <div class="pagemap">
+          <a href="#quick-install">Quick install</a>
           <a href="#shell">Verified shell install</a>
           <a href="#docker">Docker (GHCR)</a>
           <a href="#source">Build from source</a>
@@ -96,7 +97,7 @@
           <h3>Linux x86_64 <span class="badge badge-accent" data-detected-badge hidden>Your OS</span></h3>
           <p>64-bit Intel and AMD Linux servers and workstations (glibc 2.34+).</p>
           <div class="card-actions">
-            <a class="primary" href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/bloodfrost-0.1.0-alpha.68-linux-x86_64.tar.gz" data-release-download="linux-x86_64" aria-label="Download Linux x86_64 tar.gz">Download .tar.gz</a>
+            <a class="primary" href="/dl/v0.1.0-alpha.68/linux-x86_64?source=web" data-release-download="linux-x86_64" aria-label="Download Linux x86_64 tar.gz">Download .tar.gz</a>
             <a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/SHA256SUMS.txt" data-release-checksums aria-label="Download SHA256SUMS.txt for Linux x86_64">SHA256SUMS</a>
           </div>
         </div>
@@ -104,7 +105,7 @@
           <h3>Linux arm64 <span class="badge badge-accent" data-detected-badge hidden>Your OS</span></h3>
           <p>ARM64 Linux servers, Graviton, Ampere and Hetzner CAX (glibc 2.34+).</p>
           <div class="card-actions">
-            <a class="primary" href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/bloodfrost-0.1.0-alpha.68-linux-arm64.tar.gz" data-release-download="linux-arm64" aria-label="Download Linux arm64 tar.gz">Download .tar.gz</a>
+            <a class="primary" href="/dl/v0.1.0-alpha.68/linux-arm64?source=web" data-release-download="linux-arm64" aria-label="Download Linux arm64 tar.gz">Download .tar.gz</a>
             <a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/SHA256SUMS.txt" data-release-checksums aria-label="Download SHA256SUMS.txt for Linux arm64">SHA256SUMS</a>
           </div>
         </div>
@@ -112,17 +113,24 @@
           <h3>macOS arm64 <span class="badge badge-accent" data-detected-badge hidden>Your OS</span></h3>
           <p>Apple Silicon Macs (M1, M2, M3, M4).</p>
           <div class="card-actions">
-            <a class="primary" href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/bloodfrost-0.1.0-alpha.68-macos-arm64.tar.gz" data-release-download="macos-arm64" aria-label="Download macOS arm64 tar.gz">Download .tar.gz</a>
+            <a class="primary" href="/dl/v0.1.0-alpha.68/macos-arm64?source=web" data-release-download="macos-arm64" aria-label="Download macOS arm64 tar.gz">Download .tar.gz</a>
             <a href="https://github.com/getbloodfrost/bloodfrost/releases/download/v0.1.0-alpha.68/SHA256SUMS.txt" data-release-checksums aria-label="Download SHA256SUMS.txt for macOS arm64">SHA256SUMS</a>
           </div>
         </div>
+      </div>
+
+      <h2 id="quick-install">Quick install</h2>
+      <p>Install the latest verified release with the audited shell installer, or choose a manual download below.</p>
+      <div class="sample" data-copy-target="install_sh">
+        <div class="sample-bar">Quick install</div>
+        <pre class="code-card"><code>curl -fsSL https://www.bloodfrost.ai/install.sh | sh</code></pre>
       </div>
 
       <h2 id="shell">Verified shell install</h2>
       <p>Run in an empty directory to download, verify the SHA-256 checksum, and unpack the binary.</p>
       <div class="tabs" data-label="Operating system and architecture" data-auto-platform>
         <div class="panel" id="linux-x86_64" data-tab="Linux x86_64">
-          <div class="sample">
+          <div class="sample" data-copy-target="shell">
             <div class="sample-bar">Linux x86_64</div>
             <pre class="code-card"><code data-release-code>repo=https://github.com/getbloodfrost/bloodfrost
 release=$repo/releases/download/v0.1.0-alpha.68
@@ -135,7 +143,7 @@ cd "$pkg"</code></pre>
           </div>
         </div>
         <div class="panel" id="linux-arm64" data-tab="Linux arm64">
-          <div class="sample">
+          <div class="sample" data-copy-target="shell">
             <div class="sample-bar">Linux arm64</div>
             <pre class="code-card"><code data-release-code>repo=https://github.com/getbloodfrost/bloodfrost
 release=$repo/releases/download/v0.1.0-alpha.68
@@ -148,7 +156,7 @@ cd "$pkg"</code></pre>
           </div>
         </div>
         <div class="panel" id="macos-arm64" data-tab="macOS arm64">
-          <div class="sample">
+          <div class="sample" data-copy-target="shell">
             <div class="sample-bar">macOS arm64</div>
             <pre class="code-card"><code data-release-code>repo=https://github.com/getbloodfrost/bloodfrost
 release=$repo/releases/download/v0.1.0-alpha.68
@@ -164,7 +172,7 @@ cd "$pkg"</code></pre>
 
       <h2 id="docker">Docker (GHCR)</h2>
       <p>Multi-arch distroless non-root container images (<code>linux/amd64</code> and <code>linux/arm64</code>) with built-in <code>bloodfrost healthcheck</code> are published to GitHub Container Registry shortly after each GitHub Release.</p>
-      <div class="sample">
+      <div class="sample" data-copy-target="docker">
         <div class="sample-bar">Docker</div>
         <pre class="code-card"><code data-release-code>docker run --rm -p 127.0.0.1:8081:8081 \
   -e OPENAI_API_KEY \
@@ -176,7 +184,7 @@ cd "$pkg"</code></pre>
 
       <h2 id="source">Build from source</h2>
       <p>Install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26">Blood 0.0.26</a>, then compile the release binary from a fresh checkout.</p>
-      <div class="sample">
+      <div class="sample" data-copy-target="source">
         <div class="sample-bar">Shell</div>
         <pre class="code-card"><code>git clone https://github.com/getbloodfrost/bloodfrost.git
 cd bloodfrost/src
