@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from tools.extract_bifrost import _connect_ro, extract_bifrost_bundle
+from tools.extract_bifrost import _connect_ro, _input_identities, _write_output_safely, extract_bifrost_bundle
 
 
 def _create_sample_config_db(path: pathlib.Path) -> None:
@@ -290,6 +290,20 @@ class ExtractBifrostTests(unittest.TestCase):
                 self.assertIn("--out", result.stderr)
                 self.assertIn("input", result.stderr)
                 self.assertEqual(input_path.read_bytes(), original)
+
+    def test_write_output_safely_rejects_post_check_symlink_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            input_path = root / "config.json"
+            original = b'{"providers": {"local": {"keys": []}}}\n'
+            input_path.write_bytes(original)
+            out_path = root / "out.json"
+            # Simulate a symlink appearing at --out after initial CLI checks.
+            out_path.symlink_to(input_path)
+            ids = _input_identities([input_path])
+            with self.assertRaisesRegex(ValueError, "--out"):
+                _write_output_safely(out_path, '{"ok": true}\n', [input_path], ids)
+            self.assertEqual(input_path.read_bytes(), original)
 
 
 if __name__ == "__main__":

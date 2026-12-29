@@ -133,7 +133,7 @@ priv fn flush_all(dir: str, history: view std.sync.Shared<std.sync.Mutex<History
 priv fn enqueue(mut hot: HotStore, move log: RequestLog) needs { std.sys.Clock } {
     log.timestamp = now_epoch_secs()
     log.metadata_version = 1
-    hot.queued += 1
+    hot.queued = sat_add_u64(hot.queued, 1)
     if hot.pending.len() == hot.limit { let _ = hot.pending.pop_front() }
     hot.pending.push_back(move log)
 }

@@ -259,10 +259,14 @@ priv fn id_text(id: u64) -> str {
     text
 }
 
-pub fn verify_secret(key: VirtualKey, secret: str) -> bool {
-    if key.revoked { return false }
+priv fn secret_matches_hash(key: VirtualKey, secret: str) -> bool {
     let candidate = hash_secret(secret, id_text(key.id))
     std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(key.secret_hash))
+}
+
+pub fn verify_secret(key: VirtualKey, secret: str) -> bool {
+    if key.revoked { return false }
+    secret_matches_hash(key, secret)
 }
 
 pub fn verify_invitation_token(inv: Invitation, token: str) -> bool {

@@ -8,7 +8,7 @@ import { Button, buttonClass } from "@/components/ui/button";
 import { InspectorDrawer } from "@/components/ui/drawer";
 import { Alert, EmptyState } from "@/components/ui/feedback";
 import { Field, Input, Select, Textarea } from "@/components/ui/input";
-import { errorMessage, isAborted, streamPlaygroundChat, type ChatMessage, type PlaygroundRequest, type TokenUsage } from "@/lib/api";
+import { errorMessage, isAborted, linkedSessionSignal, sessionGeneration, streamPlaygroundChat, type ChatMessage, type PlaygroundRequest, type TokenUsage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { callableModels, keyStatus } from "@/lib/metrics";
 import { findPlaygroundLog, queryKeys, useKeys, useModels, useTeams } from "@/lib/queries";
@@ -159,6 +159,7 @@ export function PlaygroundPage(): JSX.Element {
   const send = async () => {
     const text = prompt.trim();
     if (!text || running || hint || !apiKey || !model) return;
+    const gen = sessionGeneration();
     const controller = new AbortController();
     run.current = controller;
     const id = Date.now();
@@ -188,20 +189,26 @@ export function PlaygroundPage(): JSX.Element {
         body,
         {
           onContent: (piece) => {
+            if (sessionGeneration() !== gen) return;
             const timing = mark();
             patchTurn(id, (turn) => ({ ...timing, answer: turn.answer + piece }));
           },
           onReasoning: (piece) => {
+            if (sessionGeneration() !== gen) return;
             const timing = mark();
             patchTurn(id, (turn) => ({ ...timing, reasoning: turn.reasoning + piece }));
           },
-          onUsage: (usage) => patchTurn(id, () => ({ usage })),
+          onUsage: (usage) => {
+            if (sessionGeneration() !== gen) return;
+            patchTurn(id, () => ({ usage }));
+          },
         },
-        controller.signal,
+        linkedSessionSignal(controller.signal),
       );
     } catch (err) {
       outcome = isAborted(err) ? { state: "stopped" } : { state: "failed", error: errorMessage(err) };
     }
+    if (sessionGeneration() !== gen) return;
     const latency = performance.now() - started;
     patchTurn(id, () => ({ ...outcome, latency }));
 
@@ -209,7 +216,8 @@ export function PlaygroundPage(): JSX.Element {
     const lookup = new AbortController();
     run.current = lookup;
     try {
-      const log = await findPlaygroundLog(apiKey.id, model, since, lookup.signal);
+      const log = await findPlaygroundLog(apiKey.id, model, since, linkedSessionSignal(lookup.signal));
+      if (sessionGeneration() !== gen) return;
       if (log) {
         patchTurn(id, (turn) => ({
           logId: log.id,
@@ -219,6 +227,7 @@ export function PlaygroundPage(): JSX.Element {
     } catch {
       // Without the record, the link falls back to this key's requests.
     }
+    if (sessionGeneration() !== gen) return;
     for (const queryKey of [queryKeys.logs, queryKeys.keys, queryKeys.timeseries]) {
       void queryClient.invalidateQueries({ queryKey });
     }

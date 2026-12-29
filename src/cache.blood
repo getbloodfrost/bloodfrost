@@ -134,25 +134,17 @@ priv fn canonicalize_node(node: std.json.DocNode, depth: u64, mut budget: Canoni
             else if a.1 > b.1 { Ordering.Greater }
             else { Ordering.Equal }
         })
-        let deduped: Vec<(str, str)> = []
-        for i in 0..pairs.len() {
-            if deduped.is_empty() {
-                deduped.push((pairs[i].0.clone(), pairs[i].2.clone()))
-            } else {
-                let last = deduped.len() - 1
-                if deduped[last].0 == pairs[i].0 {
-                    deduped[last].1 = pairs[i].2.clone()
-                } else {
-                    deduped.push((pairs[i].0.clone(), pairs[i].2.clone()))
-                }
-            }
+        // Reject duplicate object keys rather than guessing first- vs last-wins,
+        // so cache keys can never diverge from the upstream JSON parser.
+        for i in 1..pairs.len() {
+            if pairs[i].0 == pairs[i - 1].0 { return false }
         }
         out.push("{")
-        for k in 0..deduped.len() {
+        for k in 0..pairs.len() {
             if k > 0 { out.push(",") }
-            out.push(std.json.encode(deduped[k].0.clone()))
+            out.push(std.json.encode(pairs[k].0.clone()))
             out.push(":")
-            out.push(deduped[k].1.clone())
+            out.push(pairs[k].2.clone())
         }
         out.push("}")
         return true
@@ -455,7 +447,7 @@ priv fn forward_with_cache(
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     now_secs: u64,
 ) -> ForwardOutcome
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
     let scoped_request = request.clone()
     scoped_request.targets = targets.clone()
     let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config })
@@ -466,9 +458,9 @@ priv fn forward_with_cache(
         let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, cache_key.clone(), now_secs) })
         if hit is .Some(entry) {
             let response = cached_http_response(entry, "HIT")
-            let sent = try std.sys.Net.send(client, response)
+            let sent = send_plain_str_deadline(client, response, CLIENT_WRITE_TIMEOUT_MS)
             return ForwardOutcome {
-                forwarded: sent.is_ok(), status: entry.status, usage: .None, failovers: 0, cache: .Hit,
+                forwarded: sent, status: entry.status, usage: .None, failovers: 0, cache: .Hit,
                 upstream: entry.upstream, upstream_model: entry.upstream_model, provider: entry.provider,
             }
         }
@@ -492,8 +484,8 @@ priv fn forward_with_cache(
     }
     let response = cached_http_response(entry, "MISS")
     let _ = std.sync.Shared.with_mutex(cache, { mut c => cache_put(mut c, move entry, now_secs) })
-    std.sys.Net.send(client, response) catch {
-        std.sys.IoError { .. } => { result.forwarded = false }
+    if !send_plain_str_deadline(client, response, CLIENT_WRITE_TIMEOUT_MS) {
+        result.forwarded = false
     }
     result
 }
@@ -705,12 +697,13 @@ test "plain cache eligibility checks the resolved URL path and transport" {
     assert !targets_support_plain_cache([t.clone()], path)
 }
 
-test "canonical JSON keeps the last duplicate and bypasses oversized wide objects" {
-    let .Some(canonical) = canonicalize_json("{\"b\":1,\"a\":2,\"b\":3}") else {
+test "canonical JSON rejects duplicate keys and oversized wide objects" {
+    assert canonicalize_json("{\"b\":1,\"a\":2,\"b\":3}").is_none()
+    let .Some(canonical) = canonicalize_json("{\"b\":1,\"a\":2}") else {
         assert false
         return
     }
-    assert canonical == "{\"a\":2,\"b\":3}"
+    assert canonical == "{\"a\":2,\"b\":1}"
 
     let wide = "{"
     for i in 0u64..9000u64 {

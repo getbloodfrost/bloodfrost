@@ -233,8 +233,14 @@ pub fn validate_file_config(file: FileGatewayConfig) -> bool {
         }
     }
     for i in 0..file.mcp_servers.len() {
-        if file.mcp_servers[i].name.is_empty() || mcp_endpoint(file.mcp_servers[i].addr).is_none() {
+        let name = file.mcp_servers[i].name.trim()
+        if name.is_empty() || mcp_endpoint(file.mcp_servers[i].addr).is_none() {
             return false
+        }
+        let prefix = mcp_effective_prefix(file.mcp_servers[i])
+        for j in 0..i {
+            if file.mcp_servers[j].name.trim() == name { return false }
+            if mcp_effective_prefix(file.mcp_servers[j]) == prefix { return false }
         }
     }
     true
@@ -299,11 +305,12 @@ pub fn run_cli_action(action: CliAction) -> u8
 
 pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     needs { std.sys.Fs, std.sys.Env } {
+    let .Some(bootstrap_token) = bootstrap_token_from_env() else { return .None }
     if cfg.config_path.is_empty() {
         let resolved = cfg.clone()
         if resolved.allow_signup { resolved.file_config.allow_signup = true }
         resolved.allow_signup = resolved.file_config.allow_signup
-        resolved.bootstrap_token = bootstrap_token_from_env()
+        resolved.bootstrap_token = bootstrap_token
         return .Some(resolved)
     }
     let resolved = cfg.clone()
@@ -331,12 +338,20 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     resolved.allow_signup = file.allow_signup
     resolved.models = config_model_list(file)
     resolved.file_config = file
-    resolved.bootstrap_token = bootstrap_token_from_env()
+    resolved.bootstrap_token = bootstrap_token
     .Some(resolved)
 }
 
-priv fn bootstrap_token_from_env() -> str needs { std.sys.Env } {
-    (std.sys.Env.var("BLOODFROST_BOOTSTRAP_TOKEN") ?? "").trim().clone()
+// Unset means optional; present-but-blank fails closed so misconfiguration
+// cannot silently leave first-run bootstrap unprotected.
+priv fn bootstrap_token_from_env() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODFROST_BOOTSTRAP_TOKEN") {
+        .None => .Some(""),
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+        }
+    }
 }
 
 pub fn legacy_file_config(cfg: GatewayConfig) -> FileGatewayConfig {
@@ -551,6 +566,10 @@ test "config validation loads JSON and rejects malformed or invalid config" {
         assert read_valid_config("/invalid-gateway.json").is_none()
         std.sys.Fs.write("/bad-gateway.json", std.bytes.of_str("{not json"))?
         assert read_valid_config("/bad-gateway.json").is_none()
+
+        let dup_mcp = r#"{"listen":"localhost:8081","mcp_servers":[{"name":"one","addr":"http://localhost:9001","prefix":"shared"},{"name":"two","addr":"http://localhost:9002","prefix":"shared"}]}"#
+        std.sys.Fs.write("/dup-mcp.json", std.bytes.of_str(dup_mcp))?
+        assert read_valid_config("/dup-mcp.json").is_none()
     }
 }
 

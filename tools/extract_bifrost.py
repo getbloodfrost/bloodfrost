@@ -13,7 +13,9 @@ import datetime as dt
 import json
 import os
 import pathlib
+import secrets
 import sqlite3
+import stat
 import sys
 from typing import Any
 
@@ -442,6 +444,84 @@ def extract_bifrost_bundle(
     return bundle
 
 
+def _input_identities(input_paths: list[pathlib.Path]) -> set[tuple[int, int]]:
+    identities: set[tuple[int, int]] = set()
+    for path in input_paths:
+        try:
+            st = os.stat(path)
+            identities.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+    return identities
+
+
+def _write_output_safely(
+    out_path: pathlib.Path,
+    encoded: str,
+    input_paths: list[pathlib.Path],
+    input_ids: set[tuple[int, int]],
+) -> None:
+    resolved_out = out_path.resolve()
+    for input_path in input_paths:
+        if resolved_out == input_path.resolve():
+            raise ValueError("--out must not refer to an input file")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(out_path.parent, dir_flags)
+    try:
+        name = out_path.name
+        if not name or name in (".", ".."):
+            raise ValueError("--out must name a file")
+        # Reject symlinks and input aliases right before replacement (using dirfd).
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError("--out must not be a symlink")
+            if (st.st_dev, st.st_ino) in input_ids:
+                raise ValueError("--out must not refer to an input file")
+        tmp_name = f".{name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=dir_fd)
+        try:
+            payload = encoded.encode("utf-8")
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        try:
+            try:
+                st_now = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                st_now = None
+            if st_now is not None:
+                if stat.S_ISLNK(st_now.st_mode):
+                    raise ValueError("--out must not be a symlink")
+                if (st_now.st_dev, st_now.st_ino) in input_ids:
+                    raise ValueError("--out must not refer to an input file")
+            # Atomic rename replaces the directory entry itself without following a symlink.
+            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Extract Bifrost SQLite/JSON state into a JSON bundle for `bloodfrost import-bifrost`."
@@ -456,14 +536,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.config_db is None and args.logs_db is None and args.config_json is None:
         parser.error("provide at least one of --config-db, --logs-db, or --config-json")
 
+    input_paths = [
+        path
+        for path in (args.config_db, args.logs_db, args.config_json)
+        if path is not None
+    ]
+    input_ids = _input_identities(input_paths)
     if args.out is not None:
-        input_paths = [
-            path
-            for path in (args.config_db, args.logs_db, args.config_json)
-            if path is not None
-        ]
         resolved_out = args.out.resolve()
-        out_exists = args.out.exists()
+        out_exists = args.out.exists() or args.out.is_symlink()
         for input_path in input_paths:
             same_file = False
             if out_exists:
@@ -473,6 +554,8 @@ def main(argv: list[str] | None = None) -> int:
                     pass
             if resolved_out == input_path.resolve() or same_file:
                 parser.error("--out must not refer to an input file")
+        if args.out.is_symlink():
+            parser.error("--out must not be a symlink")
 
     bundle = extract_bifrost_bundle(
         config_db=args.config_db,
@@ -482,8 +565,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     encoded = json.dumps(bundle, indent=2) + "\n"
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(encoded, encoding="utf-8")
+        try:
+            _write_output_safely(args.out, encoded, input_paths, input_ids)
+        except ValueError as exc:
+            parser.error(str(exc))
     else:
         sys.stdout.write(encoded)
     return 0

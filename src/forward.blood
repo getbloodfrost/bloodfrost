@@ -113,6 +113,7 @@ priv struct Response {
     no_body: bool,
     is_sse: bool,
     cap_body: bool,
+    body_seen: bool,
 }
 
 priv fn new_response_framer() -> Response {
@@ -129,6 +130,7 @@ priv fn new_response_framer() -> Response {
         no_body: false,
         is_sse: false,
         cap_body: false,
+        body_seen: false,
     }
 }
 
@@ -363,14 +365,17 @@ priv fn consume(mut response: Response, mut line: std.bytes.Bytes, mut capture: 
                 line.clear()
             }
         } else if state == LENGTH {
+            response.body_seen = true
             push_usage_byte(mut capture, c)
             if response.remaining > 0 { response.remaining -= 1 }
             if response.remaining == 0 { response.state = DONE }
         } else if state == CHUNK_DATA {
+            response.body_seen = true
             push_usage_byte(mut capture, c)
             if response.remaining > 0 { response.remaining -= 1 }
             if response.remaining == 0 { response.state = CHUNK_CR }
         } else if state == UNFRAMED {
+            response.body_seen = true
             push_usage_byte(mut capture, c)
         } else if state == CHUNK_CR {
             if c == '\r' {
@@ -413,6 +418,7 @@ priv fn valid_translated_framing(response: Response) -> bool {
 }
 
 priv fn append_decoded_body_byte(mut response: Response, mut out_body: std.bytes.Bytes, c: u8) -> bool {
+    response.body_seen = true
     if response.cap_body && out_body.len() >= MAX_TRANSLATED_BODY {
         response.invalid = true
         response.state = UNFRAMED
@@ -504,19 +510,13 @@ priv fn hex_u64(n: u64) -> str {
 }
 
 priv fn send_http_chunk(client: std.os.Fd, payload: str) -> bool
-    needs { std.sys.Net } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if payload.is_empty() { return true }
-    let header = hex_u64(payload.len())
-    header.push("\r\n")
-    let ok = try {
-        std.sys.Net.send(client, header)?
-        std.sys.Net.send(client, payload)?
-        std.sys.Net.send(client, "\r\n")?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    ok
+    let framed = hex_u64(payload.len())
+    framed.push("\r\n")
+    framed.push(payload)
+    framed.push("\r\n")
+    send_plain_str_deadline(client, framed, CLIENT_WRITE_TIMEOUT_MS)
 }
 
 @derive(Copy)
@@ -576,25 +576,27 @@ priv fn client_disconnected(client: std.os.Fd, events: Vec<std.sys.PollEvent>) -
 
 // Bounds how long an attempt waits for upstream bytes. The first limit covers
 // the whole header block and the wait for the first body bytes, because some
-// servers send headers before prefill. The idle limit then restarts on each read.
+// servers send headers before prefill. Once body bytes arrive, the shorter
+// idle limit restarts on each read.
 @derive(Copy)
 priv struct ReadWindow {
     first_ms: u64 = UPSTREAM_HEADER_TIMEOUT_MS,
     idle_ms: u64 = UPSTREAM_IDLE_READ_TIMEOUT_MS,
     timer: std.time.Timer,
-    body_reads: u64 = 0,
+    body_started: bool = false,
 }
 
 priv fn window_limit(window: ReadWindow) -> u64 {
-    // The read that completes the headers may carry no body.
-    if window.body_reads > 1 { window.idle_ms } else { window.first_ms }
+    if window.body_started { window.idle_ms } else { window.first_ms }
 }
 
 priv fn window_advance(mut window: ReadWindow, response: Response) needs { std.sys.Clock } {
-    // A trickled header block must not extend its own deadline.
+    // Trickled or header-only reads must not extend the first-byte deadline.
     if response.state == HEADERS { return }
-    window.body_reads += 1
-    window.timer = std.time.Timer.start()
+    if response.body_seen || response.state == DONE {
+        window.body_started = true
+        window.timer = std.time.Timer.start()
+    }
 }
 
 @derive(Copy, Eq)
@@ -626,12 +628,12 @@ priv fn poll_peer_or_client(
 }
 
 priv fn consume_and_send(client: std.os.Fd, bytes: [u8], mut response: Response, mut line: std.bytes.Bytes, mut capture: UsageCapture) -> (bool, bool)
-    needs { std.sys.Net } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let (forward_len, done) = consume(mut response, mut line, mut capture, bytes)
     capture.status = response.status
     if forward_len > 0 {
-        std.sys.Net.send(client, bytes[0..forward_len]) catch {
-            std.sys.IoError { .. } => return (false, false)
+        if !send_plain_slice_deadline(client, bytes[0..forward_len], CLIENT_WRITE_TIMEOUT_MS) {
+            return (false, false)
         }
     }
     (true, done)
@@ -717,14 +719,14 @@ priv fn stream_response_passthrough(
 }
 
 priv fn fail_translated_response(client: std.os.Fd, move conn: UpstreamConn, mut capture: UsageCapture, sse_started: bool) -> (UpstreamConn, AttemptResult)
-    needs { std.sys.Net } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     capture.status = 502
     // HTTP status cannot be changed after an SSE response has started. Close
     // without a terminal chunk so clients cannot mistake truncation for [DONE].
     if sse_started { return (conn, .Stop) }
     let err_resp = json_error("502 Bad Gateway", "bad_gateway", "upstream returned a truncated or invalid response")
-    std.sys.Net.send(client, err_resp) catch {
-        std.sys.IoError { .. } => return (conn, .Stop)
+    if !send_plain_str_deadline(client, err_resp, CLIENT_WRITE_TIMEOUT_MS) {
+        return (conn, .Stop)
     }
     (conn, .Done)
 }
@@ -756,8 +758,8 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
         if use_sse {
             if !sse_started {
                 let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-                std.sys.Net.send(client, sse_head) catch {
-                    std.sys.IoError { .. } => return (conn, .Stop)
+                if !send_plain_str_deadline(client, sse_head, CLIENT_WRITE_TIMEOUT_MS) {
+                    return (conn, .Stop)
                 }
                 sse_started = true
             }
@@ -810,8 +812,8 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
             .Passthrough => "",
         }
         if !send_http_chunk(client, tail) { return (conn, .Stop) }
-        std.sys.Net.send(client, "0\r\n\r\n") catch {
-            std.sys.IoError { .. } => return (conn, .Stop)
+        if !send_plain_str_deadline(client, "0\r\n\r\n", CLIENT_WRITE_TIMEOUT_MS) {
+            return (conn, .Stop)
         }
         capture.latest = match mode {
             .AnthropicToOpenAi => openai_to_anthropic_sse_usage(oa_to_ant),
@@ -825,8 +827,8 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
     let .Ok(raw_body) = decoded else {
         capture.status = 502
         let err_resp = json_error("502 Bad Gateway", "bad_gateway", "upstream returned invalid UTF-8")
-        std.sys.Net.send(client, err_resp) catch {
-            std.sys.IoError { .. } => return (conn, .Stop)
+        if !send_plain_str_deadline(client, err_resp, CLIENT_WRITE_TIMEOUT_MS) {
+            return (conn, .Stop)
         }
         return (conn, .Done)
     }
@@ -839,8 +841,8 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
     }
     capture.latest = usage
     let http_resp = json_response(http_status_line(status_code), translated_body)
-    std.sys.Net.send(client, http_resp) catch {
-        std.sys.IoError { .. } => return (conn, .Stop)
+    if !send_plain_str_deadline(client, http_resp, CLIENT_WRITE_TIMEOUT_MS) {
+        return (conn, .Stop)
     }
     (conn, .Done)
 }
@@ -1249,5 +1251,9 @@ test "stalled upstreams end at their deadline and slow first bodies survive" {
         let (prefill, slept) = stall_probe(StallCase { prefix: head.clone(), late: "done", first_ms: 5000, idle_ms: 20 })?
         assert prefill is .Done
         assert slept >= 100
+        // Coalesced headers + first body byte must immediately switch to the idle limit.
+        let (coalesced, elapsed) = stall_probe(StallCase { prefix: "${head}a", first_ms: 5000, idle_ms: 50 })?
+        assert coalesced is .Stop
+        assert elapsed < 2000
     }
 }

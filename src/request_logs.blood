@@ -223,10 +223,11 @@ priv fn take_batch(mut hot: HotStore) -> LogBatch {
 
 priv fn merge_batch(mut records: Vec<RequestLog>, move batch: LogBatch, limit: u64) {
     let last = if records.is_empty() { 0u64 } else { records[records.len() - 1].id }
-    let id = last + batch.count - batch.entries.len()
+    let skipped = if batch.count > batch.entries.len() { batch.count - batch.entries.len() } else { 0u64 }
+    let id = sat_add_u64(last, skipped)
     loop {
         let .Some(log) = batch.entries.pop_front() else { break }
-        id += 1
+        id = sat_add_u64(id, 1)
         log.id = id
         log.request_id = "req_$id"
         records.push(move log)
@@ -276,8 +277,8 @@ priv fn publish_history(dir: str, mut h: History, store: view std.sync.Shared<st
     if !h.rewrite { refresh_history(dir, mut h, limit)? }
     let batch = std.sync.Shared.with_mutex(store, { mut hot => take_batch(mut hot) })
     let n = batch.count
-    let size = h.records.len() + n
-    if size > limit { h.excess += size - limit }
+    let size = sat_add_u64(h.records.len(), n)
+    if size > limit { h.excess = sat_add_u64(h.excess, size - limit) }
     merge_batch(mut h.records, move batch, limit)
     let compact = h.rewrite || h.excess >= 500 || n >= limit
     // A failed/partial append leaves the full desired window in memory.
@@ -375,4 +376,13 @@ test "journal unlink after flush does not resurrect deleted records" {
             assert records[0].model == "second"
         })?
     }
+}
+
+test "journal merge saturates IDs at u64 max instead of trapping" {
+    let records: Vec<RequestLog> = [RequestLog { id: std.u64.MAX, key_id: 1, team_id: 1, model: "m", status: 200 }]
+    let entries = std.VecDeque.new<RequestLog>()
+    entries.push_back(RequestLog { id: 0, key_id: 1, team_id: 1, model: "next", status: 200 })
+    merge_batch(mut records, LogBatch { entries: entries, count: 5 }, 10)
+    assert records.len() == 2
+    assert records[1].id == std.u64.MAX
 }

@@ -481,6 +481,14 @@ priv fn normalize_login_email(email: str) -> str {
     std.text.ascii_lower_str(email.trim())
 }
 
+// Keep every address throttled even if a legacy account exceeds MAX_EMAIL_BYTES.
+priv fn login_throttle_key(email: str) -> str {
+    let normalized = normalize_login_email(email)
+    if normalized.len() <= MAX_EMAIL_BYTES { return normalized }
+    let digest = std.enc.hex_str(std.crypto.sha256(normalized))
+    "sha256:$digest"
+}
+
 priv fn dummy_login_user() -> User {
     User {
         id: 0,
@@ -505,32 +513,79 @@ priv fn prune_login_failures(mut state: GatewayState, now: u64) {
     state.login_failures.retain({ failure => !failure.timestamps.is_empty() })
 }
 
-priv fn login_failure_count(state: GatewayState, email: str) -> u64 {
+priv fn active_failure_timestamps(timestamps: Vec<u64>, now: u64) -> u64 {
+    let count = 0u64
+    for stamp in timestamps {
+        if now < sat_add_u64(stamp, LOGIN_FAILURE_WINDOW_SECS) { count += 1 }
+    }
+    count
+}
+
+priv fn active_login_failure_count(state: GatewayState, email: str, now: u64) -> u64 {
+    let key = login_throttle_key(email)
     for failure in state.login_failures {
-        if failure.email == email { return failure.timestamps.len() }
+        if failure.email == key { return active_failure_timestamps(failure.timestamps, now) }
     }
     0
 }
 
-priv fn record_login_failure(mut state: GatewayState, email: str, now: u64) {
-    if email.len() > MAX_EMAIL_BYTES { return }
+priv fn active_login_table_saturated(state: GatewayState, email: str, now: u64) -> bool {
+    let key = login_throttle_key(email)
+    let active_entries = 0u64
+    for failure in state.login_failures {
+        let count = active_failure_timestamps(failure.timestamps, now)
+        if count == 0 { continue }
+        if failure.email == key { return false }
+        if count < LOGIN_FAILURE_LIMIT { return false }
+        active_entries += 1
+    }
+    active_entries >= MAX_LOGIN_FAILURE_ACCOUNTS
+}
+
+priv fn login_failure_count(state: GatewayState, email: str) -> u64 {
+    let key = login_throttle_key(email)
+    for failure in state.login_failures {
+        if failure.email == key { return failure.timestamps.len() }
+    }
+    0
+}
+
+priv fn login_table_saturated(state: GatewayState, email: str) -> bool {
+    if state.login_failures.len() < MAX_LOGIN_FAILURE_ACCOUNTS { return false }
+    let key = login_throttle_key(email)
+    for failure in state.login_failures {
+        if failure.email == key || failure.timestamps.len() < LOGIN_FAILURE_LIMIT { return false }
+    }
+    true
+}
+
+priv fn record_login_failure(mut state: GatewayState, email: str, now: u64) -> bool {
+    let key = login_throttle_key(email)
     for i in 0..state.login_failures.len() {
-        if state.login_failures[i].email == email {
+        if state.login_failures[i].email == key {
             state.login_failures[i].timestamps.push(now)
-            return
+            return true
         }
     }
     if state.login_failures.len() >= MAX_LOGIN_FAILURE_ACCOUNTS {
-        // Drop the least suspicious entry so spraying cannot lift a lockout.
-        let at = 0u64
-        for i in 1..state.login_failures.len() {
-            if state.login_failures[i].timestamps.len() < state.login_failures[at].timestamps.len() { at = i }
+        // Never evict an active lockout. Drop only the lowest non-locked entry.
+        let victim: Option<u64> = .None
+        for i in 0..state.login_failures.len() {
+            let count = state.login_failures[i].timestamps.len()
+            if count >= LOGIN_FAILURE_LIMIT { continue }
+            if victim is .Some(at) {
+                if count < state.login_failures[at].timestamps.len() { victim = .Some(i) }
+            } else {
+                victim = .Some(i)
+            }
         }
+        let .Some(at) = victim else { return false }
         let _ = state.login_failures.swap_remove(at) catch {
-            std.NotFound { .. } => return
+            std.NotFound { .. } => return false
         }
     }
-    state.login_failures.push(LoginFailure { email: email.clone(), timestamps: [now] })
+    state.login_failures.push(LoginFailure { email: key, timestamps: [now] })
+    true
 }
 
 // Older releases compared addresses byte for byte, so a stored directory may
@@ -555,7 +610,17 @@ priv fn email_taken(state: GatewayState, email: str) -> bool {
 }
 
 priv fn clear_login_failures(mut state: GatewayState, email: str) {
-    state.login_failures.retain({ failure => failure.email != email })
+    let key = login_throttle_key(email)
+    state.login_failures.retain({ failure => failure.email != key })
+}
+
+priv fn validate_email_length(email: str) -> bool {
+    let trimmed = email.trim()
+    !trimmed.is_empty() && trimmed.len() <= MAX_EMAIL_BYTES
+}
+
+priv fn invalid_email_response() -> str {
+    json_error("400 Bad Request", "invalid_email", "email must be non-empty and at most 320 characters")
 }
 
 priv fn validate_password(password: str) -> bool {
@@ -571,10 +636,9 @@ priv fn unauthorized() -> str {
 }
 
 priv fn bootstrap_token_allowed(headers: str, expected: str) -> bool {
-    expected.is_empty() || std.crypto.ct_eq(
-        std.bytes.of_str(request_header(headers, "x-bootstrap-token")),
-        std.bytes.of_str(expected),
-    )
+    if expected.is_empty() { return true }
+    let .Some(supplied) = strict_request_header(headers, "x-bootstrap-token") else { return false }
+    std.crypto.ct_eq(std.bytes.of_str(supplied), std.bytes.of_str(expected))
 }
 
 priv fn forbidden() -> str {
@@ -606,6 +670,7 @@ priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str
         if !state.users.is_empty() {
             json_error("409 Conflict", "conflict", "bootstrap already completed")
         } else {
+            if !validate_email_length(request.email) { return invalid_email_response() }
             if !validate_password(request.password) { return invalid_password() }
             let id = allocate_id(mut state)
             let user = make_user(id, NewUser {
@@ -633,43 +698,76 @@ priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str
 priv fn login(dir: str, body: str, secure: bool) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: CredentialsRequest = std.json.decode(body)?
-    let normalized = normalize_login_email(request.email)
-    let token = random_hex(24)?
+    let key = login_throttle_key(request.email)
     let now = now_epoch_secs()
-    let expires_at = sat_add_u64(now, 86400u64)
+    let snapshot = load_state(dir)?
+    let recent_failures = active_login_failure_count(snapshot, key, now)
+    if recent_failures > LOGIN_FAILURE_LIMIT {
+        // Already locked out and audited; refuse without taking the write lock or hashing.
+        return json_error("429 Too Many Requests", "rate_limited", "too many failed login attempts")
+    }
+    if recent_failures == LOGIN_FAILURE_LIMIT || active_login_table_saturated(snapshot, key, now) {
+        return transact(dir, { mut state =>
+            prune_login_failures(mut state, now)
+            let failures = login_failure_count(state, key)
+            if failures >= LOGIN_FAILURE_LIMIT {
+                if failures == LOGIN_FAILURE_LIMIT {
+                    // One entry per lockout. Counting this attempt silences the rest.
+                    let _ = record_login_failure(mut state, key.clone(), now)
+                    add_audit(mut state, AuditDetails {
+                        actor: key.clone(), action: "auth.login_rate_limited", target: key.clone(),
+                        detail: "10 failed logins in 5 minutes",
+                    })
+                }
+                return json_error("429 Too Many Requests", "rate_limited", "too many failed login attempts")
+            }
+            if login_table_saturated(state, key) {
+                return json_error("429 Too Many Requests", "rate_limited", "too many failed login attempts")
+            }
+            unauthorized()
+        })?
+    }
+    // Run Argon2id outside state.lock so concurrent failed logins cannot stall state writes.
+    let matched = login_user(snapshot, request.email.trim())
+    let password_ok = if matched.clone() is .Some(user) {
+        verify_password(user, request.password)
+    } else {
+        verify_password(dummy_login_user(), request.password)
+    }
+    let token = random_hex(24)?
+    let commit_now = now_epoch_secs()
+    let expires_at = sat_add_u64(commit_now, 86400u64)
     transact(dir, { mut state =>
-        prune_login_failures(mut state, now)
-        let failures = login_failure_count(state, normalized)
+        prune_login_failures(mut state, commit_now)
+        let failures = login_failure_count(state, key)
         if failures >= LOGIN_FAILURE_LIMIT {
             if failures == LOGIN_FAILURE_LIMIT {
                 // One entry per lockout. Counting this attempt silences the rest.
-                record_login_failure(mut state, normalized, now)
+                let _ = record_login_failure(mut state, key.clone(), commit_now)
                 add_audit(mut state, AuditDetails {
-                    actor: normalized.clone(), action: "auth.login_rate_limited", target: normalized.clone(),
+                    actor: key.clone(), action: "auth.login_rate_limited", target: key.clone(),
                     detail: "10 failed logins in 5 minutes",
                 })
             }
             return json_error("429 Too Many Requests", "rate_limited", "too many failed login attempts")
         }
-        let matched = login_user(state, request.email.trim())
-        let password_ok = if matched.clone() is .Some(user) {
-            verify_password(user, request.password)
-        } else {
-            verify_password(dummy_login_user(), request.password)
-        }
         if password_ok {
-            if matched.clone() is .Some(user) {
-                if user.disabled {
-                    return json_error("403 Forbidden", "forbidden", "user is disabled")
+            if matched.clone() is .Some(snap_user) && login_user(state, request.email.trim()) is .Some(user) {
+                if user.id == snap_user.id && std.crypto.ct_eq(std.bytes.of_str(user.password_hash), std.bytes.of_str(snap_user.password_hash)) {
+                    if user.disabled {
+                        return json_error("403 Forbidden", "forbidden", "user is disabled")
+                    }
+                    clear_login_failures(mut state, key.clone())
+                    let reply = cookie_response("200 OK", session_response_json(token, user), token, secure)
+                    let id = user.id
+                    state.sessions.push(Session { token: token.clone(), user_id: id, expires_at: expires_at })
+                    return reply
                 }
-                clear_login_failures(mut state, normalized.clone())
-                let reply = cookie_response("200 OK", session_response_json(token, user), token, secure)
-                let id = user.id
-                state.sessions.push(Session { token: token.clone(), user_id: id, expires_at: expires_at })
-                return reply
             }
         }
-        record_login_failure(mut state, normalized.clone(), now)
+        if !record_login_failure(mut state, key.clone(), commit_now) {
+            return json_error("429 Too Many Requests", "rate_limited", "too many failed login attempts")
+        }
         unauthorized()
     })?
 }
@@ -679,7 +777,17 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
     let request: PasswordRequest = std.json.decode(body)?
     if !validate_password(request.new_password) { return invalid_password() }
     let token = session_credential(header_block)
+    let snapshot = load_state(dir)?
+    let .Some(snap_actor) = principal(snapshot, token) else { return unauthorized() }
+    let snap_user: Option<User> = .None
+    for i in 0..snapshot.users.len() {
+        if snapshot.users[i].id == snap_actor.id { snap_user = .Some(snapshot.users[i].clone()) }
+    }
+    let .Some(candidate) = snap_user else { return unauthorized() }
+    // Verify and re-hash outside state.lock so Argon2id does not block state writes.
+    if !verify_password(candidate, request.current_password) { return unauthorized() }
     let salt = random_hex(16)?
+    let new_hash = hash_password(request.new_password, salt)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             let user_at: Option<u64> = .None
@@ -687,10 +795,9 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
                 if state.users[i].id == actor.id { user_at = .Some(i) }
             }
             if user_at is .Some(at) {
-                if verify_password(state.users[at], request.current_password) {
-                    let password_hash = hash_password(request.new_password.clone(), salt.clone())
+                if actor.id == candidate.id && std.crypto.ct_eq(std.bytes.of_str(state.users[at].password_hash), std.bytes.of_str(candidate.password_hash)) {
                     state.users[at].password_salt = salt.clone()
-                    state.users[at].password_hash = password_hash
+                    state.users[at].password_hash = new_hash.clone()
                     state.sessions.retain({ session => session.user_id != actor.id || std.crypto.ct_eq(session.token, token) })
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
@@ -744,6 +851,7 @@ priv fn me(dir: str, header_block: str) -> str
 priv fn create_user(dir: str, header_block: str, body: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: UserRequest = std.json.decode(body)?
+    if !validate_email_length(request.email) { return invalid_email_response() }
     if !validate_password(request.password) { return invalid_password() }
     let token = session_credential(header_block)
     let salt = random_hex(16)?
@@ -1336,8 +1444,8 @@ priv fn create_invitation(dir: str, header_block: str, body: str) -> str
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
-            } else if email.is_empty() || !email.contains("@") {
-                json_error("400 Bad Request", "invalid_email", "email must contain @")
+            } else if email.is_empty() || !email.contains("@") || email.len() > MAX_EMAIL_BYTES {
+                json_error("400 Bad Request", "invalid_email", "email must contain @ and be at most 320 characters")
             } else if !valid_role(request.role) {
                 json_error("400 Bad Request", "invalid_role", "role must be admin or member")
             } else {
@@ -1525,7 +1633,7 @@ priv fn signup(
     }
     let request: CredentialsRequest = std.json.decode(body)?
     let email = request.email.trim()
-    if email.is_empty() || !email.contains("@") || !validate_password(request.password) {
+    if email.is_empty() || !email.contains("@") || email.len() > MAX_EMAIL_BYTES || !validate_password(request.password) {
         return json_error("400 Bad Request", "invalid_signup", "valid email and a password of 8 to 128 characters are required")
     }
     let salt = random_hex(16)?
@@ -1770,8 +1878,9 @@ priv struct AdmissionRequest {
     stream: bool = false,
     playground_key: u64 = 0,
     mcp_server: Option<McpServerDef> = .None,
-    // Estimated cost. Zero marks traffic that consumes no tokens.
+    // Estimated reservation and concrete minimum floor for budget admission.
     tokens: u64 = DEFAULT_OUTPUT_TOKENS,
+    required_tokens: u64 = 0,
     in_flight: Vec<TokenReservation> = [],
 }
 
@@ -1780,21 +1889,61 @@ priv struct AdmissionRequest {
 priv const DEFAULT_OUTPUT_TOKENS: u64 = 4096
 // Inline images inflate a body far beyond its token count.
 priv const MAX_PROMPT_ESTIMATE: u64 = 131072
+// Small JSON envelopes carry structural overhead that is not prompt text.
+priv const PROMPT_FLOOR_MARGIN_BYTES: u64 = 256
 
-priv fn estimate_tokens(endpoint: str, body: str) -> u64 {
+@derive(Copy)
+priv struct TokenEstimate {
+    required: u64,
+    reserved: u64,
+}
+
+priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
     let raw = body.len() / 4 + 1
-    let prompt = if raw > MAX_PROMPT_ESTIMATE { MAX_PROMPT_ESTIMATE } else { raw }
-    if endpoint == "/v1/embeddings" { return prompt }
-    let doc = std.json.Doc.parse(body) ?? return sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS)
-    let output = 0u64
+    let has_inline_image = endpoint != "/v1/embeddings" && body.contains("data:image/")
+    let prompt = if has_inline_image && raw > MAX_PROMPT_ESTIMATE {
+        MAX_PROMPT_ESTIMATE
+    } else {
+        raw
+    }
+    let required_prompt = if has_inline_image || body.len() <= PROMPT_FLOOR_MARGIN_BYTES {
+        0u64
+    } else {
+        (body.len() - PROMPT_FLOOR_MARGIN_BYTES) / 4
+    }
+    if endpoint == "/v1/embeddings" {
+        return TokenEstimate { required: required_prompt, reserved: prompt }
+    }
+    let doc = std.json.Doc.parse(body) ?? return TokenEstimate {
+        required: required_prompt,
+        reserved: sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS),
+    }
+    let explicit_output = 0u64
     for name in ["max_tokens", "max_completion_tokens"] {
         let limit = doc_u64(doc.root(), name)
-        if limit > output { output = limit }
+        if limit > explicit_output { explicit_output = limit }
     }
-    if output == 0 { output = DEFAULT_OUTPUT_TOKENS }
     let choices = doc_u64(doc.root(), "n")
-    if choices > 1 { output = if output > std.u64.MAX / choices { std.u64.MAX } else { output * choices } }
-    sat_add_u64(prompt, output)
+    let scaled_explicit = if explicit_output > 0 && choices > 1 {
+        if explicit_output > std.u64.MAX / choices { std.u64.MAX } else { explicit_output * choices }
+    } else {
+        explicit_output
+    }
+    let output = if scaled_explicit > 0 {
+        scaled_explicit
+    } else if choices > 1 {
+        if DEFAULT_OUTPUT_TOKENS > std.u64.MAX / choices { std.u64.MAX } else { DEFAULT_OUTPUT_TOKENS * choices }
+    } else {
+        DEFAULT_OUTPUT_TOKENS
+    }
+    TokenEstimate {
+        required: sat_add_u64(required_prompt, scaled_explicit),
+        reserved: sat_add_u64(prompt, output),
+    }
+}
+
+priv fn estimate_tokens(endpoint: str, body: str) -> u64 {
+    estimate_request_tokens(endpoint, body).reserved
 }
 
 priv fn reserved_tokens(reservations: Vec<TokenReservation>, key_id: u64) -> u64 {
@@ -1874,11 +2023,17 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
         return reject_known(state, request, at, 429, "token_budget_exceeded")
     }
     if !ok { return reject_known(state, request, at, 429, "rpm_exceeded") }
-    let reserving = key.max_tokens > 0 && request.tokens > 0
-    if reserving && sat_add_u64(key.total_tokens, reserved_tokens(request.in_flight, key.id)) >= key.max_tokens {
-        let refused = reject_known(state, request, at, 429, "token_budget_exceeded")
-        refused.contended = true
-        return refused
+    let reserving = key.max_tokens > 0 && (request.tokens > 0 || request.required_tokens > 0)
+    if reserving {
+        let in_flight = reserved_tokens(request.in_flight, key.id)
+        let committed = sat_add_u64(key.total_tokens, in_flight)
+        if committed >= key.max_tokens || sat_add_u64(committed, request.required_tokens) > key.max_tokens {
+            let refused = reject_known(state, request, at, 429, "token_budget_exceeded")
+            refused.contended = in_flight > 0
+                && key.total_tokens < key.max_tokens
+                && sat_add_u64(key.total_tokens, request.required_tokens) <= key.max_tokens
+            return refused
+        }
     }
     state.keys[at].requests = sat_add_u64(state.keys[at].requests, 1)
     state.keys[at].last_used_at = now
@@ -1901,8 +2056,16 @@ priv fn authenticate_request(mut state: GatewayState, header: str, request: Admi
         return admit_key(mut state, request, at)
     }
     let .Some(token) = extract_gateway_key(header) else { return Admission {} }
+    // Fail closed if any revoked record or duplicate active record shares this secret.
+    let matched_at: Option<u64> = .None
     for i in 0..state.keys.len() {
-        if verify_secret(state.keys[i], token) { return admit_key(mut state, request, i) }
+        if secret_matches_hash(state.keys[i], token) {
+            if state.keys[i].revoked || matched_at.is_some() { return Admission {} }
+            matched_at = .Some(i)
+        }
+    }
+    if matched_at is .Some(at) && verify_secret(state.keys[at], token) {
+        return admit_key(mut state, request, at)
     }
     Admission {}
 }
@@ -2573,14 +2736,24 @@ test "login throttles normalized account failures and records an audit event" {
 
 test "login failure tracking is bounded and keeps active lockouts" {
     let state = empty_state()
-    for _ in 0..LOGIN_FAILURE_LIMIT { record_login_failure(mut state, "victim@example.test", 100) }
-    for i in 0..MAX_LOGIN_FAILURE_ACCOUNTS + 50 { record_login_failure(mut state, "spray$i@example.test", 100) }
+    for _ in 0..LOGIN_FAILURE_LIMIT { assert record_login_failure(mut state, "victim@example.test", 100) }
+    for i in 0..MAX_LOGIN_FAILURE_ACCOUNTS + 50 { let _ = record_login_failure(mut state, "spray$i@example.test", 100) }
     assert state.login_failures.len() == MAX_LOGIN_FAILURE_ACCOUNTS
     assert login_failure_count(state, "victim@example.test") == LOGIN_FAILURE_LIMIT
+    // Overlong addresses are still throttled via their fixed-size hash key.
     let long = ""
     for _ in 0..MAX_EMAIL_BYTES + 1 { long.push("a") }
-    record_login_failure(mut state, long, 100)
-    assert login_failure_count(state, long) == 0
+    assert record_login_failure(mut state, long, 100)
+    assert login_failure_count(state, long) == 1
+    // Saturating every slot with active lockouts must never evict an existing lockout.
+    let saturated = empty_state()
+    for _ in 0..LOGIN_FAILURE_LIMIT { assert record_login_failure(mut saturated, "victim@example.test", 100) }
+    for i in 1..MAX_LOGIN_FAILURE_ACCOUNTS {
+        for _ in 0..LOGIN_FAILURE_LIMIT { assert record_login_failure(mut saturated, "locked$i@example.test", 100) }
+    }
+    assert login_table_saturated(saturated, "extra@example.test")
+    assert !record_login_failure(mut saturated, "extra@example.test", 100)
+    assert login_failure_count(saturated, "victim@example.test") == LOGIN_FAILURE_LIMIT
     prune_login_failures(mut state, 400)
     assert state.login_failures.is_empty()
 }
@@ -2711,6 +2884,9 @@ test "bootstrap token comparison rejects missing and duplicate headers" {
     assert !bootstrap_token_allowed("", "secret")
     assert !bootstrap_token_allowed("X-Bootstrap-Token: wrong\r\n", "secret")
     assert !bootstrap_token_allowed("X-Bootstrap-Token: secret\r\nX-Bootstrap-Token: secret\r\n", "secret")
+    // Duplicate headers must fail even if the configured token equals the legacy sentinel.
+    assert !bootstrap_token_allowed("X-Bootstrap-Token: a\r\nX-Bootstrap-Token: b\r\n", "<invalid>")
+    assert bootstrap_token_allowed("X-Bootstrap-Token: <invalid>\r\n", "<invalid>")
 }
 
 test "bootstrap rejects short and overlong passwords" {
@@ -2774,4 +2950,53 @@ test "usage counters saturate instead of overflowing" {
     assert state.keys[0].prompt_tokens == std.u64.MAX
     assert state.keys[0].completion_tokens == std.u64.MAX
     assert state.keys[0].total_tokens == std.u64.MAX
+}
+
+test "token budget admission rejects explicit output and oversized prompts above cap" {
+    provide { std.sys.Clock.Live } {
+        let key = make_virtual_key(1, 1, "capped", "bfrost_capped")
+        key.max_tokens = 100
+        let team = Team { id: 1, name: "alpha", allowed_models: ["chat"], members: [] }
+        let state = GatewayState { users: [], sessions: [], teams: [team], keys: [key], audit_logs: [], next_id: 2 }
+
+        let big_out = "{\"model\":\"chat\",\"max_tokens\":1000}"
+        let est_out = estimate_request_tokens("/v1/chat/completions", big_out)
+        let denied_out = admit_key(mut state, AdmissionRequest {
+            endpoint: "/v1/chat/completions", model: "chat", tokens: est_out.reserved, required_tokens: est_out.required,
+        }, 0)
+        assert denied_out.status == 429 && !denied_out.contended
+
+        let big_prompt = "{\"model\":\"chat\",\"input\":\""
+        for _ in 0..800u64 { big_prompt.push("a") }
+        big_prompt.push("\"}")
+        let est_emb = estimate_request_tokens("/v1/embeddings", big_prompt)
+        let denied_emb = admit_key(mut state, AdmissionRequest {
+            endpoint: "/v1/embeddings", model: "chat", tokens: est_emb.reserved, required_tokens: est_emb.required,
+        }, 0)
+        assert denied_emb.status == 429 && !denied_emb.contended
+
+        // A small request with omitted max_tokens still fits on a 100-token cap.
+        let small = "{\"model\":\"chat\",\"messages\":[]}"
+        let est_small = estimate_request_tokens("/v1/chat/completions", small)
+        let ok = admit_key(mut state, AdmissionRequest {
+            endpoint: "/v1/chat/completions", model: "chat", tokens: est_small.reserved, required_tokens: est_small.required,
+        }, 0)
+        assert ok.status == 200
+    }
+}
+
+test "duplicate or revoked legacy keys sharing a secret fail closed" {
+    provide { std.sys.Clock.Live } {
+        let t1 = Team { id: 1, name: "one", allowed_models: ["chat"], members: [] }
+        let t2 = Team { id: 2, name: "two", allowed_models: ["chat"], members: [] }
+        let k1 = make_virtual_key(1, 1, "first", "bfrost_dup")
+        let k2 = make_virtual_key(2, 2, "second", "bfrost_dup")
+        let req = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat", tokens: 10, required_tokens: 10 }
+        let both_active = GatewayState { users: [], sessions: [], teams: [t1.clone(), t2.clone()], keys: [k1.clone(), k2.clone()], audit_logs: [], next_id: 3 }
+        assert authenticate_request(mut both_active, "Authorization: Bearer bfrost_dup\r\n", req).status == 401
+
+        let one_revoked = GatewayState { users: [], sessions: [], teams: [t1, t2], keys: [k1, k2], audit_logs: [], next_id: 3 }
+        one_revoked.keys[0].revoked = true
+        assert authenticate_request(mut one_revoked, "Authorization: Bearer bfrost_dup\r\n", req).status == 401
+    }
 }
