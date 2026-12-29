@@ -1,4 +1,4 @@
-import { ApiError, api, errorMessage } from "./api";
+import { ApiError, api, errorMessage, sessionGeneration, sessionSignal } from "./api";
 import type { LoginResponse } from "@/types";
 
 interface Descriptor {
@@ -60,11 +60,15 @@ function passkeyError(error: unknown): Error {
 
 export async function registerPasskey(name: string) {
   checkSupport();
+  const gen = sessionGeneration();
+  const signal = sessionSignal();
   const { challenge_id, challenge, user, excludeCredentials, ...options } = await api<Creation>(
-    "/api/auth/passkey/register/options", { method: "POST" },
+    "/api/auth/passkey/register/options", { method: "POST", signal },
   );
+  if (sessionGeneration() !== gen) throw new ApiError("Request cancelled", 0, "aborted");
   try {
     const credential = await navigator.credentials.create({
+      signal,
       publicKey: {
         ...options,
         challenge: decode(challenge),
@@ -72,10 +76,12 @@ export async function registerPasskey(name: string) {
         excludeCredentials: excludeCredentials.map(descriptor),
       },
     }) as PublicKeyCredential | null;
+    if (sessionGeneration() !== gen) throw new ApiError("Request cancelled", 0, "aborted");
     if (!credential) throw new Error("No passkey was created.");
     const response = credential.response as AuthenticatorAttestationResponse;
     await api("/api/auth/passkey/register/verify", {
       method: "POST",
+      signal,
       body: {
         challenge_id, name,
         response: {
@@ -92,17 +98,22 @@ export async function registerPasskey(name: string) {
 
 export async function signInWithPasskey(email: string): Promise<LoginResponse> {
   checkSupport();
+  const gen = sessionGeneration();
+  const signal = sessionSignal();
   const { challenge_id, challenge, allowCredentials, ...options } = await api<Assertion>(
-    "/api/auth/passkey/login/options", { method: "POST", auth: false, body: { email } },
+    "/api/auth/passkey/login/options", { method: "POST", auth: false, body: { email }, signal },
   );
+  if (sessionGeneration() !== gen) throw new ApiError("Request cancelled", 0, "aborted");
   try {
     const credential = await navigator.credentials.get({
+      signal,
       publicKey: { ...options, challenge: decode(challenge), allowCredentials: allowCredentials?.map(descriptor) },
     }) as PublicKeyCredential | null;
+    if (sessionGeneration() !== gen) throw new ApiError("Request cancelled", 0, "aborted");
     if (!credential) throw new Error("No matching passkey was found.");
     const response = credential.response as AuthenticatorAssertionResponse;
     return await api<LoginResponse>("/api/auth/passkey/login/verify", {
-      method: "POST", auth: false,
+      method: "POST", auth: false, signal,
       body: {
         challenge_id, credential_id: encode(credential.rawId),
         response: {

@@ -459,9 +459,11 @@ priv fn key_already_imported(state: GatewayState, team_id: u64, secret: str) -> 
     .None
 }
 
+// Any key in another team (active or revoked) blocks importing the same secret,
+// so re-importing backup data cannot resurrect a revoked credential across teams.
 priv fn key_in_other_team(state: GatewayState, team_id: u64, secret: str) -> Option<u64> {
     for i in 0..state.keys.len() {
-        if state.keys[i].team_id != team_id && !state.keys[i].revoked && key_matches_secret(state.keys[i].clone(), secret) {
+        if state.keys[i].team_id != team_id && key_matches_secret(state.keys[i].clone(), secret) {
             return .Some(state.keys[i].id)
         }
     }
@@ -552,14 +554,14 @@ priv fn import_governance(
             loop {
                 let .Some(team_node) = elems.next(teams) else { break }
                 if !team_node.is_object() { continue }
-                let source_id = str_field(team_node, "id")
-                let name = str_field(team_node, "name")
-                if name.is_empty() { name = source_id.clone() }
-                if name.is_empty() {
+                let source_id = str_field(team_node, "id").trim().clone()
+                let raw_name = str_field(team_node, "name").trim().clone()
+                if raw_name.is_empty() { raw_name = source_id.clone() }
+                let .Some(name) = normalize_team_name(raw_name) else {
                     push_skip(mut report, ImportSkipItem {
                         kind: "team",
-                        name: "",
-                        reason: "team is missing both id and name",
+                        name: raw_name,
+                        reason: "team name is blank or purely numeric",
                     })
                     continue
                 }
@@ -1371,4 +1373,18 @@ test "import skips duplicate active credentials across teams" {
         }
     }
     assert saw_duplicate
+
+    // Revoking the existing key must not allow re-importing the same secret into another team.
+    state.keys[0].revoked = true
+    let resurrected = apply_bifrost_json(r##"{
+        "governance": {
+            "teams": [{"id":"t2","name":"two"}, {"id":"t3","name":"42"}, {"id":"   ","name":"   "}],
+            "virtual_keys": [
+                {"id":"vk2","name":"revived","value":"sk-bf-shared","is_active":true,"team_id":"t2"}
+            ]
+        }
+    }"##, "/tmp/state", false, LOG_RETENTION, mut state)?
+    assert state.keys.len() == 1
+    assert resurrected.report.imported.virtual_keys == 0
+    assert state.teams.len() == 2
 }

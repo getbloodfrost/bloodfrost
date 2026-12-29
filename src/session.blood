@@ -1,6 +1,18 @@
 namespace mini_proxy
 
 // A repeated security header must never silently select a more permissive value.
+priv fn strict_request_header(headers: str, name: str) -> Option<str> {
+    let value: Option<str> = .None
+    for line in headers.split("\n") {
+        let .Ok(pair) = try line.split_once(":") else { continue }
+        if !std.text.eq_ignore_ascii_case(pair.before.trim(), name) { continue }
+        let trimmed = pair.after.trim()
+        if value.is_some() || trimmed.is_empty() { return .None }
+        value = .Some(trimmed.clone())
+    }
+    value
+}
+
 priv fn request_header(headers: str, name: str) -> str {
     let value = ""
     for line in headers.split("\n") {

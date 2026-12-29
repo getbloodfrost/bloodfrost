@@ -16,13 +16,13 @@ priv fn is_ui_route(method: str, path: str) -> bool {
 }
 
 priv fn send_payload_too_large(client: std.os.Fd)
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.send(client, json_error("413 Payload Too Large", "payload_too_large", "request body too large"))?
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    send_client_deadline(client, json_error("413 Payload Too Large", "payload_too_large", "request body too large"))?
 }
 
 priv fn send_header_too_large(client: std.os.Fd)
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.send(client, json_error("431 Request Header Fields Too Large", "header_too_large", "request headers too large"))?
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    send_client_deadline(client, json_error("431 Request Header Fields Too Large", "header_too_large", "request headers too large"))?
 }
 
 priv fn request_body_limit(request_line: str) -> u64 {
@@ -105,8 +105,16 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
         reply(client, "400 Bad Request")?
         return .None
     }
+    let body_timer = std.time.Timer.start()
     while has_length && bytes.len() - body_start < length {
-        match recv_plain_deadline(client, mut bytes, 4096, REQUEST_BODY_IDLE_TIMEOUT_MS) {
+        let elapsed = body_timer.elapsed_ms()
+        if elapsed >= REQUEST_BODY_TOTAL_TIMEOUT_MS {
+            reply(client, "408 Request Timeout")?
+            return .None
+        }
+        let left = REQUEST_BODY_TOTAL_TIMEOUT_MS - elapsed
+        let timeout_ms = if left < REQUEST_BODY_IDLE_TIMEOUT_MS { left } else { REQUEST_BODY_IDLE_TIMEOUT_MS }
+        match recv_plain_deadline(client, mut bytes, 4096, timeout_ms) {
             .Data { .. } => {},
             .Eof | .Error => return .None,
             .Timeout => {
@@ -342,7 +350,7 @@ priv fn forward_admitted(
     client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
     endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
     let timer = std.time.Timer.start()
     let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
     let elapsed = timer.elapsed_ms()
@@ -372,7 +380,7 @@ priv fn handle_v1_with_plugins(
     admission: AdmissionRequest,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, PluginHost } fails { std.sys.IoError } {
     let targets = configured_targets(cfg, req.model)
     if targets.is_empty() {
         reply(client, "404 Not Found")?
@@ -389,7 +397,7 @@ priv fn handle_v1_with_plugins(
     let auth = if admission.playground_key > 0 { AuthDecision.Pass } else { PluginHost.before_auth(req) }
     match auth {
         .Reject(rej) => {
-            std.sys.Net.send(client, rejection_http_response(rej))?
+            send_client_deadline(client, rejection_http_response(rej))?
             return
         },
         .Authenticate(principal) => {
@@ -401,7 +409,7 @@ priv fn handle_v1_with_plugins(
             let access = hot_admit(store, cfg.state_dir, req.header_block, admission)
             if access.status != 200 {
                 if access.status == 429 { metrics_inc_rate_limited(metrics) }
-                std.sys.Net.send(client, admission_error(access))?
+                send_client_deadline(client, admission_error(access))?
                 return
             }
             key_id = access.key_id
@@ -422,7 +430,7 @@ priv fn handle_v1_with_plugins(
         team_id: team_id,
     })
     if routed.rejected is .Some(rej) {
-        std.sys.Net.send(client, rejection_http_response(rej))?
+        send_client_deadline(client, rejection_http_response(rej))?
         return
     }
     let effective_targets: Vec<ResolvedTarget> = []
@@ -457,7 +465,7 @@ priv fn handle_v1_with_plugins(
             principal_subject: principal_subject,
             team_id: team_id,
         }, fwd.executed)
-        std.sys.Net.send(client, rejection_http_response(rej))?
+        send_client_deadline(client, rejection_http_response(rej))?
         return
     }
     let outcome = forward_admitted(client, store, cfg.state_dir, effective_targets, CacheForwardRequest {
@@ -493,23 +501,23 @@ priv fn handle_client_stateful(
         return
     }
     if is_ui_route(method, path) {
-        std.sys.Net.send(client, admin_html_response())?
+        send_client_deadline(client, admin_html_response())?
         return
     }
     if request_line == "GET /health HTTP/1.1" {
-        std.sys.Net.send(client, health_response())?
+        send_client_deadline(client, health_response())?
         return
     }
     if request_line == "GET /metrics HTTP/1.1" {
-        std.sys.Net.send(client, metrics_response(metrics))?
+        send_client_deadline(client, metrics_response(metrics))?
         return
     }
     if method == "GET" && (path == "/v1/models" || path == "/openai/v1/models" || path == "/anthropic/v1/models") {
-        std.sys.Net.send(client, models_response(configured_model_aliases(cfg)))?
+        send_client_deadline(client, models_response(configured_model_aliases(cfg)))?
         return
     }
     if (path == "/api/providers/health" || path == "/api/playground/chat") && !csrf_allowed(method, header) {
-        std.sys.Net.send(client, csrf_rejected())?
+        send_client_deadline(client, csrf_rejected())?
         return
     }
     if PluginHost.is_active() && !is_reserved_oss_route(path) {
@@ -520,22 +528,22 @@ priv fn handle_client_stateful(
             body: body.clone(),
             state_dir: cfg.state_dir.clone(),
         }) is .Some(custom) {
-            std.sys.Net.send(client, custom.http_response)?
+            send_client_deadline(client, custom.http_response)?
             return
         }
     }
     if (method == "GET" && path == "/api/providers") || (method == "POST" && path == "/api/providers/health") {
         let .Some(actor) = management_actor(cfg.state_dir, header) else {
-            std.sys.Net.send(client, unauthorized())?
+            send_client_deadline(client, unauthorized())?
             return
         }
         let file = if cfg.config_path.is_empty() { legacy_file_config(cfg) } else { cfg.file_config.clone() }
         if method == "GET" {
-            std.sys.Net.send(client, json_response("200 OK", std.json.encode(provider_document(file, is_admin(actor.role)))))?
+            send_client_deadline(client, json_response("200 OK", std.json.encode(provider_document(file, is_admin(actor.role)))))?
         } else if !is_admin(actor.role) {
-            std.sys.Net.send(client, forbidden())?
+            send_client_deadline(client, forbidden())?
         } else {
-            std.sys.Net.send(client, provider_health(file, body))?
+            send_client_deadline(client, provider_health(file, body))?
         }
         return
     }
@@ -551,11 +559,11 @@ priv fn handle_client_stateful(
                 })
             }
             if !valid {
-                std.sys.Net.send(client, unauthorized())?
+                send_client_deadline(client, unauthorized())?
                 return
             }
             let .Some(parsed) = playground_body(body) else {
-                std.sys.Net.send(client, json_error("400 Bad Request", "invalid_request", "invalid playground request"))?
+                send_client_deadline(client, json_error("400 Bad Request", "invalid_request", "invalid playground request"))?
                 return
             }
             parsed
@@ -563,9 +571,10 @@ priv fn handle_client_stateful(
             (0u64, body)
         }
         let model = model_name(payload) ?? ""
+        let estimate = estimate_request_tokens(path, payload)
         let admission = AdmissionRequest {
             endpoint: path.clone(), model: model.clone(), stream: request_wants_stream(payload), playground_key: key,
-            tokens: estimate_tokens(path, payload),
+            tokens: estimate.reserved, required_tokens: estimate.required,
         }
         let upstream_path = if playground { "/v1/chat/completions" } else { path }
         if PluginHost.is_active() {
@@ -576,14 +585,14 @@ priv fn handle_client_stateful(
         }
         let targets = configured_targets(cfg, model)
         if targets.is_empty() {
-            std.sys.Net.send(client, json_error("404 Not Found", "model_not_found", "unknown model"))?
+            send_client_deadline(client, json_error("404 Not Found", "model_not_found", "unknown model"))?
             return
         }
         metrics_inc_requests(metrics)
         let access = hot_admit(store, cfg.state_dir, header, admission)
         if access.status != 200 {
             if access.status == 429 { metrics_inc_rate_limited(metrics) }
-            std.sys.Net.send(client, admission_error(access))?
+            send_client_deadline(client, admission_error(access))?
             return
         }
         defer hot_release(store, access.key_id, access.reserved)
@@ -596,7 +605,7 @@ priv fn handle_client_stateful(
     if path.starts_with("/api/") {
         if method == "POST" && strip_query(path) == "/api/auth/passkey/login/options"
             && csrf_allowed(method, header) && !allow_login_options(window, now_epoch_secs()) {
-            std.sys.Net.send(client, json_error("429 Too Many Requests", "rate_limited", "Too many passkey requests. Try again in a minute."))?
+            send_client_deadline(client, json_error("429 Too Many Requests", "rate_limited", "Too many passkey requests. Try again in a minute."))?
             return
         }
         if hot_management(store, history, cfg.state_dir, ManagementRequest {
@@ -609,14 +618,14 @@ priv fn handle_client_stateful(
             default_signup_team: cfg.file_config.default_signup_team.clone(),
             bootstrap_token: cfg.bootstrap_token.clone(),
         }) is .Some(response) {
-            std.sys.Net.send(client, response)?
+            send_client_deadline(client, response)?
         } else {
             reply(client, "404 Not Found")?
         }
         return
     }
     if method == "POST" && path == "/mcp" {
-        std.sys.Net.send(client, handle_mcp_stateful(store, cfg, header, body))?
+        send_client_deadline(client, handle_mcp_stateful(store, cfg, header, body))?
         return
     }
     reply(client, "404 Not Found")?
@@ -638,27 +647,27 @@ priv fn handle_client(
         return
     }
     if is_ui_route(method, path) {
-        std.sys.Net.send(client, admin_html_response())?
+        send_client_deadline(client, admin_html_response())?
         return
     }
     if request_line == "GET /health HTTP/1.1" {
-        std.sys.Net.send(client, health_response())?
+        send_client_deadline(client, health_response())?
         return
     }
     if request_line == "GET /metrics HTTP/1.1" {
-        std.sys.Net.send(client, metrics_response(metrics))?
+        send_client_deadline(client, metrics_response(metrics))?
         return
     }
     if method == "GET" && (path == "/v1/models" || path == "/openai/v1/models" || path == "/anthropic/v1/models") {
-        std.sys.Net.send(client, models_response(configured_model_aliases(cfg)))?
+        send_client_deadline(client, models_response(configured_model_aliases(cfg)))?
         return
     }
     if request_line == "GET /api/providers HTTP/1.1" {
-        std.sys.Net.send(client, json_response("200 OK", providers_body(cfg)))?
+        send_client_deadline(client, json_response("200 OK", providers_body(cfg)))?
         return
     }
     if request_line == "POST /mcp HTTP/1.1" {
-        std.sys.Net.send(client, handle_mcp_stateless(cfg, body))?
+        send_client_deadline(client, handle_mcp_stateless(cfg, body))?
         return
     }
     let model = model_name(body) ?? ""
@@ -745,8 +754,9 @@ priv fn providers_body(cfg: GatewayConfig) -> str {
     }
 }
 
-priv fn reply(client: std.os.Fd, status: str) needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.send(client, "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+priv fn reply(client: std.os.Fd, status: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    send_client_deadline(client, "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
 }
 
 pub fn run_with_plugins(cfg: GatewayConfig) -> u8

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { MutationObserver, QueryClient } from "@tanstack/query-core";
-import { sessionGeneration } from "../src/lib/api";
+import { advanceSession, linkedSessionSignal, sessionGeneration } from "../src/lib/api";
 import { resetSessionUIForClient } from "../src/lib/auth";
 import { healthMutationOptions, queryKeys } from "../src/lib/queries";
 import type { HealthCheck } from "../src/types";
@@ -58,4 +58,18 @@ test("a health response from the previous session cannot populate the new cache"
     globalThis.fetch = originalFetch;
     client.clear();
   }
+});
+
+test("caller-owned signals abort when the session resets", () => {
+  const caller = new AbortController();
+  const linked = linkedSessionSignal(caller.signal);
+  expect(linked.aborted).toBe(false);
+  advanceSession();
+  expect(linked.aborted).toBe(true);
+  expect(caller.signal.aborted).toBe(false);
+
+  const callerOnly = new AbortController();
+  const second = linkedSessionSignal(callerOnly.signal);
+  callerOnly.abort();
+  expect(second.aborted).toBe(true);
 });

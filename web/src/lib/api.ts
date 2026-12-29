@@ -11,6 +11,22 @@ export function sessionSignal(): AbortSignal {
   return sessionController.signal;
 }
 
+// Links a caller-owned AbortSignal to the current session so resetSessionUI()
+// cancels caller-driven streams and ceremonies as well as default API calls.
+export function linkedSessionSignal(callerSignal?: AbortSignal): AbortSignal {
+  const session = sessionSignal();
+  if (!callerSignal) return session;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (session.aborted || callerSignal.aborted) {
+    controller.abort();
+    return controller.signal;
+  }
+  session.addEventListener("abort", abort, { once: true });
+  callerSignal.addEventListener("abort", abort, { once: true });
+  return controller.signal;
+}
+
 export interface SessionMutationContext {
   generation: number;
 }
@@ -62,9 +78,9 @@ interface Sent {
 async function send(path: string, opts: ApiOptions): Promise<Sent> {
   const headers: Record<string, string> = {};
   const session = opts.auth === false ? null : generation;
-  // Mutations normally have no caller-owned signal. Bind those requests to the
-  // current session so resetSessionUI() cancels them as well as clearing caches.
-  const signal = opts.auth === false ? opts.signal : opts.signal ?? sessionSignal();
+  // Bind every authenticated request to the current session so resetSessionUI()
+  // cancels caller-owned streams and ceremonies as well as default API calls.
+  const signal = opts.auth === false ? opts.signal : linkedSessionSignal(opts.signal);
   if (opts.method && opts.method !== "GET") headers["X-Bloodfrost-CSRF"] = "1";
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   try {
