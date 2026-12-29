@@ -175,9 +175,57 @@ priv fn exceeds_ceiling(requested: u64, ceiling: u64) -> bool {
     ceiling > 0 && requested > ceiling
 }
 
+priv fn member_cap(per_key: u64, slots: u64) -> u64 {
+    if slots == 0 { 0 } else if per_key > std.u64.MAX / slots { std.u64.MAX } else { per_key * slots }
+}
+
+// The member's latest open rate window and the requests left for one more key.
+// Usage of revoked keys counts until its window closes, whichever key it was on.
+priv fn member_window(state: GatewayState, team: Team, owner: u64) -> Option<(u64, u64)>
+    needs { std.sys.Clock } {
+    let per_key = team.default_key_rpm_limit
+    if per_key == 0 { return .None }
+    let slots = team.max_keys_per_member
+    let now = now_epoch_secs()
+    let start = 0u64
+    let used = 0u64
+    for key in state.keys {
+        if key.team_id != team.id || key.owner_user_id != owner { continue }
+        let open = key.window_count > 0 && now < sat_add_u64(key.window_start, 60)
+        if open && key.window_start > start { start = key.window_start }
+        if !key.revoked && slots > 0 {
+            // An active key may still spend its whole allowance this minute.
+            let allowance = if key.rpm_limit == 0 || key.rpm_limit > per_key { per_key } else { key.rpm_limit }
+            used = sat_add_u64(used, allowance)
+        } else if open {
+            used = sat_add_u64(used, key.window_count)
+        }
+    }
+    let cap = member_cap(per_key, if slots > 0 { slots } else { 1u64 })
+    .Some((start, if used >= cap { 0u64 } else { cap - used }))
+}
+
+// A replacement key continues the open window instead of starting a fresh one.
+priv fn inherit_member_window(state: GatewayState, team: Team, mut key: VirtualKey) needs { std.sys.Clock } {
+    let .Some((start, left)) = member_window(state, team, key.owner_user_id) else { return }
+    if start == 0 || key.rpm_limit <= left { return }
+    key.window_start = start
+    key.window_count = key.rpm_limit - left
+}
+
+// A revoked key that never served a request holds no usage to account for.
+// Dropping it keeps create-and-revoke loops from growing the state file.
+priv fn drop_unused_revoked_keys(mut state: GatewayState, team_id: u64, owner: u64) {
+    state.keys.retain({ key =>
+        key.team_id != team_id || key.owner_user_id != owner || !key.revoked
+            || key.requests > 0 || key.total_tokens > 0 || key.last_used_at > 0 || key.window_count > 0
+    })
+}
+
 // Called under the same exclusive lock as insertion so concurrent requests
 // cannot both claim the last available slot.
-priv fn apply_member_policy(state: GatewayState, at: u64, owner: u64, mut limits: VirtualKeyRequest) -> Option<str> {
+priv fn apply_member_policy(state: GatewayState, at: u64, owner: u64, mut limits: VirtualKeyRequest) -> Option<str>
+    needs { std.sys.Clock } {
     let team = state.teams[at]
     if !team.members_can_create_keys {
         return .Some(json_error("403 Forbidden", "member_key_creation_disabled", "Member key creation is disabled for this team."))
@@ -196,10 +244,216 @@ priv fn apply_member_policy(state: GatewayState, at: u64, owner: u64, mut limits
         || exceeds_ceiling(limits.rpm_limit, team.default_key_rpm_limit) {
         return .Some(json_error("403 Forbidden", "limit_exceeds_team_policy", "A key limit exceeds the team policy."))
     }
-    if limits.max_requests == 0 { limits.max_requests = team.default_key_max_requests }
-    if limits.max_tokens == 0 { limits.max_tokens = team.default_key_max_tokens }
+    let slot_multiplier = if team.max_keys_per_member > 0 { team.max_keys_per_member } else { 1u64 }
+    if team.default_key_max_requests > 0 {
+        let used_requests = 0u64
+        let remaining_active_requests = 0u64
+        for key in state.keys {
+            if key.team_id == team.id && key.owner_user_id == owner {
+                used_requests = sat_add_u64(used_requests, key.requests)
+                if !key.revoked && key.max_requests > key.requests {
+                    remaining_active_requests = sat_add_u64(remaining_active_requests, key.max_requests - key.requests)
+                }
+            }
+        }
+        let budget_cap = member_cap(team.default_key_max_requests, slot_multiplier)
+        let allocated_requests = sat_add_u64(used_requests, remaining_active_requests)
+        if allocated_requests >= budget_cap {
+            return .Some(json_error("429 Too Many Requests", "member_quota_exhausted", "Member request quota for this team is exhausted."))
+        }
+        let available_requests = budget_cap - allocated_requests
+        if limits.max_requests == 0 { limits.max_requests = team.default_key_max_requests }
+        if limits.max_requests > available_requests { limits.max_requests = available_requests }
+    }
+    if team.default_key_max_tokens > 0 {
+        let used_tokens = 0u64
+        let remaining_active_tokens = 0u64
+        for key in state.keys {
+            if key.team_id == team.id && key.owner_user_id == owner {
+                used_tokens = sat_add_u64(used_tokens, key.total_tokens)
+                if !key.revoked && key.max_tokens > key.total_tokens {
+                    remaining_active_tokens = sat_add_u64(remaining_active_tokens, key.max_tokens - key.total_tokens)
+                }
+            }
+        }
+        let budget_cap = member_cap(team.default_key_max_tokens, slot_multiplier)
+        let allocated_tokens = sat_add_u64(used_tokens, remaining_active_tokens)
+        if allocated_tokens >= budget_cap {
+            return .Some(json_error("429 Too Many Requests", "member_quota_exhausted", "Member token quota for this team is exhausted."))
+        }
+        let available_tokens = budget_cap - allocated_tokens
+        if limits.max_tokens == 0 { limits.max_tokens = team.default_key_max_tokens }
+        if limits.max_tokens > available_tokens { limits.max_tokens = available_tokens }
+    }
+    if member_window(state, team, owner) is .Some((_, 0)) {
+        return .Some(json_error("429 Too Many Requests", "member_rpm_exhausted", "Member rate limit for this team is currently exhausted. Try again in a minute."))
+    }
     if limits.rpm_limit == 0 { limits.rpm_limit = team.default_key_rpm_limit }
     .None
+}
+
+priv fn member_policy_state(default_requests: u64, default_tokens: u64, default_rpm: u64) -> GatewayState {
+    let key = make_virtual_key(1, 10, "old", "bfrost_old")
+    let team = Team {
+        id: 10,
+        name: "team",
+        allowed_models: [],
+        members: [],
+        max_keys_per_member: 1,
+        default_key_max_requests: default_requests,
+        default_key_max_tokens: default_tokens,
+        default_key_rpm_limit: default_rpm,
+    }
+    GatewayState { users: [], sessions: [], teams: [team], keys: [key], audit_logs: [], next_id: 2 }
+}
+
+test "revoked member keys cannot reset the request quota" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(100, 0, 0)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].max_requests = 100
+        state.keys[0].requests = 100
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let .Some(error) = apply_member_policy(state, 0, 7, mut limits) else {
+            assert false
+            return
+        }
+        assert error.starts_with("HTTP/1.1 429 Too Many Requests")
+        assert error.contains("member_quota_exhausted")
+    }
+}
+
+test "revoked member keys cannot reset the token quota" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 100, 0)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].max_tokens = 100
+        state.keys[0].total_tokens = 100
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let .Some(error) = apply_member_policy(state, 0, 7, mut limits) else {
+            assert false
+            return
+        }
+        assert error.starts_with("HTTP/1.1 429 Too Many Requests")
+        assert error.contains("member_quota_exhausted")
+    }
+}
+
+test "a revoked partially used key leaves only the remaining token budget" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 100, 0)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].max_tokens = 100
+        state.keys[0].total_tokens = 60
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let result = apply_member_policy(state, 0, 7, mut limits)
+        assert result.is_none()
+        assert limits.max_tokens == 40
+    }
+}
+
+test "a revoked key cannot bypass the member RPM window" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 0, 10)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].window_start = now_epoch_secs()
+        state.keys[0].window_count = 10
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let .Some(error) = apply_member_policy(state, 0, 7, mut limits) else {
+            assert false
+            return
+        }
+        assert error.starts_with("HTTP/1.1 429 Too Many Requests")
+        assert error.contains("member_rpm_exhausted")
+    }
+}
+
+test "a replacement key inherits the open RPM window" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 0, 10)
+        let start = now_epoch_secs()
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].window_start = start
+        state.keys[0].window_count = 9
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        assert apply_member_policy(state, 0, 7, mut limits).is_none()
+        let key = make_virtual_key(3, 10, "replacement", "bfrost_new")
+        key.owner_user_id = 7
+        key.rpm_limit = limits.rpm_limit
+        inherit_member_window(state, state.teams[0], mut key)
+        assert key.window_start == start && key.window_count == 9
+        // One request is left, then the member waits for the window to close.
+        let (first, window, count) = rpm_allows(key.rpm_limit, key.window_start, key.window_count, start)
+        assert first
+        assert !rpm_allows(key.rpm_limit, window, count, start).0
+        assert rpm_allows(key.rpm_limit, window, count, start + 60).0
+    }
+}
+
+test "staggered windows of several revoked keys all count toward the member RPM" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 0, 10)
+        state.teams[0].max_keys_per_member = 2
+        let now = now_epoch_secs()
+        for i in 0..2 {
+            if i > 0 { state.keys.push(state.keys[0].clone()) }
+            state.keys[i].id = i + 1
+            state.keys[i].owner_user_id = 7
+            state.keys[i].revoked = true
+            state.keys[i].window_start = now - i
+            state.keys[i].window_count = 10
+        }
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        assert apply_member_policy(state, 0, 7, mut limits) is .Some(_)
+        // A closed window no longer counts, so one slot is free again.
+        state.keys[1].window_start = now - 60
+        assert apply_member_policy(state, 0, 7, mut limits).is_none()
+        assert member_window(state, state.teams[0], 7) == .Some((now, 10))
+        // An active sibling reserves its own allowance.
+        state.keys[1].revoked = false
+        assert member_window(state, state.teams[0], 7) == .Some((now, 0))
+        assert member_window(state, state.teams[0], 8) == .Some((0, 20))
+    }
+}
+
+test "only unused revoked keys of the same member are dropped" {
+    let state = member_policy_state(0, 0, 0)
+    state.keys[0].owner_user_id = 7
+    state.keys[0].revoked = true
+    let used = state.keys[0].clone()
+    used.id = 2
+    used.requests = 1
+    let active = state.keys[0].clone()
+    active.id = 3
+    active.revoked = false
+    let foreign = state.keys[0].clone()
+    foreign.id = 4
+    foreign.owner_user_id = 8
+    state.keys.push(used)
+    state.keys.push(active)
+    state.keys.push(foreign)
+    drop_unused_revoked_keys(mut state, 10, 7)
+    assert state.keys.len() == 3
+    assert state.keys[0].id == 2 && state.keys[1].id == 3 && state.keys[2].id == 4
+}
+
+test "revoking an unused member key allows full replacement defaults" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(100, 100, 10)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let result = apply_member_policy(state, 0, 7, mut limits)
+        assert result.is_none()
+        assert limits.max_requests == 100
+        assert limits.max_tokens == 100
+        assert limits.rpm_limit == 10
+    }
 }
 
 @derive(std.Json)

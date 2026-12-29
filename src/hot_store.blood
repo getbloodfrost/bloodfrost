@@ -24,7 +24,41 @@ priv struct HotStore {
     pending: std.VecDeque<RequestLog>,
     reservations: Vec<TokenReservation> = [],
     queued: u64 = 0,
+    // Highest audit entry already handed to plugins.
+    audit_seen: u64 = 0,
     limit: u64,
+}
+
+priv fn latest_audit_id(state: GatewayState) -> u64 {
+    let latest = 0u64
+    for entry in state.audit_logs {
+        if entry.id > latest { latest = entry.id }
+    }
+    latest
+}
+
+// Claim every audit entry committed since the last call. The cursor moves under
+// the mutex, so concurrent requests never hand out the same entry twice. On a
+// read failure it stays put and the next call picks the entries up.
+priv fn take_new_audits(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str) -> Vec<AuditEntry>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let peer_state: Option<GatewayState> = if shared_directory(store) {
+        .Some(load_state(dir) ?? return [])
+    } else {
+        .None
+    }
+    std.sync.Shared.with_mutex(store, { mut hot =>
+        let fresh: Vec<AuditEntry> = []
+        if peer_state is .None { refresh_store(dir, mut hot) ?? return fresh }
+        let entries = if peer_state is .Some(state) { state.audit_logs.clone() } else { hot.state.audit_logs.clone() }
+        let seen = hot.audit_seen
+        for entry in entries {
+            if entry.id <= seen { continue }
+            if entry.id > hot.audit_seen { hot.audit_seen = entry.id }
+            fresh.push(entry.clone())
+        }
+        fresh
+    })
 }
 
 priv fn changed(a: std.sys.Stat, b: std.sys.Stat) -> bool {

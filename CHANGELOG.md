@@ -5,6 +5,13 @@ All notable changes to Bloodfrost follow [Conventional Commits](https://www.conv
 ## Unreleased
 
 ### Security
+- Ambiguous request framing is refused: bare CR or LF, folded headers, invalid header names, repeated or malformed `Content-Length`, and `Content-Length` with `Transfer-Encoding` return 400. `Transfer-Encoding` alone returns 501.
+- Streaming clients can no longer turn off usage reporting with `stream_options`, and successful responses without usage are charged an estimate.
+- Plugin route overrides never carry another upstream's credentials. Plugin-authenticated requests obey team model allowlists and appear in request logs. `on_audit` now receives every committed audit entry.
+- Unusable password hashing parameters fail closed, password hashing no longer runs under the state lock, and passkey login options evict the oldest challenge instead of refusing new ones.
+- Signing out while impersonating ends the administrator session too. Audit entries name the impersonating administrator in `impersonated_by`.
+- Session tokens are stored as hashes. Sessions from earlier releases keep working until they expire.
+- Member request, token and rate limits are cumulative per team, so replacing a revoked key no longer resets them.
 - Bounded every client, upstream and MCP wait, and stopped presenting truncated translated responses as complete.
 - Capped keys now reserve estimated tokens while requests are in flight, so concurrent requests cannot overspend the cap.
 - Added login throttling per address, an optional `BLOODFROST_BOOTSTRAP_TOKEN`, an 8 to 128 character password policy, session revocation when a user is disabled, and a limit on pending passkey registrations per user.
@@ -13,7 +20,7 @@ All notable changes to Bloodfrost follow [Conventional Commits](https://www.conv
 - The console neutralizes spreadsheet formulas in CSV exports and discards requests from a previous session. The Bifrost extractor refuses to overwrite its inputs, and the importer skips credentials already active in another team.
 
 ### Fixed
-- Streaming chat completions to `openai` and `openai_compat` upstreams now send `stream_options.include_usage` (unless the caller set `stream_options`), so request logs, budgets, and the Playground record real token counts. Callers receive the extra final usage chunk, whose `choices` array is empty.
+- Streaming chat completions to `openai` and `openai_compat` upstreams now send `stream_options.include_usage`, so request logs, budgets, and the Playground record real token counts. Callers receive the extra final usage chunk, whose `choices` array is empty.
 
 ### Added
 - **M10 (Lifecycle & Console v2):** Self-service `POST /api/auth/change-password`, admin `PUT /api/users/{id}/status` (disabled login & session rejection), `POST /api/virtual-keys/{id}/rotate` (immediate old-key invalidation), and full multi-section `/admin` console with Providers, Request Logs, and Account password management.

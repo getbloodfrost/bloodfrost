@@ -81,6 +81,7 @@ priv fn prepare_journal(dir: str, limit: u64) -> (HotStore, History)
             History { records: records, stamp: .Some(std.sys.Fs.stat(path)?) }
         })?
         let hot = HotStore {
+            audit_seen: latest_audit_id(state),
             stamp: std.sys.Fs.stat(state_file(dir))?, limit: limit,
             base: state.keys.clone(), state: state, pending: std.VecDeque.new<RequestLog>(),
         }

@@ -386,6 +386,117 @@ test "state and journal and their locks are owner only" {
     }
 }
 
+test "stop impersonation restores the matching parent session" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("impersonation_stop", { dir =>
+            let state = console_fixture()
+            state.sessions = [make_session(1, "stop-parent", now_epoch_secs() + 3600)]
+            save_state(dir, state)?
+            let started = start_impersonation(
+                dir, "Authorization: Bearer stop-parent\r\n", "{\"user_id\":2}",
+            )?
+            assert started.contains("200 OK")
+            let child_token = started.split("bf_session=")[1].split(";")[0].clone()
+            let stopped = stop_impersonation(
+                dir, "Cookie: bf_session=$child_token; bf_admin_session=stop-parent",
+            )?
+            assert stopped.contains("200 OK")
+            let saved = load_state(dir)?
+            assert principal(saved, "stop-parent").is_some()
+            assert principal(saved, child_token).is_none()
+        })?
+    }
+}
+
+test "logout during impersonation revokes parent and child sessions" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("impersonation_logout", { dir =>
+            let future = now_epoch_secs() + 3600
+            let state = GatewayState {
+                users: [
+                    User { id: 1, email: "admin@example.test", password_salt: "", password_hash: "", role: "admin" },
+                    User { id: 2, email: "member@example.test", password_salt: "", password_hash: "", role: "member" },
+                ],
+                sessions: [make_session(1, "parent-raw-token", future)],
+                teams: [], keys: [], audit_logs: [], next_id: 2,
+            }
+            save_state(dir, state)?
+            let started = start_impersonation(
+                dir, "Authorization: Bearer parent-raw-token\r\n", "{\"user_id\":2}",
+            )?
+            assert started.contains("200 OK")
+            let child_token = started.split("bf_session=")[1].split(";")[0].clone()
+            assert !child_token.is_empty()
+            let ended = logout(dir, "Authorization: Bearer $child_token\r\n")?
+            assert ended.contains("200 OK")
+            let saved = load_state(dir)?
+            assert principal(saved, "parent-raw-token").is_none()
+            assert principal(saved, child_token).is_none()
+            let persisted = std.sys.Fs.read_text(state_file(dir))?
+            assert !persisted.contains("parent-raw-token") && !persisted.contains(child_token)
+        })?
+    }
+}
+
+test "impersonated key mutations record admin attribution" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("impersonation_audit", { dir =>
+            let state = console_fixture()
+            state.sessions = [make_session(1, "audit-parent", now_epoch_secs() + 3600)]
+            save_state(dir, state)?
+            let started = start_impersonation(
+                dir, "Authorization: Bearer audit-parent\r\n", "{\"user_id\":2}",
+            )?
+            let child_token = started.split("bf_session=")[1].split(";")[0].clone()
+            let created = create_key(
+                dir, "Authorization: Bearer $child_token\r\n", "{\"team_id\":3,\"name\":\"child-key\"}",
+            )?
+            assert created.contains("201 Created")
+            let saved = load_state(dir)?
+            let entry = saved.audit_logs[saved.audit_logs.len() - 1]
+            assert entry.action == "key.create"
+            assert entry.impersonated_by == "admin@example.test"
+            let audit = governance_response(
+                dir, "Authorization: Bearer audit-parent\r\n",
+                GovernancePath { path: "/api/governance/audit-logs", query: "" },
+            )?
+            assert audit.contains("\"impersonated_by\":\"admin@example.test\"")
+        })?
+    }
+}
+
+test "legacy sessions authenticate and expired sessions are pruned on login" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("session_pruning", { dir =>
+            let future = now_epoch_secs() + 3600
+            let user = make_user(1, NewUser {
+                email: "user@example.test", password: "correct-password", role: "member",
+            }, "salt")
+            let state = GatewayState {
+                users: [user],
+                sessions: [
+                    Session { token: "legacy-active", user_id: 1, expires_at: future },
+                    Session { token: "expired", user_id: 1, expires_at: 1 },
+                ],
+                teams: [], keys: [], audit_logs: [], next_id: 2,
+            }
+            assert principal(state, "legacy-active").is_some()
+            save_state(dir, state)?
+            let response = login(dir, "{\"email\":\"user@example.test\",\"password\":\"correct-password\"}", false)?
+            assert response.contains("200 OK")
+            let doc = std.json.Doc.parse(response.split("\r\n\r\n")[1].clone())?
+            let .Some(token_value) = doc.root().get("token") else { assert false; return }
+            let .Some(raw_token) = token_value.as_str() else { assert false; return }
+            let saved = load_state(dir)?
+            assert saved.sessions.len() == 2
+            assert saved.sessions[0].token == "legacy-active"
+            assert saved.sessions[1].token == hash_session_token(raw_token)
+            let persisted = std.sys.Fs.read_text(state_file(dir))?
+            assert !persisted.contains("expired") && !persisted.contains(raw_token)
+        })?
+    }
+}
+
 priv fn exercise_store(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStore>>) -> u64
     needs { std.sys.Fs, std.sys.Clock } {
     let count = 0u64

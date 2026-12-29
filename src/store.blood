@@ -15,6 +15,8 @@ pub struct User {
 pub struct Session {
     pub impersonated_by_user_id: u64 = 0,
     pub impersonator_session_token_hash: str = "",
+    // Tagged hash of the bearer token. Sessions issued by older releases hold the
+    // raw value until they expire.
     pub token: str,
     pub user_id: u64,
     pub expires_at: u64 = 0,
@@ -92,6 +94,7 @@ pub struct AuditEntry {
     pub detail: str,
     pub timestamp: u64 = 0,
     pub target_label: str = "",
+    pub impersonated_by: str = "",
 }
 
 @derive(std.Json)
@@ -189,13 +192,17 @@ pub fn valid_role(role: str) -> bool {
     role == "admin" || role == "member"
 }
 
+pub fn valid_password_hash(hash: str) -> bool {
+    hash.len() == 73 && hash.starts_with("argon2id$")
+}
+
 pub fn hash_password(password: str, salt: str) -> str {
     let password_bytes = std.bytes.of_str(password)
     let salt_bytes = std.bytes.of_str(salt)
     if salt_bytes.len() < 8 {
         salt_bytes.resize_u8(8, 0u8)
     }
-    let tag: Vec<u8> = std.crypto.argon2id(password_bytes, salt_bytes, 16384u32, 2u32, 1u32, 32u64) ?? []
+    let tag: Vec<u8> = std.crypto.argon2id(password_bytes, salt_bytes, 16384u32, 2u32, 1u32, 32u64) ?? return ""
     let encoded = "argon2id$"
     encoded.push(std.enc.hex_str(tag))
     encoded
@@ -221,6 +228,35 @@ priv fn session_active(session: Session, now_secs: u64) -> bool {
     session.expires_at > 0 && now_secs < session.expires_at
 }
 
+// Never store an empty `token`. Older releases compare the field with the
+// presented credential, so an empty one would admit anonymous callers after a
+// rollback or while two versions share a directory.
+priv const SESSION_HASH_TAG: str = "blake3:"
+
+pub fn hash_session_token(raw: str) -> str {
+    let tagged = SESSION_HASH_TAG.clone()
+    tagged.push(hash_secret(raw, "session"))
+    tagged
+}
+
+pub fn make_session(user_id: u64, raw_token: str, expires_at: u64) -> Session {
+    Session {
+        user_id: user_id,
+        token: hash_session_token(raw_token),
+        expires_at: expires_at,
+    }
+}
+
+pub fn session_matches_token(session: Session, raw: str) -> bool {
+    if session.token.is_empty() || raw.is_empty() { return false }
+    let candidate = if session.token.starts_with(SESSION_HASH_TAG) { hash_session_token(raw) } else { raw.clone() }
+    std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(session.token))
+}
+
+pub fn prune_expired_sessions(mut state: GatewayState, now: u64) {
+    state.sessions.retain({ session => session_active(session, now) })
+}
+
 pub fn make_virtual_key(id: u64, team_id: u64, name: str, secret: str) -> VirtualKey {
     VirtualKey {
         id: id,
@@ -232,7 +268,9 @@ pub fn make_virtual_key(id: u64, team_id: u64, name: str, secret: str) -> Virtua
 }
 
 pub fn verify_password(user: User, password: str) -> bool {
+    if !valid_password_hash(user.password_hash) { return false }
     let candidate = hash_password(password, user.password_salt)
+    if !valid_password_hash(candidate) { return false }
     std.crypto.ct_eq(std.bytes.of_str(candidate), std.bytes.of_str(user.password_hash))
 }
 
@@ -240,15 +278,17 @@ pub struct NewUser {
     pub email: str,
     pub password: str,
     pub role: str,
+    pub password_hash: str = "",
 }
 
 pub fn make_user(id: u64, move request: NewUser, salt: str) -> User {
-    let NewUser { email, password, role } = request
+    let NewUser { email, password, role, password_hash } = request
+    let encoded = if password_hash.is_empty() { hash_password(password, salt) } else { password_hash }
     User {
         id: id,
         email: email,
         password_salt: salt.clone(),
-        password_hash: hash_password(password, salt),
+        password_hash: encoded,
         role: role,
     }
 }
@@ -327,8 +367,10 @@ pub fn transact(dir: str, f: (mut GatewayState) -> str from { f }) -> str
     std.sys.Fs.make_dir_all(dir)?
     with_private_lock(lock_file(dir), .Exclusive, { =>
         let state = read_state_file(dir)?
+        let before = std.json.encode(state)
         let result = f(mut state)
-        write_state_file(dir, state)?
+        let after = std.json.encode(state)
+        if after != before { write_state_file(dir, state)? }
         result
     })?
 }
@@ -349,6 +391,20 @@ test "password verification uses the stored salt" {
     }
     assert verify_password(user, "correct-secret")
     assert !verify_password(user, "wrong-secret")
+}
+
+test "password verification rejects malformed Argon2id hashes" {
+    let user = User {
+        id: 1,
+        email: "user@example.test",
+        password_salt: "test-salt",
+        password_hash: "argon2id$",
+        role: "member",
+    }
+    assert !valid_password_hash(user.password_hash)
+    assert !verify_password(user, "secret")
+    let valid = hash_password("secret", "test-salt")
+    assert valid_password_hash(valid)
 }
 
 test "user disabled defaults to false" {
@@ -393,6 +449,30 @@ test "argon2id prefix and session expiration" {
     assert !session_active(session, 100)
     assert !session_active(Session { token: "legacy", user_id: 1, expires_at: 0 }, 100)
     assert !session_active(Session { token: "zero", user_id: 1 }, 100)
+}
+
+test "session tokens are hashed with legacy fallback and pruning" {
+    let session = make_session(1, "raw-token", 101)
+    assert session.token == hash_session_token("raw-token")
+    assert !session.token.contains("raw-token")
+    assert session_matches_token(session, "raw-token")
+    assert !session_matches_token(session, "wrong-token")
+    // Reading the state file must not yield a usable credential, and older
+    // releases must never see a stored token that equals a missing one.
+    assert !session_matches_token(session, session.token)
+    assert !session.token.is_empty() && !session_matches_token(session, "")
+    let legacy = Session { token: "legacy-token", user_id: 1, expires_at: 101 }
+    assert session_matches_token(legacy, "legacy-token")
+    assert !session_matches_token(legacy, "")
+    let decoded: Session = std.json.decode("{\"token\":\"legacy-token\",\"user_id\":1,\"expires_at\":101}")?
+    assert session_matches_token(decoded, "legacy-token")
+    let state = GatewayState {
+        users: [],
+        sessions: [session, legacy, Session { token: "expired", user_id: 1, expires_at: 100 }],
+        teams: [], keys: [], audit_logs: [],
+    }
+    prune_expired_sessions(mut state, 100)
+    assert state.sessions.len() == 2
 }
 
 test "gateway state JSON round trip preserves records" {
@@ -500,6 +580,23 @@ test "legacy state JSON uses request and usage defaults" {
     assert log.completion_tokens == 0
     assert log.total_tokens == 0
     assert log.timestamp == 0
+}
+
+test "transactions skip unchanged state writes" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mini_proxy_transaction_noop", { dir =>
+            save_state(dir, empty_state())?
+            let before = std.sys.Fs.read_text(state_file(dir))?
+            let rejected = transact(dir, { mut _state => "rejected" })?
+            assert rejected == "rejected"
+            assert std.sys.Fs.read_text(state_file(dir))? == before
+            transact(dir, { mut state =>
+                state.next_id += 1
+                "changed"
+            })?
+            assert load_state(dir)?.next_id == 2
+        })?
+    }
 }
 
 test "durable state reloads from disk" {
