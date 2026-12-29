@@ -1,0 +1,111 @@
+name: Daily GitHub Metrics
+
+on:
+  schedule:
+    - cron: '15 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-github-metrics
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect daily metrics
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check optional private metrics repository configuration
+        id: config
+        env:
+          METRICS_REPO: ${{ vars.METRICS_REPO }}
+          METRICS_REPO_TOKEN: ${{ secrets.METRICS_REPO_TOKEN }}
+        run: |
+          if [[ -n "$METRICS_REPO" && -n "$METRICS_REPO_TOKEN" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out collector
+        uses: actions/checkout@v4
+
+      # METRICS_REPO is the optional private destination for daily.jsonl and
+      # README.md (including private traffic data when readable). Never publish
+      # private traffic metrics to public workflow artifacts or summaries.
+      - name: Check out private metrics repository
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.METRICS_REPO }}
+          path: _metrics_repo
+          token: ${{ secrets.METRICS_REPO_TOKEN }}
+          fetch-depth: 1
+
+      # When METRICS_REPO is configured, use METRICS_READ_TOKEN (or fall back
+      # to METRICS_REPO_TOKEN / github.token) to collect full metrics into the
+      # private repository. When unconfigured, use only github.token (public
+      # repo/release stats only; traffic is never published publicly).
+      - name: Collect daily snapshot
+        env:
+          CONFIGURED: ${{ steps.config.outputs.configured }}
+          GITHUB_TOKEN: ${{ steps.config.outputs.configured == 'true' && (secrets.METRICS_READ_TOKEN || secrets.METRICS_REPO_TOKEN || github.token) || github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p metrics
+          if [[ "$CONFIGURED" == "true" && -f _metrics_repo/daily.jsonl ]]; then
+            cp _metrics_repo/daily.jsonl metrics/daily.jsonl
+          fi
+          python3 scripts/collect_github_metrics.py \
+            --repo getbloodfrost/bloodfrost \
+            --out-jsonl metrics/daily.jsonl \
+            --out-md metrics/README.md
+
+      - name: Commit and push daily snapshot to private metrics repository
+        if: steps.config.outputs.configured == 'true'
+        working-directory: _metrics_repo
+        run: |
+          set -euo pipefail
+          cp ../metrics/daily.jsonl daily.jsonl
+          cp ../metrics/README.md README.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- daily.jsonl README.md
+          if git diff --cached --quiet; then
+            echo "No metrics changes to commit"
+            exit 0
+          fi
+          git commit -m "chore(metrics): update daily snapshot $(date -u +%F)"
+          branch="$(git branch --show-current)"
+          if [[ -z "$branch" ]]; then
+            branch="$(git ls-remote --symref origin HEAD | awk '$1 == "ref:" {sub("refs/heads/", "", $2); print $2; exit}')"
+          fi
+          if [[ -z "$branch" ]]; then
+            echo "Could not determine metrics repository branch" >&2
+            exit 1
+          fi
+          git push origin "HEAD:${branch}"
+
+      # Keep private traffic data out of public job summaries and artifacts.
+      - name: Write non-sensitive status to workflow summary
+        env:
+          CONFIGURED: ${{ steps.config.outputs.configured }}
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIGURED" == "true" ]]; then
+            echo "Daily GitHub metrics snapshot updated in the configured private metrics repository." >> "$GITHUB_STEP_SUMMARY"
+          else
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          lines = [ln for ln in pathlib.Path("metrics/daily.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+          snap = json.loads(lines[-1])
+          arch = snap.get("downloads_by_arch", {})
+          print(f"### Bloodfrost Public Release Metrics ({snap.get('date')})")
+          print(f"- Stars: **{snap.get('stars', 0)}** | Forks: **{snap.get('forks', 0)}** | Open issues: **{snap.get('open_issues', 0)}**")
+          print(f"- Total binary downloads: **{snap.get('total_binary_downloads', 0)}** "
+                f"(linux-x86_64: {arch.get('linux-x86_64', 0)}, linux-arm64: {arch.get('linux-arm64', 0)}, macos-arm64: {arch.get('macos-arm64', 0)})")
+          PY
+          fi
