@@ -274,6 +274,9 @@ main > section { border-top: 1px solid var(--rule); scroll-margin-top: 1rem }
 .perf-table { margin-top: 0; min-width: 34rem }
 .perf-table th, .perf-table td { padding: .75rem .9rem .75rem 0; white-space: nowrap }
 .perf-table th[scope="row"] { width: auto }
+.compare-table { margin-top: 0; min-width: 32rem }
+.compare-table th, .compare-table td { padding: .8rem 1rem .8rem 0 }
+.compare-table th[scope="row"] { width: 28% }
 .perf-note { margin-top: 1rem; font-size: .875rem; color: var(--muted) }
 .release-meta {
   display: flex;

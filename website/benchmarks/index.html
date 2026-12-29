@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Streaming SSE Benchmarks · Bloodfrost</title>
+  <meta name="description" content="Reproducible 1:1 streaming SSE gateway benchmarks comparing Bloodfrost and Bifrost across added TTFB, throughput, and RSS memory on NVMe and tmpfs.">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="canonical" href="https://www.bloodfrost.ai/benchmarks/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Bloodfrost">
+  <meta property="og:title" content="Streaming SSE Benchmarks · Bloodfrost">
+  <meta property="og:description" content="Reproducible 1:1 streaming SSE gateway benchmarks comparing Bloodfrost and Bifrost across added TTFB, throughput, and RSS memory on NVMe and tmpfs.">
+  <meta property="og:url" content="https://www.bloodfrost.ai/benchmarks/">
+  <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Bloodfrost, a single-binary AI gateway. The request inspector shows a successful failover and a live latency chart.">
+  <meta property="og:video" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.mp4">
+  <meta property="og:video:type" content="video/mp4">
+  <meta property="og:video:width" content="1200">
+  <meta property="og:video:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Streaming SSE Benchmarks · Bloodfrost">
+  <meta name="twitter:description" content="Reproducible 1:1 streaming SSE gateway benchmarks comparing Bloodfrost and Bifrost across added TTFB, throughput, and RSS memory on NVMe and tmpfs.">
+  <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
+  <meta name="twitter:image:alt" content="Bloodfrost, a single-binary AI gateway. The request inspector shows a successful failover and a live latency chart.">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <a class="brand" href="/"><picture><source srcset="/assets/bloodfrost-logo-dark.svg" media="(prefers-color-scheme: dark)"><img src="/assets/bloodfrost-logo-light.svg" alt="Bloodfrost" width="165" height="32"></picture></a>
+    <nav aria-label="Main">
+      <a href="/#features">Features</a>
+      <a href="/benchmarks/" aria-current="page">Benchmarks</a>
+      <a href="/downloads/">Downloads</a>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="/#editions">Editions</a>
+      <a class="repo" href="https://github.com/getbloodfrost/bloodfrost">
+        <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 10 5.6l4.5.65-3.25 3.17.77 4.48L8 11.78 3.98 13.9l.77-4.48L1.5 6.25 6 5.6Z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+        Star on GitHub
+      </a>
+    </nav>
+  </header>
+  <main class="guide">
+    <aside class="sidebar">
+      <nav aria-label="Benchmarks">
+        <p class="eyebrow">Benchmarks</p>
+        <a href="#summary" aria-current="page">Overview</a>
+        <div class="pagemap">
+          <a href="#nvme">Physical NVMe (btrfs)</a>
+          <a href="#sustained">Sustained flush check</a>
+          <a href="#tmpfs">tmpfs (/tmp)</a>
+          <a href="#methodology">Methodology &amp; caveats</a>
+          <a href="#reproduce">Reproduce locally</a>
+        </div>
+        <a href="/vs/bifrost/">Bloodfrost vs. Bifrost</a>
+        <a href="/downloads/">Downloads</a>
+        <a href="/docs/">Documentation</a>
+        <a href="/migrate/bifrost/" class="migration">Migrate from Bifrost</a>
+      </nav>
+    </aside>
+    <article id="main">
+      <p class="eyebrow">Benchmarks</p>
+      <h1 id="summary">Streaming SSE gateway benchmarks</h1>
+      <p class="lead">Reproducible 1:1 overhead measurements against a local <code>0 ms</code> mock SSE upstream — isolating pure gateway authentication, governance, forwarding, and streaming overhead from LLM token decoding.</p>
+
+      <div class="stats" aria-label="Headline benchmark numbers">
+        <div class="stat">
+          <strong>+42 µs</strong>
+          <span>Median added TTFB at <code>C = 1</code> on NVMe (vs. +403 µs)</span>
+        </div>
+        <div class="stat">
+          <strong>58,976 req/s</strong>
+          <span>NVMe streaming throughput at <code>C = 50</code> (3.7× Bifrost)</span>
+        </div>
+        <div class="stat">
+          <strong>7.3 MiB</strong>
+          <span>Post-burst <code>VmRSS</code> at <code>C = 50</code> (1/45 of Bifrost)</span>
+        </div>
+      </div>
+
+      <p class="note"><strong>Recorded baseline:</strong> Measured on Linux (AMD Ryzen 9 9950X, <code>GOMAXPROCS=4</code>), Bloodfrost <code>v0.1.0-alpha.59</code> (<code>bc686128</code>, Blood <code>0.0.25</code>, <code>BLOOD_CPU=generic</code>) vs. <code>maximhq/bifrost:latest</code> (pinned digest <code>1d0a243b…</code>). Both gateways ran with virtual-key authentication and persistent governance enabled. All numbers are medians of 3 trials with <strong>0 errors</strong>.</p>
+
+      <h2 id="nvme">Physical NVMe (encrypted btrfs)</h2>
+      <p>State stored on a physical encrypted NVMe btrfs mount. <code>Added vs direct</code> subtracts the <code>direct</code> mock percentile at the same concurrency.</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Physical NVMe streaming SSE benchmark results">
+        <table class="perf-table">
+          <thead>
+            <tr>
+              <th scope="col">C</th>
+              <th scope="col">Target</th>
+              <th scope="col">TTFB p50 / p95 / p99 (µs)</th>
+              <th scope="col">Added vs direct (µs)</th>
+              <th scope="col">Throughput</th>
+              <th scope="col">Post-burst RSS</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">1</th><td><code>direct</code></td><td>30 / 45 / 61</td><td>—</td><td>24,928 req/s</td><td>9.4 MiB</td></tr>
+            <tr><th scope="row">1</th><td><code>bloodfrost-vk</code></td><td><strong>70 / 103 / 129</strong></td><td><strong>+42 / +57 / +67</strong></td><td><strong>11,698 req/s</strong></td><td><strong>6.1 MiB</strong></td></tr>
+            <tr><th scope="row">1</th><td><code>bifrost-vk</code></td><td>433 / 525 / 616</td><td>+403 / +480 / +554</td><td>2,100 req/s</td><td>293.0 MiB</td></tr>
+            <tr><th scope="row">10</th><td><code>direct</code></td><td>82 / 154 / 194</td><td>—</td><td>98,035 req/s</td><td>10.3 MiB</td></tr>
+            <tr><th scope="row">10</th><td><code>bloodfrost-vk</code></td><td><strong>154 / 321 / 480</strong></td><td><strong>+74 / +190 / +232</strong></td><td><strong>41,906 req/s</strong></td><td><strong>7.0 MiB</strong></td></tr>
+            <tr><th scope="row">10</th><td><code>bifrost-vk</code></td><td>662 / 1,811 / 4,800</td><td>+585 / +1,613 / +4,638</td><td>9,625 req/s</td><td>303.0 MiB</td></tr>
+            <tr><th scope="row">50</th><td><code>direct</code></td><td>387 / 862 / 1,239</td><td>—</td><td>102,267 req/s</td><td>11.7 MiB</td></tr>
+            <tr><th scope="row">50</th><td><code>bloodfrost-vk</code></td><td><strong>628 / 1,375 / 1,904</strong></td><td><strong>+235 / +371 / +665</strong></td><td><strong>58,976 req/s</strong></td><td><strong>7.3 MiB</strong></td></tr>
+            <tr><th scope="row">50</th><td><code>bifrost-vk</code></td><td>2,257 / 4,965 / 5,967</td><td>+1,907 / +4,232 / +5,091</td><td>15,926 req/s</td><td>329.4 MiB</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="sustained">Sustained NVMe flush check</h2>
+      <p>Because Bloodfrost batches usage counters and request journal appends off inference workers every 250 ms while keeping admin, user, and key policy mutations synchronously <code>fsync</code>’d, short bursts can finish before the first background flush. An extended <strong>8,000-request NVMe run at <code>C = 1</code></strong> (<code>0.83 s</code>, spanning three 250 ms flush intervals) measured <strong><code>81 / 144 / 328 µs</code></strong> (<code>+46 / +63 / +90 µs</code> added vs. <code>direct</code>) on <code>bloodfrost-vk</code>.</p>
+
+      <h2 id="tmpfs">tmpfs (<code>/tmp</code>)</h2>
+      <p>Memory-backed storage isolates CPU, connection handling, and governance overhead from disk sync latency. Both stateless and virtual-key Bloodfrost modes are included.</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="tmpfs streaming SSE benchmark results">
+        <table class="perf-table">
+          <thead>
+            <tr>
+              <th scope="col">C</th>
+              <th scope="col">Target</th>
+              <th scope="col">TTFB p50 / p95 / p99 (µs)</th>
+              <th scope="col">Added vs direct (µs)</th>
+              <th scope="col">Throughput</th>
+              <th scope="col">Post-burst RSS</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">1</th><td><code>direct</code></td><td>32 / 45 / 63</td><td>—</td><td>24,114 req/s</td><td>9.5 MiB</td></tr>
+            <tr><th scope="row">1</th><td><code>bloodfrost-stateless</code></td><td>72 / 115 / 126</td><td>+40 / +66 / +56</td><td>11,381 req/s</td><td>6.1 MiB</td></tr>
+            <tr><th scope="row">1</th><td><code>bloodfrost-vk</code></td><td><strong>79 / 113 / 164</strong></td><td><strong>+48 / +67 / +102</strong></td><td><strong>10,604 req/s</strong></td><td><strong>6.2 MiB</strong></td></tr>
+            <tr><th scope="row">1</th><td><code>bifrost-vk</code></td><td>433 / 626 / 787</td><td>+401 / +577 / +718</td><td>1,880 req/s</td><td>270.2 MiB</td></tr>
+            <tr><th scope="row">10</th><td><code>direct</code></td><td>86 / 152 / 241</td><td>—</td><td>91,341 req/s</td><td>10.3 MiB</td></tr>
+            <tr><th scope="row">10</th><td><code>bloodfrost-stateless</code></td><td>139 / 279 / 365</td><td>+53 / +127 / +124</td><td>49,479 req/s</td><td>6.1 MiB</td></tr>
+            <tr><th scope="row">10</th><td><code>bloodfrost-vk</code></td><td><strong>136 / 295 / 360</strong></td><td><strong>+50 / +143 / +93</strong></td><td><strong>58,123 req/s</strong></td><td><strong>7.0 MiB</strong></td></tr>
+            <tr><th scope="row">10</th><td><code>bifrost-vk</code></td><td>662 / 1,843 / 2,689</td><td>+576 / +1,718 / +1,633</td><td>12,015 req/s</td><td>337.9 MiB</td></tr>
+            <tr><th scope="row">50</th><td><code>direct</code></td><td>342 / 890 / 1,324</td><td>—</td><td>107,939 req/s</td><td>11.7 MiB</td></tr>
+            <tr><th scope="row">50</th><td><code>bloodfrost-stateless</code></td><td>567 / 1,053 / 1,491</td><td>+264 / +312 / +526</td><td>71,579 req/s</td><td>6.2 MiB</td></tr>
+            <tr><th scope="row">50</th><td><code>bloodfrost-vk</code></td><td><strong>522 / 808 / 1,314</strong></td><td><strong>+181 / −132 / −378</strong></td><td><strong>74,009 req/s</strong></td><td><strong>7.3 MiB</strong></td></tr>
+            <tr><th scope="row">50</th><td><code>bifrost-vk</code></td><td>2,447 / 7,041 / 10,927</td><td>+2,143 / +4,490 / +5,762</td><td>14,619 req/s</td><td>366.3 MiB</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="perf-note">Negative <code>p95</code>/<code>p99</code> deltas at <code>C = 50</code> on tmpfs reflect distribution sampling noise under host load (~11) when subtracting separate trial percentiles.</p>
+
+      <h2 id="methodology">Methodology &amp; caveats</h2>
+      <ul>
+        <li><strong>Identical workload:</strong> Every request uses a fresh IPv4 loopback HTTP/1.1 TCP connection with the same streaming JSON payload. The mock upstream immediately flushes a content SSE event, stop event, usage chunk, and <code>[DONE]</code> without artificial delay.</li>
+        <li><strong>Fresh state per level:</strong> Each gateway starts fresh for each concurrency level (<code>C = 1, 10, 50</code>), running warmups followed by measured attempts. The runner fails on any transport error, non-200 response, incomplete stream, or upstream request count mismatch.</li>
+        <li><strong>TTFB definition:</strong> <code>ttfb_us</code> measures from before TCP dial until the first response byte arrives. Added TTFB subtracts the direct baseline percentile at the same concurrency.</li>
+        <li><strong>Memory sampling:</strong> <code>VmRSS</code> is sampled roughly half a second after each burst for the target process (the mock for <code>direct</code>, container PID 1 for Bifrost), excluding child processes and page cache.</li>
+        <li><strong>Real-world context:</strong> Against hosted LLM APIs or GPU inference, model prefill and token generation dominate end-to-end latency. Gateway overhead matters most for high-concurrency fan-out, agent loops, local vLLM/Ollama clusters, and memory-constrained hosts.</li>
+      </ul>
+
+      <h2 id="reproduce">Reproduce locally</h2>
+      <p>The entire harness is open source in <a href="https://github.com/getbloodfrost/bloodfrost/tree/main/benchmarks"><code>benchmarks/</code></a>. It runs on Linux with Python 3.10+, Go 1.20+, and Docker (only needed when including the optional Bifrost container) — no GPU or external API keys required.</p>
+      <div class="sample">
+        <div class="sample-bar">Quick 1:1 streaming comparison (Linux + Docker)</div>
+        <pre class="code-card"><code># Build Bloodfrost (or pass a downloaded release binary)
+(cd src &amp;&amp; TERM=dumb blood build --release -o /tmp/bloodfrost)
+
+# Shorter 1,000-request comparison (omit --requests for the full 14,000/level run;
+# pin the recorded Bifrost digest below to reproduce the baseline image)
+python3 -m benchmarks.ttfb \
+  --binary /tmp/bloodfrost \
+  --storage-dir ./bench-data \
+  --requests 1000 \
+  --warmup 100 \
+  --concurrency 1 10 50 \
+  --bifrost-image maximhq/bifrost@sha256:1d0a243bf1d1c3e52c4673e0b8a0fca937774c3172e46023d1b5865cde76352e</code></pre>
+      </div>
+      <p>See <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/benchmarks/README.md"><code>benchmarks/README.md</code></a> for full flags, live-GPU benchmarking with <code>benchmarks/bench.py</code>, and conntrack tuning details.</p>
+
+      <nav class="pager" aria-label="Continue reading">
+        <a href="/vs/bifrost/" rel="prev"><small>Compare</small>Bloodfrost vs. Bifrost</a>
+        <a href="/downloads/" rel="next"><small>Get started</small>Downloads</a>
+      </nav>
+    </article>
+  </main>
+  <footer>
+    <div><img src="/assets/bloodfrost-mark.svg" width="24" height="24" alt="Bloodfrost"> Apache-2.0</div>
+    <div>
+      <a href="/downloads/">Downloads</a>
+      <a href="/benchmarks/">Benchmarks</a>
+      <a href="/vs/bifrost/">vs. Bifrost</a>
+      <a href="/docs/">Docs</a>
+      <a href="/migrate/bifrost/">Migrate</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost">GitHub</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/SECURITY.md">Security</a>
+      <a href="/impressum/">Impressum</a>
+      <a href="/datenschutz/">Datenschutz</a>
+      <a href="/agb/">AGB</a>
+    </div>
+  </footer>
+
+  <template id="copy-button">
+    <button class="copy" type="button">
+      <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.3" fill="none" aria-hidden="true">
+        <rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>
+        <path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/>
+      </svg>
+      <span>Copy</span>
+    </button>
+  </template>
+  <div id="copy-status" class="sr-only" role="status"></div>
+</body>
+</html>
