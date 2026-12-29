@@ -175,9 +175,14 @@ priv fn exceeds_ceiling(requested: u64, ceiling: u64) -> bool {
     ceiling > 0 && requested > ceiling
 }
 
+priv fn member_cap(per_key: u64, slots: u64) -> u64 {
+    if slots == 0 { 0 } else if per_key > std.u64.MAX / slots { std.u64.MAX } else { per_key * slots }
+}
+
 // Called under the same exclusive lock as insertion so concurrent requests
 // cannot both claim the last available slot.
-priv fn apply_member_policy(state: GatewayState, at: u64, owner: u64, mut limits: VirtualKeyRequest) -> Option<str> {
+priv fn apply_member_policy(state: GatewayState, at: u64, owner: u64, mut limits: VirtualKeyRequest) -> Option<str>
+    needs { std.sys.Clock } {
     let team = state.teams[at]
     if !team.members_can_create_keys {
         return .Some(json_error("403 Forbidden", "member_key_creation_disabled", "Member key creation is disabled for this team."))
@@ -196,10 +201,162 @@ priv fn apply_member_policy(state: GatewayState, at: u64, owner: u64, mut limits
         || exceeds_ceiling(limits.rpm_limit, team.default_key_rpm_limit) {
         return .Some(json_error("403 Forbidden", "limit_exceeds_team_policy", "A key limit exceeds the team policy."))
     }
-    if limits.max_requests == 0 { limits.max_requests = team.default_key_max_requests }
-    if limits.max_tokens == 0 { limits.max_tokens = team.default_key_max_tokens }
+    let slot_multiplier = if team.max_keys_per_member > 0 { team.max_keys_per_member } else { 1u64 }
+    if team.default_key_max_requests > 0 {
+        let used_requests = 0u64
+        let remaining_active_requests = 0u64
+        for key in state.keys {
+            if key.team_id == team.id && key.owner_user_id == owner {
+                used_requests = sat_add_u64(used_requests, key.requests)
+                if !key.revoked && key.max_requests > key.requests {
+                    remaining_active_requests = sat_add_u64(remaining_active_requests, key.max_requests - key.requests)
+                }
+            }
+        }
+        let budget_cap = member_cap(team.default_key_max_requests, slot_multiplier)
+        let allocated_requests = sat_add_u64(used_requests, remaining_active_requests)
+        if allocated_requests >= budget_cap {
+            return .Some(json_error("429 Too Many Requests", "member_quota_exhausted", "Member request quota for this team is exhausted."))
+        }
+        let available_requests = budget_cap - allocated_requests
+        if limits.max_requests == 0 { limits.max_requests = team.default_key_max_requests }
+        if limits.max_requests > available_requests { limits.max_requests = available_requests }
+    }
+    if team.default_key_max_tokens > 0 {
+        let used_tokens = 0u64
+        let remaining_active_tokens = 0u64
+        for key in state.keys {
+            if key.team_id == team.id && key.owner_user_id == owner {
+                used_tokens = sat_add_u64(used_tokens, key.total_tokens)
+                if !key.revoked && key.max_tokens > key.total_tokens {
+                    remaining_active_tokens = sat_add_u64(remaining_active_tokens, key.max_tokens - key.total_tokens)
+                }
+            }
+        }
+        let budget_cap = member_cap(team.default_key_max_tokens, slot_multiplier)
+        let allocated_tokens = sat_add_u64(used_tokens, remaining_active_tokens)
+        if allocated_tokens >= budget_cap {
+            return .Some(json_error("429 Too Many Requests", "member_quota_exhausted", "Member token quota for this team is exhausted."))
+        }
+        let available_tokens = budget_cap - allocated_tokens
+        if limits.max_tokens == 0 { limits.max_tokens = team.default_key_max_tokens }
+        if limits.max_tokens > available_tokens { limits.max_tokens = available_tokens }
+    }
+    if team.default_key_rpm_limit > 0 {
+        let latest_window_start = 0u64
+        for key in state.keys {
+            if key.team_id == team.id && key.owner_user_id == owner && key.window_start > latest_window_start {
+                latest_window_start = key.window_start
+            }
+        }
+        if latest_window_start > 0 && now_epoch_secs() < sat_add_u64(latest_window_start, 60) {
+            let window_count = 0u64
+            for key in state.keys {
+                if key.team_id == team.id && key.owner_user_id == owner && key.window_start == latest_window_start {
+                    window_count = sat_add_u64(window_count, key.window_count)
+                }
+            }
+            if window_count >= member_cap(team.default_key_rpm_limit, slot_multiplier) {
+                return .Some(json_error("429 Too Many Requests", "member_rpm_exhausted", "Member rate limit for this team is currently exhausted. Try again in a minute."))
+            }
+        }
+    }
     if limits.rpm_limit == 0 { limits.rpm_limit = team.default_key_rpm_limit }
     .None
+}
+
+priv fn member_policy_state(default_requests: u64, default_tokens: u64, default_rpm: u64) -> GatewayState {
+    let key = make_virtual_key(1, 10, "old", "bfrost_old")
+    let team = Team {
+        id: 10,
+        name: "team",
+        allowed_models: [],
+        members: [],
+        max_keys_per_member: 1,
+        default_key_max_requests: default_requests,
+        default_key_max_tokens: default_tokens,
+        default_key_rpm_limit: default_rpm,
+    }
+    GatewayState { users: [], sessions: [], teams: [team], keys: [key], audit_logs: [], next_id: 2 }
+}
+
+test "revoked member keys cannot reset the request quota" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(100, 0, 0)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].max_requests = 100
+        state.keys[0].requests = 100
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let .Some(error) = apply_member_policy(state, 0, 7, mut limits) else {
+            assert false
+            return
+        }
+        assert error.starts_with("HTTP/1.1 429 Too Many Requests")
+        assert error.contains("member_quota_exhausted")
+    }
+}
+
+test "revoked member keys cannot reset the token quota" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 100, 0)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].max_tokens = 100
+        state.keys[0].total_tokens = 100
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let .Some(error) = apply_member_policy(state, 0, 7, mut limits) else {
+            assert false
+            return
+        }
+        assert error.starts_with("HTTP/1.1 429 Too Many Requests")
+        assert error.contains("member_quota_exhausted")
+    }
+}
+
+test "a revoked partially used key leaves only the remaining token budget" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 100, 0)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].max_tokens = 100
+        state.keys[0].total_tokens = 60
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let result = apply_member_policy(state, 0, 7, mut limits)
+        assert result.is_none()
+        assert limits.max_tokens == 40
+    }
+}
+
+test "a revoked key cannot bypass the member RPM window" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 0, 10)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        state.keys[0].window_start = now_epoch_secs()
+        state.keys[0].window_count = 10
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let .Some(error) = apply_member_policy(state, 0, 7, mut limits) else {
+            assert false
+            return
+        }
+        assert error.starts_with("HTTP/1.1 429 Too Many Requests")
+        assert error.contains("member_rpm_exhausted")
+    }
+}
+
+test "revoking an unused member key allows full replacement defaults" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(100, 100, 10)
+        state.keys[0].owner_user_id = 7
+        state.keys[0].revoked = true
+        let limits = VirtualKeyRequest { team_id: 10, name: "replacement" }
+        let result = apply_member_policy(state, 0, 7, mut limits)
+        assert result.is_none()
+        assert limits.max_requests == 100
+        assert limits.max_tokens == 100
+        assert limits.rpm_limit == 10
+    }
 }
 
 @derive(std.Json)
