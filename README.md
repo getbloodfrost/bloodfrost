@@ -23,16 +23,16 @@
 
 ## Features
 
-- **6 Providers & Protocol Translation** — Route across `openai`, `anthropic`, `gemini`, `openrouter`, `azure_openai`, and `openai_compat` (vLLM, Ollama) with OpenAI ↔ Anthropic translation between `/v1/chat/completions` and `/v1/messages`, `/v1/embeddings` routing for compatible OpenAI embeddings upstreams, upstream TLS 1.3, incremental SSE streaming, automatic failover on connect failure / `502`/`503`/`504`, and `GET /api/providers`.
-- **MCP Gateway** — Expose upstream Model Context Protocol servers through one JSON-RPC endpoint (`POST /mcp`) with per-server tool prefixing and team-scoped access (`allowed_teams`).
-- **Accounts, Teams, Passkeys & RBAC** — Zero-DB file-locked state (`--state DIR`) with Argon2id password hashing, HttpOnly cookie sessions, WebAuthn passkeys, team invitations, admin impersonation, global & team admin roles, per-user key/log isolation inside shared teams, and admin-only audit logs.
-- **Virtual Keys, Budgets & Rate Limits** — `bfrost_`-prefixed keys with instant rotation, revocation, expiration, per-team/key model allowlists, live JSON + SSE token accounting, and `max_requests` / `max_tokens` / `rpm_limit` (`429 Too Many Requests`) enforcement.
-- **Response Cache, Metrics & Metadata-Only Logging** — Bounded in-memory exact-match caching, unauthenticated Prometheus metrics at `GET /metrics`, and metadata-only request logging (with `--zero-log` to enforce metadata-only policy and redact freeform log text).
-- **Embedded Admin Console & Playground** — Self-contained `/admin` console (zero external CDN requests) covering Overview, Models & Providers, Virtual Keys, Teams, Users & Invites, Analytics, Request Logs, Audit Logs, Playground, and account Passkeys.
+- **6 Providers & Translation** — Route `openai`, `anthropic`, `gemini`, `openrouter`, `azure_openai`, and `openai_compat` (vLLM, Ollama) with OpenAI ↔ Anthropic translation (`/v1/chat/completions` and `/v1/messages`), `/v1/embeddings` routing, upstream TLS 1.3, incremental SSE streaming, and automatic failover.
+- **MCP Gateway** — Expose upstream Model Context Protocol servers through one JSON-RPC endpoint (`POST /mcp`) with tool prefixing and team allowlists.
+- **Accounts, Passkeys & RBAC** — Zero-DB file-locked state (`--state DIR`) with Argon2id passwords, HttpOnly sessions, WebAuthn passkeys, team invitations, admin impersonation, and team/user isolation.
+- **Virtual Keys, Budgets & Rate Limits** — `bfrost_` keys with instant rotation, expiration, model allowlists, live JSON + SSE token accounting, and request/token/RPM caps (`429`).
+- **Cache, Metrics & Metadata-Only Logging** — Bounded in-memory exact-match cache, unauthenticated Prometheus `/metrics`, and metadata-only request logs (`--zero-log` to enforce metadata-only policy and redact freeform log text).
+- **Embedded Admin Console** — Zero-CDN `/admin` UI for Overview, Models & Providers, Virtual Keys, Teams, Users & Invites, Analytics, Request Logs, Audit Logs, Playground, and Passkeys.
 
 ## Performance
 
-Measured 1:1 against a local `0 ms` mock SSE upstream on Linux (AMD Ryzen 9 9950X, encrypted NVMe btrfs), median of 3 trials with **0 errors** and virtual-key auth + persistent governance enabled on both gateways (`v0.1.0-alpha.59` built with Blood `0.0.25` vs `maximhq/bifrost:latest`):
+1:1 against a local `0 ms` mock SSE upstream on Linux (Ryzen 9 9950X, encrypted NVMe btrfs), median of 3 trials, **0 errors**, virtual-key auth and persistent governance enabled on both gateways (`v0.1.0-alpha.59` on Blood `0.0.25` vs `maximhq/bifrost:latest`):
 
 | Concurrency (Streaming SSE) | Bloodfrost VK added TTFB (`p50` / `p99`) | Bifrost VK added TTFB (`p50` / `p99`) | Throughput (Bloodfrost vs Bifrost) | Post-burst RSS (`VmRSS`) |
 | --- | ---: | ---: | ---: | ---: |
@@ -40,17 +40,17 @@ Measured 1:1 against a local `0 ms` mock SSE upstream on Linux (AMD Ryzen 9 9950
 | `C = 10` | **`+74` / `+232 µs`** | `+585` / `+4,638 µs` | **`41,906`** vs `9,625 req/s` (**4.4×**) | **`7.0`** vs `303 MiB` |
 | `C = 50` | **`+235` / `+665 µs`** | `+1,907` / `+5,091 µs` | **`58,976`** vs `15,926 req/s` (**3.7×**) | **`7.3`** vs `329 MiB` (**1/45 the RSS**) |
 
-Both gateways ran over IPv4 loopback with fresh HTTP/1.1 connections and immediate SSE flushes. Short bursts can complete before a 250 ms usage/log flush; admin, user, and key policy mutations remain synchronously `fsync`'d. See [benchmarks/README.md](benchmarks/README.md) for pinned digests, sustained NVMe flush checks, tmpfs results, and one-command reproduction instructions.
+Short bursts can complete before a 250 ms usage/log flush; admin, user, and key policy mutations remain synchronously `fsync`'d. See [benchmarks/README.md](benchmarks/README.md) for pinned digests, sustained flush checks, and reproduction steps.
 
 ## Quickstart
 
-### 1. Install a prebuilt binary
+### 1. Install
 
-Download a release archive for Linux (`x86_64`, `arm64`) or macOS (`arm64`) from [GitHub Releases](https://github.com/getbloodfrost/bloodfrost/releases) and verify its checksum:
+Download a prebuilt archive for Linux (`x86_64`, `arm64`) or macOS (`arm64`) from [GitHub Releases](https://github.com/getbloodfrost/bloodfrost/releases):
 
 ```sh
 # Replace VERSION and ARCH (linux-x86_64, linux-arm64, or macos-arm64) as needed
-VERSION=0.1.0-alpha.66
+VERSION=0.1.0-alpha.68
 ARCH=linux-x86_64
 BASE="https://github.com/getbloodfrost/bloodfrost/releases/download/v${VERSION}"
 PKG="bloodfrost-${VERSION}-${ARCH}"
@@ -64,7 +64,19 @@ cd "${PKG}"
 ```
 
 <details>
-<summary>Or build from source (requires Blood 0.0.26)</summary>
+<summary>Run with Docker (GHCR)</summary>
+
+```sh
+docker run --rm -p 127.0.0.1:8081:8081 \
+  -v bloodfrost-data:/data \
+  -v "$PWD/gateway.json:/config/gateway.json:ro" \
+  ghcr.io/getbloodfrost/bloodfrost:v0.1.0-alpha.68
+```
+
+</details>
+
+<details>
+<summary>Build from source (requires Blood 0.0.26)</summary>
 
 ```sh
 git clone https://github.com/getbloodfrost/bloodfrost.git
@@ -76,9 +88,9 @@ cd ..
 
 </details>
 
-### 2. Start the gateway
+### 2. Run & bootstrap
 
-Point Bloodfrost at a local OpenAI-compatible inference engine (for example vLLM on `127.0.0.1:8000` or Ollama on `127.0.0.1:11434`), replacing `mistral-5-nano` with your upstream model ID:
+Point Bloodfrost at a local OpenAI-compatible upstream (for example vLLM on `127.0.0.1:8000` or Ollama on `127.0.0.1:11434`, replacing `mistral-5-nano` with your model ID), or use `--validate-config gateway.json` and `--config gateway.json` for multi-provider failover, caching, and MCP:
 
 ```sh
 ./bloodfrost \
@@ -88,16 +100,7 @@ Point Bloodfrost at a local OpenAI-compatible inference engine (for example vLLM
   --state ~/.local/state/bloodfrost
 ```
 
-For multi-provider failover, response caching, and MCP servers, write a `gateway.json` file (see [Configuration](https://www.bloodfrost.ai/docs/configuration/)), validate it, and start with `--config`:
-
-```sh
-./bloodfrost --validate-config gateway.json
-./bloodfrost --config gateway.json
-```
-
-### 3. Bootstrap and send a request
-
-Open `http://127.0.0.1:8081/admin`. On a fresh state directory, the console opens **Set up Bloodfrost** — use **Create administrator** to bootstrap the initial admin account. If you set `BLOODFROST_BOOTSTRAP_TOKEN` to lock down first-run setup, bootstrap via the API (`POST /api/auth/bootstrap` with `X-Bootstrap-Token`) since the console form does not send that header. Then create a team with an allowed model and issue a `bfrost_` virtual key:
+Open `http://127.0.0.1:8081/admin` (**Set up Bloodfrost** → **Create administrator**; if you set `BLOODFROST_BOOTSTRAP_TOKEN`, bootstrap via `POST /api/auth/bootstrap` with `X-Bootstrap-Token` instead). Create a team with an allowed model, issue a `bfrost_` virtual key, and send a request:
 
 ```sh
 curl -sS http://127.0.0.1:8081/v1/chat/completions \
@@ -106,31 +109,9 @@ curl -sS http://127.0.0.1:8081/v1/chat/completions \
   -d '{"model":"local/mistral","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-See [Getting Started](https://www.bloodfrost.ai/docs/) for OpenAI, Anthropic, Python, and JavaScript client examples.
+**Docs:** [Getting Started & Configuration](https://www.bloodfrost.ai/docs/) · [Console & Governance API](docs/console-v2-api.md) · [OpenAPI](docs/openapi.json) · [Enterprise Architecture](docs/enterprise-architecture.md)
 
-## Migrating from Bifrost
-
-Bloodfrost includes a zero-dependency importer (`bloodfrost import-bifrost`) that transfers teams, `sk-bf-*` virtual keys (accepted via both `Authorization: Bearer` and `x-bf-vk`), 1-minute RPM limits, usage totals, and request/audit logs into a fresh state directory while reporting every skipped item.
-
-To extract from Bifrost SQLite databases read-only, use [`tools/extract_bifrost.py`](tools/extract_bifrost.py) (Python 3.9+, stdlib-only; available in a source checkout or downloaded separately — not included in release archives). Because the extracted bundle can contain plaintext keys, write it to a private directory with restricted permissions and delete it after verification:
-
-```sh
-umask 077
-mkdir -p ./bifrost-migration
-python3 tools/extract_bifrost.py \
-  --config-db /path/to/config.db \
-  --logs-db /path/to/logs.db \
-  --out ./bifrost-migration/bundle.json
-
-# Preview what transfers vs. what is skipped, then re-run without --dry-run
-./bloodfrost import-bifrost \
-  --input ./bifrost-migration/bundle.json \
-  --state ~/.local/state/bloodfrost-migrated \
-  --out-config ./migrated-gateway.json \
-  --dry-run
-```
-
-See the [Bifrost Migration Guide](https://www.bloodfrost.ai/migrate/bifrost/) for full coverage details and zero-downtime cutover steps.
+**Migrating from Bifrost?** Use `bloodfrost import-bifrost --dry-run` (plus [`tools/extract_bifrost.py`](tools/extract_bifrost.py) for SQLite databases; Python 3.9+, not bundled in release archives) to transfer teams, `sk-bf-*` keys (`Bearer` and `x-bf-vk`), 1-minute RPM limits, usage, and logs into a fresh state directory — see the [Bifrost Migration Guide](https://www.bloodfrost.ai/migrate/bifrost/).
 
 ## Editions
 
@@ -143,28 +124,19 @@ Bloodfrost follows an open-core model: the single-binary gateway in this reposit
 > **Interested in Bloodfrost Enterprise or Bloodfrost Cloud?**
 > Contact **[contact@bloodfrost.ai](mailto:contact@bloodfrost.ai)** for commercial licensing, Enterprise evaluation, or Bloodfrost Cloud early access, or see [bloodfrost.ai/#editions](https://www.bloodfrost.ai/#editions).
 
-## Documentation & API
-
-- **[bloodfrost.ai/docs](https://www.bloodfrost.ai/docs/)** — Getting Started, Configuration, API & Metrics, and Architecture guides
-- **[docs/console-v2-api.md](docs/console-v2-api.md)** — Console and governance API guide (sessions, passkeys, impersonation, budgets, timeouts, backup/drain semantics)
-- **[docs/openapi.json](docs/openapi.json)** — Machine-readable OpenAPI schema
-- **[docs/enterprise-architecture.md](docs/enterprise-architecture.md)** — Open-core boundary, plugin hook contract (`src/plugin.blood`), and Ed25519 license format
-- **[benchmarks/README.md](benchmarks/README.md)** — Benchmark harness, methodology, and full results
-
-## Project Layout
-
-- `src/` — Blood 0.0.26 gateway source, plugin hook SDK (`src/plugin.blood`), and unit tests
-- `web/` — Embedded React + TypeScript `/admin` console (bundled into `src/admin_ui.blood`)
-- `docs/` — Console/governance API guide, OpenAPI schema, and enterprise/plugin architecture specifications
-- `tools/` — Read-only Bifrost SQLite extractor (`tools/extract_bifrost.py`)
-- `benchmarks/` — Reproducible HTTP/SSE throughput, TTFB, and RSS benchmark suite
-- `website/` — Static marketing site and hosted documentation (`www.bloodfrost.ai`)
-- `AGENTS.md` — Engineering, security, and Conventional Commits guidelines
-
 ## Contributing
 
-Bloodfrost is issues-first: file a structured [bug report or feature request](https://github.com/getbloodfrost/bloodfrost/issues/new/choose). Pull requests are accepted from maintainers and invited collaborators. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [AGENTS.md](AGENTS.md). All commits and pull request titles follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/).
+Bloodfrost is **issues-first**:
+
+- **Bug reports & feature requests:** Open a structured issue at [GitHub Issues](https://github.com/getbloodfrost/bloodfrost/issues/new/choose).
+- **Pull requests:** Restricted to repository maintainers and invited collaborators. Unsolicited pull requests are closed — describe the bug or proposal in an issue so maintainers can reproduce and land a clean-room change.
+- **Clean-room & commits:** All code, tests, docs, and UI assets must be original clean-room work, and all commits and PR titles follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/).
+- **Security vulnerabilities:** Do not open public issues. Report privately to **[security@bloodfrost.ai](mailto:security@bloodfrost.ai)** or via a [GitHub Security Advisory](https://github.com/getbloodfrost/bloodfrost/security/advisories/new) — see [SECURITY.md](SECURITY.md).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for the full contributor agreement, maintainer workflow, and verification gate.
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE). Bloodfrost is an independent clean-room open-source project.
+This repository (**Bloodfrost OSS**) is licensed under the **[Apache License 2.0](LICENSE)** — free to use, modify, and distribute for personal and commercial projects.
+
+Bloodfrost is an independent clean-room open-source project. Commercial **Bloodfrost Enterprise** plugins and **Bloodfrost Cloud** are developed and licensed separately under an open-core model.
