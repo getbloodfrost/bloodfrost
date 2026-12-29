@@ -140,6 +140,17 @@ priv struct AuditDetails {
     action: str,
     target: str,
     detail: str,
+    impersonated_by: str = "",
+}
+
+priv fn impersonated_by_for_session(state: GatewayState, token: str) -> str needs { std.sys.Clock } {
+    if token.is_empty() { return "" }
+    let .Some(child) = impersonation(state, token) else { return "" }
+    if !valid_impersonator(state, child, now_epoch_secs()) { return "" }
+    if session_user(state, child.impersonated_by_user_id) is .Some(admin) && is_admin(admin.role) {
+        return admin.email.clone()
+    }
+    ""
 }
 
 priv fn audit_label(state: GatewayState, audit: AuditDetails) -> str {
@@ -159,7 +170,7 @@ priv fn audit_label(state: GatewayState, audit: AuditDetails) -> str {
 
 priv fn add_audit(mut state: GatewayState, move audit: AuditDetails) needs { std.sys.Clock } {
     let label = audit_label(state, audit)
-    let AuditDetails { actor, action, target, detail } = audit
+    let AuditDetails { actor, action, target, detail, impersonated_by } = audit
     let id = allocate_id(mut state)
     state.audit_logs.push(AuditEntry {
         id: id,
@@ -169,6 +180,7 @@ priv fn add_audit(mut state: GatewayState, move audit: AuditDetails) needs { std
         action: action,
         target: target,
         detail: detail,
+        impersonated_by: impersonated_by,
     })
 }
 
@@ -428,7 +440,7 @@ priv fn principal(state: GatewayState, token: str) -> Option<User>
     needs { std.sys.Clock } {
     let now_secs = now_epoch_secs()
     for i in 0..state.sessions.len() {
-        if std.crypto.ct_eq(state.sessions[i].token, token) && session_active(state.sessions[i], now_secs) {
+        if session_matches_token(state.sessions[i], token) && session_active(state.sessions[i], now_secs) {
             for j in 0..state.users.len() {
                 if state.users[j].id == state.sessions[i].user_id {
                     if state.users[j].disabled { return .None }
@@ -631,6 +643,10 @@ priv fn invalid_password() -> str {
     json_error("400 Bad Request", "invalid_password", "password must be between 8 and 128 characters")
 }
 
+priv fn invalid_password_hash() -> str {
+    json_error("500 Internal Server Error", "password_hash", "password hashing failed")
+}
+
 priv fn unauthorized() -> str {
     json_error("401 Unauthorized", "unauthorized", "authentication required")
 }
@@ -664,25 +680,34 @@ priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str
         return json_error("403 Forbidden", "bootstrap_token_required", "a valid X-Bootstrap-Token header is required")
     }
     let request: CredentialsRequest = std.json.decode(body)?
+    let snapshot = load_state(dir)?
+    if !snapshot.users.is_empty() {
+        return json_error("409 Conflict", "conflict", "bootstrap already completed")
+    }
+    if !validate_email_length(request.email) { return invalid_email_response() }
+    if !validate_password(request.password) { return invalid_password() }
     let salt = random_hex(16)?
+    let password_hash = hash_password(request.password, salt)
+    if !valid_password_hash(password_hash) { return invalid_password_hash() }
     let token = random_hex(24)?
     transact(dir, { mut state =>
         if !state.users.is_empty() {
             json_error("409 Conflict", "conflict", "bootstrap already completed")
         } else {
-            if !validate_email_length(request.email) { return invalid_email_response() }
-            if !validate_password(request.password) { return invalid_password() }
             let id = allocate_id(mut state)
             let user = make_user(id, NewUser {
                 email: request.email.clone(),
                 password: request.password.clone(),
                 role: "admin",
+                password_hash: password_hash.clone(),
             }, salt)
             // Keep the original top-level fields for existing bootstrap clients.
             let fields = user_json(user)
             let response = fields[0..fields.len() - 1].clone()
             response.push(",\"token\":\"$token\",\"user\":$fields}")
-            state.sessions.push(Session { token: token.clone(), user_id: id, expires_at: now_epoch_secs() + 86400u64 })
+            let now_secs = now_epoch_secs()
+            prune_expired_sessions(mut state, now_secs)
+            state.sessions.push(make_session(id, token.clone(), now_secs + 86400u64))
             state.users.push(user)
             add_audit(mut state, AuditDetails {
                 actor: request.email.clone(),
@@ -760,7 +785,8 @@ priv fn login(dir: str, body: str, secure: bool) -> str
                     clear_login_failures(mut state, key.clone())
                     let reply = cookie_response("200 OK", session_response_json(token, user), token, secure)
                     let id = user.id
-                    state.sessions.push(Session { token: token.clone(), user_id: id, expires_at: expires_at })
+                    prune_expired_sessions(mut state, commit_now)
+                    state.sessions.push(make_session(id, token.clone(), expires_at))
                     return reply
                 }
             }
@@ -788,6 +814,7 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
     if !verify_password(candidate, request.current_password) { return unauthorized() }
     let salt = random_hex(16)?
     let new_hash = hash_password(request.new_password, salt)
+    if !valid_password_hash(new_hash) { return invalid_password_hash() }
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             let user_at: Option<u64> = .None
@@ -798,7 +825,7 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
                 if actor.id == candidate.id && std.crypto.ct_eq(std.bytes.of_str(state.users[at].password_hash), std.bytes.of_str(candidate.password_hash)) {
                     state.users[at].password_salt = salt.clone()
                     state.users[at].password_hash = new_hash.clone()
-                    state.sessions.retain({ session => session.user_id != actor.id || std.crypto.ct_eq(session.token, token) })
+                    state.sessions.retain({ session => session.user_id != actor.id || session_matches_token(session, token) })
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
                         action: "user.password_change",
@@ -821,14 +848,56 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
 priv fn logout(dir: str, header_block: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let token = session_credential(header_block)
+    let backup = session_cookie_value(header_block, "bf_admin_session") ?? ""
     transact(dir, { mut state =>
+        let now_secs = now_epoch_secs()
+        prune_expired_sessions(mut state, now_secs)
         let active = principal(state, token).is_some()
-        if impersonation(state, token) is .Some(child) && session_user(state, child.impersonated_by_user_id) is .Some(admin) {
-            add_audit(mut state, AuditDetails {
-                actor: admin.email.clone(), action: "auth.impersonate_stop", target: decimal(child.user_id), detail: "logout",
-            })
+        let child = impersonation(state, token)
+        let revocations: Vec<str> = []
+        for session in state.sessions {
+            if session_matches_token(session, token) {
+                revocations.push(session_identity_material(session))
+            }
         }
-        state.sessions.retain({ session => !std.crypto.ct_eq(session.token, token) })
+        if child is .Some(impersonated) {
+            let child_material = session_identity_material(impersonated)
+            revocations.push(child_material.clone())
+            for parent in state.sessions {
+                if parent.user_id == impersonated.impersonated_by_user_id && parent.impersonated_by_user_id == 0 {
+                    let parent_material = session_identity_material(parent)
+                    let linked = std.crypto.ct_eq(
+                        hash_secret(parent_material, child_material), impersonated.impersonator_session_token_hash,
+                    )
+                    let backup_match = !backup.is_empty() && session_matches_token(parent, backup)
+                    if linked || backup_match { revocations.push(parent_material) }
+                }
+            }
+            if session_user(state, impersonated.impersonated_by_user_id) is .Some(admin) {
+                add_audit(mut state, AuditDetails {
+                    actor: admin.email.clone(), action: "auth.impersonate_stop", target: decimal(impersonated.user_id), detail: "logout",
+                    impersonated_by: admin.email.clone(),
+                })
+            }
+        } else if !backup.is_empty() {
+            for parent in state.sessions {
+                if parent.impersonated_by_user_id == 0 && session_matches_token(parent, backup) {
+                    let parent_material = session_identity_material(parent)
+                    revocations.push(parent_material.clone())
+                    for linked_child in state.sessions {
+                        if linked_child.impersonated_by_user_id == parent.user_id && linked_child.impersonated_by_user_id > 0 {
+                            let child_material = session_identity_material(linked_child)
+                            if std.crypto.ct_eq(
+                                hash_secret(parent_material, child_material), linked_child.impersonator_session_token_hash,
+                            ) {
+                                revocations.push(child_material)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state.sessions.retain({ session => !revocations.contains(session_identity_material(session)) })
         if active {
             cookie_response("200 OK", "{\"ok\":true}", "", secure_request(header_block))
         } else {
@@ -853,8 +922,17 @@ priv fn create_user(dir: str, header_block: str, body: str) -> str
     let request: UserRequest = std.json.decode(body)?
     if !validate_email_length(request.email) { return invalid_email_response() }
     if !validate_password(request.password) { return invalid_password() }
+    if !valid_role(request.role) { return json_error("400 Bad Request", "invalid_role", "role must be admin or member") }
     let token = session_credential(header_block)
+    let snapshot = load_state(dir)?
+    let .Some(snapshot_actor) = principal(snapshot, token) else { return unauthorized() }
+    if !is_admin(snapshot_actor.role) { return forbidden() }
+    if email_taken(snapshot, request.email) {
+        return json_error("409 Conflict", "conflict", "user already exists")
+    }
     let salt = random_hex(16)?
+    let password_hash = hash_password(request.password, salt)
+    if !valid_password_hash(password_hash) { return invalid_password_hash() }
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
@@ -871,14 +949,17 @@ priv fn create_user(dir: str, header_block: str, body: str) -> str
                         email: request.email.clone(),
                         password: request.password.clone(),
                         role: request.role.clone(),
+                        password_hash: password_hash.clone(),
                     }, salt)
                     let response = user_json(user)
                     state.users.push(user)
+                    let impersonated_by = impersonated_by_for_session(state, token)
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
                         action: "user.create",
                         target: request.email.clone(),
                         detail: request.role.clone(),
+                        impersonated_by: impersonated_by,
                     })
                     json_response("201 Created", response)
                 }
@@ -1210,11 +1291,13 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                     response.push(std.json.encode(secret.clone()))
                     response.push("}")
                     state.keys.push(key)
+                    let impersonated_by = impersonated_by_for_session(state, token)
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
                         action: "key.create",
                         target: decimal(id),
                         detail: request.name.clone(),
+                        impersonated_by: impersonated_by,
                     })
                     json_response("201 Created", response)
                 } else {
@@ -1239,7 +1322,7 @@ priv struct KeyPatch {
     allowed_models: Option<Vec<str>> = .None,
 }
 
-priv fn apply_patch_key(mut state: GatewayState, actor: User, id: u64, patch: KeyPatch) -> str
+priv fn apply_patch_key(mut state: GatewayState, actor: User, id: u64, patch: KeyPatch, token: str) -> str
     needs { std.sys.Clock } {
     let .Some(at) = key_index(state, id) else { return json_error("404 Not Found", "not_found", "key not found") }
     if !can_access_key(actor, state, state.keys[at]) { return forbidden() }
@@ -1259,8 +1342,10 @@ priv fn apply_patch_key(mut state: GatewayState, actor: User, id: u64, patch: Ke
     if patch.rpm_limit is .Some(n) { state.keys[at].rpm_limit = n }
     if patch.expires_at is .Some(n) { state.keys[at].expires_at = n }
     if patch.allowed_models is .Some(models) { state.keys[at].allowed_models = models.clone() }
+    let impersonated_by = impersonated_by_for_session(state, token)
     add_audit(mut state, AuditDetails {
         actor: actor.email.clone(), action: "key.update", target: decimal(id), detail: state.keys[at].name.clone(),
+        impersonated_by: impersonated_by,
     })
     json_response("200 OK", key_json(state.keys[at]))
 }
@@ -1271,7 +1356,7 @@ priv fn patch_key(dir: str, header: str, body: str, id: u64) -> str
     let token = session_credential(header)
     transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
-            apply_patch_key(mut state, actor, id, patch)
+            apply_patch_key(mut state, actor, id, patch, token)
         } else {
             unauthorized()
         }
@@ -1304,11 +1389,13 @@ priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
                     response.push(",\"key\":")
                     response.push(std.json.encode(secret.clone()))
                     response.push("}")
+                    let impersonated_by = impersonated_by_for_session(state, token)
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
                         action: "key.rotate",
                         target: decimal(key_id),
                         detail: state.keys[key_at].name.clone(),
+                        impersonated_by: impersonated_by,
                     })
                     json_response("200 OK", response)
                 }
@@ -1409,11 +1496,13 @@ priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
                 } else {
                     state.keys[key_at].revoked = true
                     let response = key_json(state.keys[key_at])
+                    let impersonated_by = impersonated_by_for_session(state, token)
                     add_audit(mut state, AuditDetails {
                         actor: actor.email.clone(),
                         action: "key.revoke",
                         target: decimal(key_id),
                         detail: state.keys[key_at].name.clone(),
+                        impersonated_by: impersonated_by,
                     })
                     json_response("200 OK", response)
                 }
@@ -1573,7 +1662,27 @@ priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
     if request.token.is_empty() || !validate_password(request.password) {
         return json_error("400 Bad Request", "invalid_invitation", "token and a password of 8 to 128 characters are required")
     }
+    let snapshot = load_state(dir)?
+    let .Some(snapshot_at) = find_invitation(snapshot, request.token) else {
+        return json_error("404 Not Found", "invite_not_found", "invitation not found")
+    }
+    let snapshot_invitation = snapshot.invitations[snapshot_at].clone()
+    let snapshot_now = now_epoch_secs()
+    if snapshot_invitation.revoked {
+        return json_error("410 Gone", "invite_revoked", "invitation has been revoked")
+    }
+    if snapshot_invitation.accepted_at > 0 {
+        return json_error("410 Gone", "invite_used", "invitation has already been used")
+    }
+    if snapshot_invitation.expires_at == 0 || snapshot_now >= snapshot_invitation.expires_at {
+        return json_error("410 Gone", "invite_expired", "invitation has expired")
+    }
+    if email_taken(snapshot, snapshot_invitation.email) {
+        return json_error("409 Conflict", "conflict", "user already exists")
+    }
     let salt = random_hex(16)?
+    let password_hash = hash_password(request.password, salt)
+    if !valid_password_hash(password_hash) { return invalid_password_hash() }
     let session_token = random_hex(24)?
     transact(dir, { mut state =>
         if find_invitation(state, request.token.clone()) is .Some(at) {
@@ -1595,15 +1704,13 @@ priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
                         email: invitation.email.clone(),
                         password: request.password.clone(),
                         role: invitation.role.clone(),
+                        password_hash: password_hash.clone(),
                     }, salt.clone())
                     state.users.push(user.clone())
                     add_user_to_invitation_teams(mut state, user_id, invitation.team_ids)
                     state.invitations[at].accepted_at = now_secs
-                    state.sessions.push(Session {
-                        token: session_token.clone(),
-                        user_id: user_id,
-                        expires_at: now_secs + 86400u64,
-                    })
+                    prune_expired_sessions(mut state, now_secs)
+                    state.sessions.push(make_session(user_id, session_token.clone(), now_secs + 86400u64))
                     add_audit(mut state, AuditDetails {
                         actor: invitation.email.clone(),
                         action: "invitation.accept",
@@ -1636,7 +1743,16 @@ priv fn signup(
     if email.is_empty() || !email.contains("@") || email.len() > MAX_EMAIL_BYTES || !validate_password(request.password) {
         return json_error("400 Bad Request", "invalid_signup", "valid email and a password of 8 to 128 characters are required")
     }
+    let snapshot = load_state(dir)?
+    if snapshot.users.is_empty() {
+        return json_error("409 Conflict", "not_bootstrapped", "bootstrap an administrator first")
+    }
+    if email_taken(snapshot, email) {
+        return json_error("409 Conflict", "conflict", "user already exists")
+    }
     let salt = random_hex(16)?
+    let password_hash = hash_password(request.password, salt)
+    if !valid_password_hash(password_hash) { return invalid_password_hash() }
     let session_token = random_hex(24)?
     transact(dir, { mut state =>
         if state.users.is_empty() {
@@ -1651,16 +1767,14 @@ priv fn signup(
                     email: email.clone(),
                     password: request.password.clone(),
                     role: "member",
+                    password_hash: password_hash.clone(),
                 }, salt.clone())
                 let team_ids = selected_signup_team_ids(state, default_signup_team_ids.clone(), default_signup_team.clone())
                 state.users.push(user.clone())
                 add_user_to_invitation_teams(mut state, user_id, team_ids)
                 let now_secs = now_epoch_secs()
-                state.sessions.push(Session {
-                    token: session_token.clone(),
-                    user_id: user_id,
-                    expires_at: now_secs + 86400u64,
-                })
+                prune_expired_sessions(mut state, now_secs)
+                state.sessions.push(make_session(user_id, session_token.clone(), now_secs + 86400u64))
                 add_audit(mut state, AuditDetails {
                     actor: email.clone(),
                     action: "user.signup",
@@ -2333,8 +2447,12 @@ test "team model updates member removal and auth status work end to end" {
             }) ?? ""
             assert blocked.contains("csrf_rejected")
             let second = login(dir, "{\"email\":\"admin@example.test\",\"password\":\"supersecure123\"}", false)?
+            let second_doc = std.json.Doc.parse(second.split("\r\n\r\n")[1].clone())?
+            let .Some(other_value) = second_doc.root().get("token") else { assert false; return }
+            let .Some(other) = other_value.as_str() else { assert false; return }
             let saved = load_state(dir)?
-            let other = saved.sessions[saved.sessions.len() - 1].token.clone()
+            assert saved.sessions[saved.sessions.len() - 1].token.is_empty()
+            assert saved.sessions[saved.sessions.len() - 1].token_hash == hash_session_token(other)
             assert second.contains("bf_session=$other;")
             let browser = "Cookie: bf_session=$other\r\nSec-Fetch-Site: same-origin\r\nX-Bloodfrost-CSRF: 1\r\nX-Forwarded-Proto: https"
             let ended = management_response(dir, ManagementRequest {
@@ -2656,7 +2774,8 @@ test "auth status and optional self serve signup join configured teams" {
             assert team_has_member(registered_state.teams[2].clone(), user_id)
             assert !team_has_member(registered_state.teams[3].clone(), user_id)
             assert registered_state.sessions.len() == 1
-            assert registered_state.sessions[0].token == session_token
+            assert registered_state.sessions[0].token.is_empty()
+            assert registered_state.sessions[0].token_hash == hash_session_token(session_token)
             assert registered_state.sessions[0].expires_at > 0
             assert registered_state.audit_logs[registered_state.audit_logs.len() - 1].action == "user.signup"
 

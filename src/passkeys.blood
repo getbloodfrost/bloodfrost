@@ -92,6 +92,23 @@ priv fn register_challenge_allowed(state: GatewayState, user_id: u64) -> bool {
     pending_register_challenges(state, user_id) < 8
 }
 
+priv fn evict_oldest_authenticate(mut state: GatewayState) -> bool {
+    let victim: Option<u64> = .None
+    for i in 0..state.webauthn_challenges.len() {
+        if state.webauthn_challenges[i].kind == "authenticate" {
+            victim = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = victim else { return false }
+    let kept: Vec<WebAuthnChallenge> = []
+    for i in 0..state.webauthn_challenges.len() {
+        if i != at { kept.push(state.webauthn_challenges[i].clone()) }
+    }
+    state.webauthn_challenges = kept
+    true
+}
+
 priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let .Some(rp) = web_rp(headers) else {
@@ -147,14 +164,18 @@ priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> st
                 result.push(",\"allowCredentials\":[]")
             }
         }
-        // Bound unauthenticated state growth without evicting live challenges.
+        // Registration remains reject-on-full. Authentication evicts its oldest
+        // live challenge so anonymous callers cannot lock out legitimate logins.
         let kind = if register { "register" } else { "authenticate" }
         let pending = 0u64
         for challenge in state.webauthn_challenges {
             if challenge.kind == kind { pending += 1 }
         }
-        if pending >= 512 {
-            return json_error("429 Too Many Requests", "challenge_limit", "Too many pending requests. Try again later.")
+        while pending >= 512 {
+            if register || !evict_oldest_authenticate(mut state) {
+                return json_error("429 Too Many Requests", "challenge_limit", "Too many pending requests. Try again later.")
+            }
+            pending -= 1
         }
         state.webauthn_challenges.push(WebAuthnChallenge {
             id: id.clone(), challenge: nonce.clone(), user_id: user_id, rp_id: rp.clone(),
@@ -255,7 +276,8 @@ priv fn authenticate_passkey(mut state: GatewayState, challenge: WebAuthnChallen
             state.passkeys[i].sign_count = flags.count
             state.passkeys[i].backed_up = flags.backed_up
             state.passkeys[i].last_used_at = now
-            state.sessions.push(Session { token: login.token.clone(), user_id: user.id, expires_at: now + 86400u64 })
+            prune_expired_sessions(mut state, now)
+            state.sessions.push(make_session(user.id, login.token, now + 86400u64))
             add_audit(mut state, AuditDetails {
                 actor: user.email.clone(), action: "auth.passkey_login", target: decimal(key.id), detail: key.rp_id.clone(),
             })
@@ -301,7 +323,7 @@ priv struct LoginWindow {
 priv fn allow_login_options(window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>, now: u64) -> bool {
     std.sync.Shared.with_mutex(window, { mut recent =>
         recent.timestamps.retain({ stamp => stamp + 60 > now })
-        if recent.timestamps.len() >= 60 { return false }
+        if recent.timestamps.len() >= 600 { return false }
         recent.timestamps.push(now)
         true
     })

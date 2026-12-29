@@ -177,10 +177,23 @@ test "anonymous challenge saturation leaves registration available" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("challenge_budget", { dir =>
             let state = console_fixture()
-            for _ in 0..512 { state.webauthn_challenges.push(web_fixture()) }
+            for i in 0..512u64 {
+                let challenge = web_fixture()
+                challenge.id = decimal(i)
+                state.webauthn_challenges.push(challenge)
+            }
             save_state(dir, state)?
             let headers = "Host: localhost\r\nCookie: bf_session=member"
-            assert passkey_options(dir, headers, "{}", false)?.contains("429 Too Many Requests")
+            assert passkey_options(dir, headers, "{}", false)?.contains("200 OK")
+            let saturated = load_state(dir)?
+            let authenticate = 0u64
+            for challenge in saturated.webauthn_challenges {
+                if challenge.kind == "authenticate" {
+                    authenticate += 1
+                    assert challenge.id != "0"
+                }
+            }
+            assert authenticate <= 512
             assert passkey_options(dir, headers, "{}", true)?.contains("200 OK")
         })?
     }
@@ -190,7 +203,7 @@ test "login options window frees only requests that aged out" {
     let window = std.sync.Shared.new_mutex(LoginWindow {})
     defer std.sync.Shared.release_mutex(move window)
     assert allow_login_options(window, 100)
-    for _ in 0..59 { assert allow_login_options(window, 120) }
+    for _ in 0..599 { assert allow_login_options(window, 120) }
     assert !allow_login_options(window, 159)
     assert allow_login_options(window, 160)
     assert !allow_login_options(window, 161)
