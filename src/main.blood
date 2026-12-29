@@ -36,6 +36,53 @@ priv fn request_body_limit(request_line: str) -> u64 {
     MAX_HEADER_BYTES
 }
 
+// Validate the header block before any downstream reader splits it. The final
+// CRLF is excluded from `header`, so every CR or LF left here must be paired.
+priv fn inspect_request_headers(header: str, body_limit: u64) -> (Option<u64>, u64) {
+    let raw = std.bytes.of_str(header)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '\r' {
+            if i + 1 >= raw.len() || raw[i + 1] != '\n' { return (.None, 400) }
+        } else if c == '\n' {
+            if i == 0 || raw[i - 1] != '\r' { return (.None, 400) }
+        }
+    }
+    let lines = header.split("\r\n")
+    if lines.is_empty() { return (.None, 400) }
+    let content_length: Option<u64> = .None
+    let has_te = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { return (.None, 400) }
+        let first = line.byte(0)
+        if first == ' ' || first == '\t' { return (.None, 400) }
+        let colon = line.find(":") ?? line.len()
+        if colon == 0 || colon == line.len() { return (.None, 400) }
+        for j in 0..colon {
+            let c = line.byte(j)
+            if c == ' ' || c == '\t' { return (.None, 400) }
+        }
+        let name = line[0..colon].clone()
+        let value = line[colon + 1..].trim()
+        if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+            has_te = true
+        } else if std.text.eq_ignore_ascii_case(name, "content-length") {
+            if content_length.is_some() || value.is_empty() { return (.None, 400) }
+            for j in 0..value.len() {
+                let c = value.byte(j)
+                if c < '0' || c > '9' { return (.None, 400) }
+            }
+            let length = std.num.parse_u64(value) ?? return (.None, 400)
+            content_length = .Some(length)
+        }
+    }
+    if has_te && content_length.is_some() { return (.None, 400) }
+    if has_te { return (.None, 501) }
+    if content_length is .Some(length) && length > body_limit { return (.None, 413) }
+    (content_length, 0)
+}
+
 // Read one request without letting the body count toward the header limit.
 priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
@@ -82,17 +129,18 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
     }
     let request_line = lines[0].clone()
     let body_limit = request_body_limit(request_line)
-    let content_length: Option<u64> = .None
-    for line in lines {
-        let .Ok(field) = try line.split_once(":") else { continue }
-        if std.text.eq_ignore_ascii_case(field.before.trim(), "content-length") {
-            let length = std.num.parse_u64(field.after.trim()) ?? std.u64.MAX
-            if length > body_limit {
-                send_payload_too_large(client)?
-                return .None
-            }
-            content_length = .Some(length)
-        }
+    let (content_length, header_status) = inspect_request_headers(header, body_limit)
+    if header_status == 413 {
+        send_payload_too_large(client)?
+        return .None
+    }
+    if header_status == 501 {
+        reply(client, "501 Not Implemented")?
+        return .None
+    }
+    if header_status != 0 {
+        reply(client, "400 Bad Request")?
+        return .None
     }
     let has_length = content_length.is_some()
     let length = content_length ?? 0
@@ -346,6 +394,18 @@ priv fn playground_body(body: str) -> Option<(u64, str)> {
     .Some((id, out))
 }
 
+priv fn missing_usage_fallback(body: str, outcome: ForwardOutcome) -> Option<TokenUsage> {
+    if !outcome.forwarded || outcome.status >= 400 { return .None }
+    if outcome.cache is .Hit || outcome.usage.is_some() { return .None }
+    let prompt_tokens = body.len() / 4 + 1
+    let completion_tokens = outcome.response_bytes / 4
+    .Some(TokenUsage {
+        prompt_tokens: prompt_tokens,
+        completion_tokens: completion_tokens,
+        total_tokens: sat_add_u64(prompt_tokens, completion_tokens),
+    })
+}
+
 priv fn forward_admitted(
     client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
     endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
@@ -353,10 +413,13 @@ priv fn forward_admitted(
 ) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
     let timer = std.time.Timer.start()
     let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
+    if missing_usage_fallback(request.body, result) is .Some(usage) {
+        result.usage = .Some(usage)
+    }
     let elapsed = timer.elapsed_ms()
     metrics_inc_failovers(metrics, result.failovers)
     metrics_add_tokens(metrics, result.usage)
-    if request.key_id == 0 { return result }
+    if request.key_id == 0 && request.team_id == 0 { return result }
     let status = if result.status > 0 { result.status } else if !result.forwarded { 499u64 } else { 502u64 }
     let entry = RequestLog {
         id: 0, key_id: request.key_id, team_id: request.team_id,
@@ -368,8 +431,58 @@ priv fn forward_admitted(
         outcome: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
         error_code: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_http_error" } else { "" },
     }
-    hot_complete(store, dir, move entry, result.usage)
+    if request.key_id == 0 {
+        if result.usage is .Some(tokens) {
+            entry.usage_known = true
+            entry.prompt_tokens = tokens.prompt_tokens
+            entry.completion_tokens = tokens.completion_tokens
+            entry.total_tokens = tokens.total_tokens
+        }
+    }
+    let usage_for_key: Option<TokenUsage> = if request.key_id == 0 { .None } else { result.usage }
+    hot_complete(store, dir, move entry, usage_for_key)
     result
+}
+
+priv fn plugin_route_target(cfg: FileGatewayConfig, upstream: str, model: str) -> ResolvedTarget {
+    for i in 0..cfg.upstreams.len() {
+        let u = cfg.upstreams[i]
+        if u.name == upstream || u.addr == upstream || effective_upstream_addr(u) == upstream {
+            return ResolvedTarget {
+                name: u.name.clone(),
+                addr: effective_upstream_addr(u),
+                model: model.clone(),
+                provider: normalize_provider_kind(u.provider),
+                api_key: u.api_key.clone(),
+                api_key_env: u.api_key_env.clone(),
+                tls: u.tls,
+                base_path: u.base_path.clone(),
+                anthropic_version: u.anthropic_version.clone(),
+                api_version: u.api_version.clone(),
+            }
+        }
+    }
+    ResolvedTarget {
+        name: upstream.clone(),
+        addr: upstream.clone(),
+        model: model.clone(),
+        provider: "openai_compat",
+        api_key: "",
+        api_key_env: "",
+        tls: upstream.starts_with("https://"),
+        base_path: "",
+        anthropic_version: "",
+        api_version: "",
+    }
+}
+
+priv fn plugin_team_model_allowed(state: GatewayState, team_id: u64, model: str) -> bool {
+    for i in 0..state.teams.len() {
+        if state.teams[i].id == team_id {
+            return team_allows_model(state.teams[i].allowed_models.clone(), model)
+        }
+    }
+    false
 }
 
 priv fn handle_v1_with_plugins(
@@ -404,6 +517,15 @@ priv fn handle_v1_with_plugins(
             principal_subject = principal.subject.clone()
             principal_role = principal.role.clone()
             team_id = principal.team_id
+            if team_id > 0 {
+                let allowed = std.sync.Shared.with_mutex(store, { mut hot =>
+                    plugin_team_model_allowed(hot.state, team_id, req.model)
+                })
+                if !allowed {
+                    send_client_deadline(client, json_error("403 Forbidden", "model_not_allowed", "model not allowed"))?
+                    return
+                }
+            }
         },
         .Pass => {
             let access = hot_admit(store, cfg.state_dir, req.header_block, admission)
@@ -434,9 +556,13 @@ priv fn handle_v1_with_plugins(
         return
     }
     let effective_targets: Vec<ResolvedTarget> = []
-    if routed.upstream != primary_upstream || routed.upstream_model != primary_model {
+    if routed.upstream != primary_upstream {
+        effective_targets.push(plugin_route_target(cfg.file_config, routed.upstream, routed.upstream_model))
+        for i in 1..targets.len() {
+            effective_targets.push(targets[i].clone())
+        }
+    } else if routed.upstream_model != primary_model {
         let override_target = targets[0].clone()
-        override_target.addr = routed.upstream.clone()
         override_target.model = routed.upstream_model.clone()
         effective_targets.push(override_target)
         for i in 1..targets.len() {
@@ -867,6 +993,126 @@ test "plugin rejections after admission release reserved budget" {
                 assert std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.is_empty() })
             }
             assert std.sync.Shared.with_mutex(store, { mut hot => hot.state.keys[0].requests }) == 2
+        })?
+    }
+}
+
+test "inbound header parser rejects ambiguous framing" {
+    let request = "POST /v1/chat/completions HTTP/1.1"
+    let cases: Vec<(str, u64)> = [
+        ("$request\nHost: example", 400),
+        ("$request\rHost: example", 400),
+        ("$request\r\nContent-Length: 1\r\nContent-Length: 1", 400),
+        ("$request\r\nContent-Length: nope", 400),
+        ("$request\r\nContent-Length:", 400),
+        ("$request\r\nTransfer-Encoding: chunked\r\nContent-Length: 0", 400),
+        ("$request\r\nTransfer-Encoding: chunked", 501),
+        ("$request\r\nContent-Length : 0", 400),
+        ("$request\r\n folded: value", 400),
+    ]
+    for (raw_header, expected) in cases {
+        assert inspect_request_headers(raw_header, 1024).1 == expected
+    }
+    let (length, status) = inspect_request_headers("$request\r\nContent-Length: 4", 1024)
+    assert status == 0 && length == .Some(4)
+    assert inspect_request_headers("$request\r\nContent-Length: 4", 3).1 == 413
+}
+
+test "missing usage fallback is conservative and excludes hits and errors" {
+    let outcome = ForwardOutcome {
+        forwarded: true, status: 200, usage: .None, failovers: 0,
+        cache: .Miss, response_bytes: 40,
+    }
+    let .Some(usage) = missing_usage_fallback("12345678", outcome) else {
+        assert false
+        return
+    }
+    assert usage.prompt_tokens == 3
+    assert usage.completion_tokens == 10
+    assert usage.total_tokens == 13
+
+    let hit = ForwardOutcome {
+        forwarded: true, status: 200, usage: .None, failovers: 0,
+        cache: .Hit, response_bytes: 40,
+    }
+    assert missing_usage_fallback("12345678", hit).is_none()
+    let error = ForwardOutcome {
+        forwarded: true, status: 500, usage: .None, failovers: 0,
+        cache: .Miss, response_bytes: 40,
+    }
+    assert missing_usage_fallback("12345678", error).is_none()
+    let known = ForwardOutcome {
+        forwarded: true, status: 200, usage: .Some(TokenUsage {}), failovers: 0,
+        cache: .Miss, response_bytes: 40,
+    }
+    assert missing_usage_fallback("12345678", known).is_none()
+}
+
+test "plugin route overrides isolate credentials" {
+    let cfg = FileGatewayConfig {
+        upstreams: [UpstreamDef {
+            name: "secondary", addr: "https://secondary.example",
+            provider: "anthropic", api_key: "configured-secret", api_key_env: "SECONDARY_KEY",
+            tls: true, base_path: "/configured", anthropic_version: "2024-01", api_version: "v2",
+        }],
+    }
+    let configured = plugin_route_target(cfg, "secondary", "upstream-model")
+    assert configured.addr == "https://secondary.example"
+    assert configured.api_key == "configured-secret"
+    assert configured.api_key_env == "SECONDARY_KEY"
+    assert configured.base_path == "/configured"
+    assert configured.anthropic_version == "2024-01"
+    assert configured.api_version == "v2"
+    let by_addr = plugin_route_target(cfg, "https://secondary.example", "upstream-model")
+    assert by_addr.name == "secondary"
+
+    let clean = plugin_route_target(cfg, "https://unknown.example", "upstream-model")
+    assert clean.api_key.is_empty() && clean.api_key_env.is_empty()
+    assert clean.base_path.is_empty() && clean.anthropic_version.is_empty() && clean.api_version.is_empty()
+    assert clean.provider == "openai_compat" && clean.tls
+}
+
+test "plugin authentication enforces team model allowlists" {
+    let state = GatewayState {
+        users: [], sessions: [],
+        teams: [Team { id: 7, name: "team", allowed_models: ["chat"], members: [] }],
+        keys: [], audit_logs: [],
+    }
+    assert plugin_team_model_allowed(state, 7, "chat")
+    assert !plugin_team_model_allowed(state, 7, "other")
+    assert !plugin_team_model_allowed(state, 8, "chat")
+}
+
+test "plugin team forwarding records logs without key usage" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("plugin_team_log", { dir =>
+            let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 10)?)
+            defer std.sync.Shared.release_mutex(move store)
+            let cache = std.sync.Shared.new_mutex(new_response_cache(CacheConfig {
+                max_entries: 0, ttl_secs: 0, max_entry_bytes: 0, default_enabled: false,
+            }))
+            defer std.sync.Shared.release_mutex(move cache)
+            let metrics = new_gateway_metrics()
+            defer std.sync.Shared.release_mutex(move metrics)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.parse("127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+            let caller = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move caller)
+            let client = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move client)
+            let _ = forward_admitted(client, store, dir, [], CacheForwardRequest {
+                path: "/v1/chat/completions", model: "chat", header_block: "", body: "{}",
+                team_id: 3, key_id: 0, bypass: true,
+            }, "/v1/chat/completions", cache, metrics)
+            let log: Option<RequestLog> = std.sync.Shared.with_mutex(store, { mut hot => hot.pending.pop_front() })
+            let .Some(log) = log else {
+                assert false
+                return
+            }
+            assert log.key_id == 0 && log.team_id == 3 && log.status == 502
+            let key = std.sync.Shared.with_mutex(store, { mut hot => hot.state.keys[0].clone() })
+            assert key.requests == 0 && key.total_tokens == 0
         })?
     }
 }

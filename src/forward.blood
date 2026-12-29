@@ -20,6 +20,7 @@ priv struct UsageCapture {
     latest: Option<TokenUsage>,
     status: u64,
     line_overflow: bool,
+    response_bytes: u64,
 }
 
 priv fn new_usage_capture() -> UsageCapture {
@@ -29,6 +30,7 @@ priv fn new_usage_capture() -> UsageCapture {
         latest: .None,
         status: 0,
         line_overflow: false,
+        response_bytes: 0,
     }
 }
 
@@ -38,6 +40,7 @@ priv fn reset_usage_capture(mut capture: UsageCapture) {
     capture.latest = .None
     capture.status = 0
     capture.line_overflow = false
+    capture.response_bytes = 0
 }
 
 priv fn usage_from_bytes(bytes: [u8], previous: Option<TokenUsage>) -> Option<TokenUsage> {
@@ -114,6 +117,7 @@ priv struct Response {
     is_sse: bool,
     cap_body: bool,
     body_seen: bool,
+    response_bytes: u64,
 }
 
 priv fn new_response_framer() -> Response {
@@ -131,6 +135,7 @@ priv fn new_response_framer() -> Response {
         is_sse: false,
         cap_body: false,
         body_seen: false,
+        response_bytes: 0,
     }
 }
 
@@ -340,6 +345,8 @@ priv fn append_line(mut response: Response, mut line: std.bytes.Bytes, c: u8) ->
 
 priv fn consume(mut response: Response, mut line: std.bytes.Bytes, mut capture: UsageCapture, data: [u8]) -> (u64, bool) {
     for i in 0..data.len() {
+        response.response_bytes = sat_add_u64(response.response_bytes, 1)
+        capture.response_bytes = response.response_bytes
         let c = data[i]
         let state = response.state
         if state == HEADERS || state == TRAILERS || state == CHUNK_SIZE {
@@ -431,6 +438,7 @@ priv fn append_decoded_body_byte(mut response: Response, mut out_body: std.bytes
 priv fn consume_decoded_body(mut response: Response, mut line: std.bytes.Bytes, mut out_body: std.bytes.Bytes, data: [u8]) -> bool {
     for i in 0..data.len() {
         if response.cap_body && response.invalid { return false }
+        response.response_bytes = sat_add_u64(response.response_bytes, 1)
         let c = data[i]
         let state = response.state
         if state == HEADERS || state == TRAILERS || state == CHUNK_SIZE {
@@ -542,6 +550,7 @@ priv struct ForwardOutcome {
     status: u64,
     usage: Option<TokenUsage>,
     failovers: u64,
+    response_bytes: u64 = 0,
 }
 
 priv fn retryable_status(bytes: [u8], end: u64) -> bool {
@@ -630,6 +639,7 @@ priv fn poll_peer_or_client(
 priv fn consume_and_send(client: std.os.Fd, bytes: [u8], mut response: Response, mut line: std.bytes.Bytes, mut capture: UsageCapture) -> (bool, bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let (forward_len, done) = consume(mut response, mut line, mut capture, bytes)
+    capture.response_bytes = response.response_bytes
     capture.status = response.status
     if forward_len > 0 {
         if !send_plain_slice_deadline(client, bytes[0..forward_len], CLIENT_WRITE_TIMEOUT_MS) {
@@ -745,6 +755,7 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
     let ant_to_oa = new_anthropic_to_openai_sse(public_model)
 
     let done = consume_decoded_body(mut response, mut line, mut body_buf, initial.view_of())
+    capture.response_bytes = response.response_bytes
     capture.status = response.status
     window_advance(mut window, response)
 
@@ -795,6 +806,7 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
             .Data { .. } => {
                 let bytes = incoming.view_range(start, incoming.len())
                 done = consume_decoded_body(mut response, mut line, mut body_buf, bytes)
+                capture.response_bytes = response.response_bytes
                 capture.status = response.status
                 window_advance(mut window, response)
                 incoming.clear()
@@ -864,15 +876,52 @@ priv fn request_stream_usage(body: str) -> str {
         std.json.Bad { .. } => return body.clone()
     }
     let root = doc.root()
-    if !root.is_object() || root.get("stream_options").is_some() || !request_wants_stream(body) { return body.clone() }
-    // A valid streaming object is non-empty, so splice before its closing brace.
-    let end = body.len()
-    while end > 0 && body.byte(end - 1) != '}' {
-        end -= 1
+    if !root.is_object() || !request_wants_stream(body) { return body.clone() }
+    if root.get("stream_options").is_none() {
+        // A valid streaming object is non-empty, so splice before its closing brace.
+        let end = body.len()
+        while end > 0 && body.byte(end - 1) != '}' {
+            end -= 1
+        }
+        let out = body[0..end - 1].clone()
+        out.push(",\"stream_options\":{\"include_usage\":true}")
+        out.push(body[end - 1..].clone())
+        return out
     }
-    let out = body[0..end - 1].clone()
-    out.push(",\"stream_options\":{\"include_usage\":true}")
-    out.push(body[end - 1..].clone())
+
+    // Rebuild a supplied options value instead of trusting a client's false or
+    // null setting. Preserve other options and top-level fields as JSON values.
+    let options = "{"
+    if root.get("stream_options") is .Some(node) && node.is_object() {
+        let option_fields = node.fields()
+        loop {
+            let .Some(field) = option_fields.next(node) else { break }
+            let name = field.key_str()
+            if name == "include_usage" { continue }
+            if options.len() > 1 { options.push(",") }
+            options.push(std.json.encode(name))
+            options.push(":")
+            options.push(field.value.encode())
+        }
+    }
+    if options.len() > 1 { options.push(",") }
+    options.push("\"include_usage\":true}")
+
+    let out = "{"
+    let fields = root.fields()
+    loop {
+        let .Some(field) = fields.next(root) else { break }
+        let name = field.key_str()
+        if name == "stream_options" { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(name))
+        out.push(":")
+        out.push(field.value.encode())
+    }
+    if out.len() > 1 { out.push(",") }
+    out.push("\"stream_options\":")
+    out.push(options)
+    out.push("}")
     out
 }
 
@@ -996,18 +1045,21 @@ priv fn forward(client: std.os.Fd, targets: Vec<ResolvedTarget>, body: str, publ
         for i in 0..targets.len() {
             let has_fallback = i + 1 < targets.len()
             let result = forward_target(client, mut poller, targets[i], body, public_model, path, has_fallback, mut capture, mut candidate)
+            if capture.response_bytes == 0 && candidate.body is .Some(buffered) {
+                capture.response_bytes = buffered.len()
+            }
             if result is .Done {
-                return ForwardOutcome { forwarded: true, status: capture.status, usage: capture.latest, failovers: failovers, attempts: failovers + 1 }
+                return ForwardOutcome { forwarded: true, status: capture.status, usage: capture.latest, failovers: failovers, attempts: failovers + 1, response_bytes: capture.response_bytes }
             }
             if result is .Stop {
-                return ForwardOutcome { forwarded: false, status: capture.status, usage: capture.latest, failovers: failovers, attempts: failovers + 1 }
+                return ForwardOutcome { forwarded: false, status: capture.status, usage: capture.latest, failovers: failovers, attempts: failovers + 1, response_bytes: capture.response_bytes }
             }
             if has_fallback { failovers += 1 }
         }
         reply(client, "502 Bad Gateway") catch {
             std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: 502, usage: .None, failovers: failovers, attempts: failovers + 1 }
         }
-        ForwardOutcome { forwarded: true, status: 502, usage: capture.latest, failovers: failovers, attempts: failovers + 1 }
+        ForwardOutcome { forwarded: true, status: 502, usage: capture.latest, failovers: failovers, attempts: failovers + 1, response_bytes: capture.response_bytes }
     }
 }
 
@@ -1045,14 +1097,14 @@ test "select_translate_mode routes Anthropic and OpenAI combinations accurately"
     assert p4 == "/v1/chat/completions"
 }
 
-test "streaming OpenAI bodies ask the upstream for usage unless the caller chose" {
+test "streaming OpenAI bodies always ask the upstream for usage" {
     let body = "{\"model\":\"public\",\"stream\":true,\"messages\":[]} \n"
     assert request_stream_usage(body) == "{\"model\":\"public\",\"stream\":true,\"messages\":[],\"stream_options\":{\"include_usage\":true}} \n"
 
     let explicit = "{\"stream\":true,\"stream_options\":{\"include_usage\":false}}"
-    assert request_stream_usage(explicit) == explicit
+    assert request_stream_usage(explicit) == "{\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
     let cleared = "{\"stream\":true,\"stream_options\":null}"
-    assert request_stream_usage(cleared) == cleared
+    assert request_stream_usage(cleared) == "{\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
     let plain = "{\"stream\":false,\"messages\":[]}"
     assert request_stream_usage(plain) == plain
     let unset = "{\"messages\":[]}"
@@ -1105,6 +1157,27 @@ test "oversized JSON captures trailing usage without retaining the completion" {
     finish_usage_capture(mut capture)
     assert capture.tail.len() <= USAGE_TAIL * 2
     assert (capture.latest ?? TokenUsage {}).total_tokens == 13
+}
+
+test "oversized single-line responses retain trailing usage and byte counts" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"content\":\"")
+    for _ in 0..MAX_USAGE_LINE + 1024 { wire.push_byte('x') }
+    wire.push_str("\",\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":5,\"total_tokens\":13}}")
+    let capture = new_usage_capture()
+    let response = new_response_framer()
+    let line = std.bytes.Bytes.new()
+    let _ = consume(mut response, mut line, mut capture, wire.view_of())
+    finish_usage_capture(mut capture)
+    assert capture.line_overflow
+    assert capture.response_bytes == wire.len()
+    let .Some(usage) = capture.latest else {
+        assert false
+        return
+    }
+    assert usage.prompt_tokens == 8
+    assert usage.completion_tokens == 5
+    assert usage.total_tokens == 13
 }
 
 test "buffered responses stop at the declared length and reject malformed framing" {
