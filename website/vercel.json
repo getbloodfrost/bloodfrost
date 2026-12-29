@@ -20,6 +20,36 @@
       "source": "/download/",
       "destination": "/downloads/",
       "statusCode": 301
+    },
+    {
+      "source": "/impressum",
+      "destination": "/de/impressum/",
+      "statusCode": 301
+    },
+    {
+      "source": "/impressum/",
+      "destination": "/de/impressum/",
+      "statusCode": 301
+    },
+    {
+      "source": "/datenschutz",
+      "destination": "/de/datenschutz/",
+      "statusCode": 301
+    },
+    {
+      "source": "/datenschutz/",
+      "destination": "/de/datenschutz/",
+      "statusCode": 301
+    },
+    {
+      "source": "/agb",
+      "destination": "/de/agb/",
+      "statusCode": 301
+    },
+    {
+      "source": "/agb/",
+      "destination": "/de/agb/",
+      "statusCode": 301
     }
   ]
 }
