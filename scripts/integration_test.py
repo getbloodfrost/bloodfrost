@@ -960,10 +960,11 @@ def test_hardening(binary: Path) -> None:
         jar = switch(start, browser(token))
         cleared = switch("/api/auth/logout", browser(jar["bf_session"].value, token))
         assert all(c["max-age"] == "0" for c in cleared.values())
-        # Logout revokes the child and clears both browser cookies. A separately
-        # held admin credential remains valid until its own logout or expiry.
+        # Logout revokes the child and the administrator session behind it.
         call("GET", "/api/auth/me", headers=browser(jar["bf_session"].value, token), status=401)
-        assert call("GET", "/api/auth/me", headers=ah)["id"] == aid
+        call("GET", "/api/auth/me", headers=ah, status=401)
+        ah = login(admin)
+        token = ah["Authorization"].split()[1]
         jar = switch(start, browser(token))
         second = login(admin)
         call("POST", "/api/auth/change-password", {"current_password": admin["password"], "new_password": "updated-password"}, second)
@@ -1009,7 +1010,7 @@ def test_hardening(binary: Path) -> None:
         assert sum(row["action"] == "auth.impersonate_stop" for row in state["audit_logs"]) == 3
         for action in ("auth.impersonate_start", "auth.impersonate_stop", "user.role_update"):
             assert audit[action]["actor"] == admin["email"] and audit[action]["target_label"] == member["email"]
-        for _ in range(57):
+        for _ in range(597):
             call("POST", options, {})
         call("POST", options, {}, status=429)
         assert login(member)
@@ -1025,6 +1026,137 @@ def test_hardening(binary: Path) -> None:
         assert login(dict(admin, password="updated-password"))
         rows = json.loads((Path(td) / "state.json").read_text())["audit_logs"]
         assert sum(row["action"] == "auth.login_rate_limited" for row in rows) == 2
+
+
+def test_request_framing(binary: Path) -> None:
+    """Ambiguous framing must be refused before any routing."""
+    line = b"POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\n"
+    cases = [
+        (b"Content-Length: 2\nX-Test: 1\r\n", 400), (b"X-Test: a\rb\r\n", 400),
+        (b"X-Test: a\r\n folded\r\n", 400), (b"Content-Length : 2\r\n", 400),
+        (b"Content-Length: 2\r\nContent-Length: 2\r\n", 400), (b"Content-Length: +2\r\n", 400),
+        (b"Content-Length: 2\r\nTransfer-Encoding: chunked\r\n", 400), (b"X-Test: a\0b\r\n", 400),
+        (b"Transfer-Encoding: chunked\r\n", 501), (b"X-Forwarded-For: 192.0.2.1, 192.0.2.2\r\nContent-Length: 2\r\n", 404),
+    ]
+    with start_gateway(binary, ["--upstream", "127.0.0.1:1", "--models", "chat"]) as (port, _):
+        for extra, status in cases:
+            with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as sock:
+                sock.sendall(line + extra + b"\r\n" + (b"{}" if status == 404 else b""))
+                got = parse_http(recv_all(sock))[0]
+            expect(got == status, f"{extra!r}: expected {status}, got {got}")
+
+
+def test_sessions_and_member_quotas(binary: Path) -> None:
+    from http.client import HTTPConnection
+
+    creds = {"email": "owner@test", "password": "owner-password"}
+    member = {"email": "member@test", "password": "member-password"}
+    keys = "/api/virtual-keys"
+    with tempfile.TemporaryDirectory() as td, socket.socket() as up:
+        up.bind(LOCALHOST)
+        up.listen(8)
+        up.settimeout(TIMEOUT)
+        args = ["--upstream", f"127.0.0.1:{up.getsockname()[1]}", "--models", "chat", "--state", td]
+        path = Path(td) / "state.json"
+
+        def call(method, route, body=None, token="", status=200):
+            headers = {"Authorization": f"Bearer {token}"} if token else None
+            code, _, data = http_json(port, method, route, body, headers)
+            expect(code == status, f"{method} {route} expected {status}, got {code} {data}")
+            return data
+
+        def chat(secret, reply, **extra):
+            body = json.dumps({"model": "chat", "messages": [], **extra}).encode()
+            with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as caller:
+                caller.settimeout(TIMEOUT)
+                caller.sendall(CHAT_LINE + f"\r\nHost: local\r\nAuthorization: Bearer {secret}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                if up not in select.select([up, caller], [], [], TIMEOUT)[0]:
+                    return parse_http(recv_all(caller))[0], None
+                peer = up.accept()[0]
+                with peer:
+                    peer.settimeout(TIMEOUT)
+                    head, sent = recv_until(peer, b"\r\n\r\n").split(b"\r\n\r\n", 1)
+                    size = int(next(row.split(b":")[1] for row in head.split(b"\r\n") if row.lower().startswith(b"content-length")))
+                    while len(sent) < size:
+                        sent += peer.recv(16384)
+                    peer.sendall(reply)
+                return parse_http(recv_all(caller))[0], json.loads(sent)
+
+        with start_gateway(binary, args) as (port, _):
+            call("POST", "/api/auth/bootstrap", creds, status=201)
+            admin = call("POST", "/api/auth/login", creds)["token"]
+            uid = call("POST", "/api/users", dict(member, role="member"), admin, 201)["id"]
+            own = call("POST", "/api/auth/login", member)["token"]
+            # The state file must not hold anything that signs in.
+            text = path.read_text()
+            stored = [row["token"] for row in json.loads(text)["sessions"]]
+            assert admin not in text and own not in text and len(stored) >= 2 and all(stored)
+            for token in stored:
+                call("GET", "/api/auth/me", token=token, status=401)
+            call("GET", "/api/auth/me", status=401)
+
+            team = call("POST", "/api/teams", {
+                "name": "members", "allowed_models": ["chat"], "members_can_create_keys": True, "max_keys_per_member": 1,
+                "default_key_max_requests": 5, "default_key_max_tokens": 10000, "default_key_rpm_limit": 4}, admin, 201)
+            call("POST", f"/api/teams/{team['id']}/members", {"user_id": uid, "role": "member"}, admin, 201)
+            spec = {"name": "mine", "team_id": team["id"]}
+
+            def replace(old=None, status=201):
+                if old:
+                    call("DELETE", f"{keys}/{old}", token=own)
+                return call("POST", keys, spec, own, status)
+
+            unused = replace()
+            first = replace(unused["id"])
+            rows = call("GET", keys, token=own)["keys"]
+            assert [row["id"] for row in rows] == [first["id"]] and rows[0]["max_requests"] == 5
+            # The caller cannot opt out of usage, and a silent upstream is still counted.
+            sse = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: " + b"x" * 400 + b"\n\ndata: [DONE]\n\n"
+            for options in ({"include_usage": False}, None, {"include_usage": False, "x": 1}):
+                code, sent = chat(first["key"], sse, stream=True, stream_options=options)
+                assert code == 200 and sent["stream_options"]["include_usage"] is True, sent
+            wait_for(lambda: call("GET", keys, token=own)["keys"][0]["total_tokens"] > 350)
+            spent = call("GET", keys, token=own)["keys"][0]["total_tokens"]
+            second = replace(first["id"])
+            row = next(row for row in call("GET", keys, token=own)["keys"] if row["id"] == second["id"])
+            assert (row["max_requests"], row["max_tokens"]) == (2, 10000 - spent), row
+            if row["rpm_used"]:  # The window may close while the test runs.
+                assert row["rpm_used"] == 3
+                assert chat(second["key"], sse)[0] == 200
+                code, _ = chat(second["key"], sse)
+                now = next(row for row in call("GET", keys, token=own)["keys"] if row["id"] == second["id"])
+                assert code == 429 or now["rpm_used"] == 1, (code, now)
+
+            # Signing out with only the temporary session ends both.
+            conn = HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
+            conn.request("POST", "/api/auth/impersonate", json.dumps({"user_id": uid}), {"Authorization": f"Bearer {admin}"})
+            cookies = conn.getresponse().headers.get_all("Set-Cookie")
+            conn.close()
+            child = next(row.split(";")[0].split("=")[1] for row in cookies if row.startswith("bf_session="))
+            call("PATCH", f"{keys}/{second['id']}", {"name": "renamed"}, child)
+            call("POST", "/api/auth/logout", {}, child)
+            for token in (child, admin):
+                call("GET", "/api/auth/me", token=token, status=401)
+            admin = call("POST", "/api/auth/login", creds)["token"]
+            logs = call("GET", "/api/governance/audit-logs", token=admin)["logs"]
+            renamed = next(row for row in logs if row["action"] == "key.update")
+            assert (renamed["actor"], renamed["impersonated_by"]) == (member["email"], creds["email"]), renamed
+            assert next(row for row in logs if row["action"] == "team.create")["impersonated_by"] == ""
+
+        # State written by an earlier release: raw tokens, no attribution field.
+        state = json.loads(path.read_text())
+        issued = {row["user_id"]: row for row in state["sessions"]}
+        issued[1]["token"], issued[uid]["token"] = "legacy-admin", "legacy-member"
+        state["sessions"] = list(issued.values())
+        for row in state["audit_logs"]:
+            row.pop("impersonated_by", None)
+        path.write_text(json.dumps(state))
+        with start_gateway(binary, args) as (port, _):
+            assert call("GET", "/api/auth/me", token="legacy-admin")["id"] == 1
+            assert call("GET", "/api/auth/me", token="legacy-member")["id"] == uid
+            assert all(row["impersonated_by"] == "" for row in call("GET", "/api/governance/audit-logs", token="legacy-admin")["logs"])
+            call("POST", "/api/auth/logout", {}, "legacy-admin")
+            call("GET", "/api/auth/me", token="legacy-admin", status=401)
 
 
 def test_bootstrap_token(binary: Path) -> None:
@@ -1465,6 +1597,8 @@ TESTS = (
     ("mcp_dns", lambda b: test_mcp_address(b, "localhost")),
     ("mcp_short", lambda b: test_mcp_address(b, "127.0.0.1", truncated=True)),
     ("hardening", test_hardening),
+    ("request_framing", test_request_framing),
+    ("sessions_and_member_quotas", test_sessions_and_member_quotas),
     ("bootstrap_token", test_bootstrap_token),
     ("token_reservations", test_token_reservations),
     ("hot_store", test_hot_store),

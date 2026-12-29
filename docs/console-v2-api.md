@@ -26,7 +26,7 @@ Choose **Account menu → Passkeys** to register, rename or delete a passkey. Th
 | `PATCH /api/auth/passkeys/{id}` | Send a nonempty `name` for an owned passkey. |
 | `DELETE /api/auth/passkeys/{id}` | Delete an owned passkey. Global admins may delete any passkey by ID. |
 
-Encode binary fields as unpadded base64url. Request fresh options after any failed verification. Registration requests no attestation and supports ES256, Ed25519 and RS256. Registration and login require user presence and verification. Use a discoverable passkey. For a legacy non-discoverable credential, sign in with a password and register a new passkey. Each ceremony type has its own limit of 512 live challenges, and each user may hold eight pending registrations. Login options allow 60 requests per rolling minute per gateway process. A 429 leaves registration and password sign-in available.
+Encode binary fields as unpadded base64url. Request fresh options after any failed verification. Registration requests no attestation and supports ES256, Ed25519 and RS256. Registration and login require user presence and verification. Use a discoverable passkey. For a legacy non-discoverable credential, sign in with a password and register a new passkey. Each ceremony type has its own limit of 512 live challenges, and each user may hold eight pending registrations. When login challenges reach their limit, the oldest one is dropped. Login options allow 600 requests per rolling minute per gateway process. A 429 leaves registration and password sign-in available.
 
 ## Administration
 
@@ -34,7 +34,7 @@ Global admins can change a user's role with `PUT /api/users/{id}/role` and a JSO
 
 Use `POST /api/auth/impersonate` with `{"user_id":2}` to act as an enabled member for up to 30 minutes. The browser receives a temporary `bf_session` and keeps the original session in a second HttpOnly cookie, `bf_admin_session`. The response and `/api/auth/me` include `impersonating` and the administrator’s ID and email in `impersonated_by`. Changes take effect on the member account. Password, passkey and global role changes and nested impersonation are forbidden.
 
-`POST /api/auth/impersonate/stop` revokes the temporary session and restores the original session only if it still belongs to the enabled global admin. An invalid original session clears both cookies. Signing out during impersonation revokes the temporary session and clears both browser cookies. An independently held copy of the original administrator credential remains valid until logout, revocation or expiry. The audit actions are `auth.impersonate_start` and `auth.impersonate_stop`.
+`POST /api/auth/impersonate/stop` revokes the temporary session and restores the original session only if it still belongs to the enabled global admin. An invalid original session clears both cookies. Signing out during impersonation revokes both the temporary session and the administrator session behind it, even when the request carries only the temporary one, and clears both browser cookies. The audit actions are `auth.impersonate_start` and `auth.impersonate_stop`.
 
 Use `POST /api/teams` to create a team and `PUT` or `PATCH /api/teams/{id}` to update it. Omitted fields on update stay unchanged. A new team name must be unique and must not consist only of digits. Existing names stay valid until changed. These controls apply to new keys created by plain members. Team and global admins are exempt.
 
@@ -42,11 +42,13 @@ Use `POST /api/teams` to create a team and `PUT` or `PATCH /api/teams/{id}` to u
 | --- | --- | --- |
 | `members_can_create_keys` | true | False rejects creation with `403 member_key_creation_disabled`. |
 | `max_keys_per_member` | 0 | Counts all non-revoked keys owned by that member in this team. At the limit, creation returns `409 key_limit_reached`. |
-| `default_key_max_requests` | 0 | Total request ceiling per key. |
-| `default_key_max_tokens` | 0 | Total token ceiling per key. |
-| `default_key_rpm_limit` | 0 | Requests per minute per key. |
+| `default_key_max_requests` | 0 | Total request ceiling per key, and the basis of the member budget. |
+| `default_key_max_tokens` | 0 | Total token ceiling per key, and the basis of the member budget. |
+| `default_key_rpm_limit` | 0 | Requests per minute per key, and the basis of the member rate. |
 
 Zero means unlimited on the team. A zero or omitted key limit inherits the corresponding team ceiling. A higher limit returns `403 limit_exceeds_team_policy`. A lower limit is allowed.
+
+A member's budget in a team is the ceiling multiplied by `max_keys_per_member`, or the ceiling itself when that field is 0. Usage of revoked keys and the unused allowance of active keys both count toward it, so revoking a key does not restore what it spent. A new key gets at most the remaining budget. With none left, creation returns `429 member_quota_exhausted`. With `max_keys_per_member` at 0, one key with the full ceiling uses the whole budget, so raise that field to let members hold several such keys. A replacement key also continues the member's open rate window, and creation returns `429 member_rpm_exhausted` while that window is full. Revoked keys that never served a request are removed when the member creates another key.
 
 `DELETE /api/teams/{id}` requires a global admin and returns `409 team_has_active_keys` until all keys are revoked. Deletion removes the team from pending invitations and records `team.delete`.
 
@@ -104,7 +106,7 @@ Admin writes remain synchronous and durable. The gateway flushes pending counter
 
 Each admission checks state file metadata. Atomic replacements by a cooperating writer such as `import-bifrost` refresh authorization data while preserving pending counter deltas. When another gateway joins the directory, it waits for the first gateway to drain. Both then use synchronous file transactions to enforce one shared budget. Stop all gateways using that directory and restart one to resume buffered operation.
 
-A key with `max_tokens` reserves an estimate for each request in flight: a quarter of the body size plus the requested output, or 4,096 tokens when the request sets no limit. New requests return `429 token_budget_exceeded` while recorded usage plus reservations reaches the cap. The reservation ends with the request, and only reported usage is charged. The last admitted request can still pass the cap, because its real cost is known only at the end. Gateways that share a directory do not see each other's reservations.
+A key with `max_tokens` reserves an estimate for each request in flight: a quarter of the body size plus the requested output, or 4,096 tokens when the request sets no limit. New requests return `429 token_budget_exceeded` while recorded usage plus reservations reaches the cap. The reservation ends with the request, and the reported usage is charged. When a successful upstream response reports no usage, the gateway charges an estimate instead: a quarter of the request size plus, except for embeddings, a quarter of the response size up to the requested output limit. Cache hits, failed requests and requests the client abandons are not estimated. The last admitted request can still pass the cap, because its real cost is known only at the end. Gateways that share a directory do not see each other's reservations.
 
 ## Timeouts
 
@@ -142,7 +144,7 @@ An upstream that stalls before sending anything leads to the next target or a 50
 }
 ```
 
-The final page has `next_before_id: null` and `has_more: false`. Historical records have `metadata_version: 0` and default empty strings, zero numbers and false booleans for missing metadata. Treat `usage_known: false` as unreported usage. Cache status is `hit`, `miss`, `bypass` or empty. A hit has no selected upstream and zero attempts.
+The final page has `next_before_id: null` and `has_more: false`. Historical records have `metadata_version: 0` and default empty strings, zero numbers and false booleans for missing metadata. Treat `usage_known: false` as unreported usage. Estimated usage counts as known. Cache status is `hit`, `miss`, `bypass` or empty. A hit has no selected upstream and zero attempts.
 
 Outcomes are `ok`, `upstream_error`, `rate_limited`, `forbidden`, `cancelled`, `error` or empty for legacy records. A JSON-RPC error can have HTTP status 200. For aggregated MCP tool lists the first failed server determines the error and status. MCP model labels use recognized method names only. Team MCP grants retain the existing `mcp:*`, `mcp:<name>` and `mcp:<prefix>` rules. A nonempty key allowlist must also grant the server for calls and discovery. In a server's `allowed_teams`, write `id:7` or `name:platform` to match a team ID or name explicitly. A bare number matches only a team ID.
 
@@ -201,10 +203,12 @@ Failed probes return `unreachable` and `connect_failed`. Check types are `tcp` a
 ```json
 {
   "audit_logs":[{"id":90,"timestamp":1700000005,"actor":"owner@example.test","action":"key.update",
-    "target":"17","target_label":"demo","detail":"demo"}],
+    "target":"17","target_label":"demo","detail":"demo","impersonated_by":""}],
   "next_before_id":null,"has_more":false,"total_matched":1
 }
 ```
+
+`impersonated_by` holds the administrator's email when the change was made while impersonating `actor`, and is empty otherwise.
 
 Management errors use `{"error":{"type":"last_admin","message":"..."}}`. Use `error.type` for branching.
 

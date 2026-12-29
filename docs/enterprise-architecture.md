@@ -121,7 +121,7 @@ All hook fields on `Plugin` are optional Blood function pointers (`Option<fn(Inp
 | `before_route` | `Option<fn(RouteContext) -> RouteDecision>` | Override target `upstream` and/or `upstream_model`, or enforce custom RBAC/routing policies. Returns `.Pass`, `.Override(RouteOverride)`, or `.Reject(HookRejection)`. |
 | `before_forward` | `Option<fn(ForwardContext) -> HookDecision>` | Inspect or transform outbound JSON request bodies (guardrails, PII redaction, prompt policy) immediately before forwarding. Returns `.Continue`, `.Modify(str)`, or `.Reject(HookRejection)`. |
 | `after_response` | `Option<fn(ResponseContext) -> HookDecision>` | Inspect response status/streaming metadata (or non-streamed response body) in reverse execution order; release leases, emit metrics, or apply output guardrails. |
-| `on_audit` | `Option<fn(AuditContext) -> AuditAction>` | Observe committed audit entries and return `.Observe` or `.Export { sink, payload }` for SIEM export, signed webhooks, or compliance pipelines without blocking core writes. |
+| `on_audit` | `Option<fn(AuditContext) -> AuditAction>` | Observe committed audit entries and return `.Observe` or `.Export { sink, payload }` for SIEM export, signed webhooks, or compliance pipelines. Runs after the change is durable and before the caller gets its response. Gateways sharing a state directory each deliver every entry, so remove duplicates by `id`. |
 | `custom_routes` | `Option<fn(CustomRouteRequest) -> Option<CustomRouteResponse>>` | Serve plugin-owned HTTP endpoints (OIDC callbacks, SCIM `/scim/v2/*`, `/api/enterprise/*`). Returns `.Some(CustomRouteResponse)` or `.None` to fall through. |
 
 ### 4.4 Effectful Service Layer (`PluginHost`)

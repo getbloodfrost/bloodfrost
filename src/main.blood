@@ -36,6 +36,16 @@ priv fn request_body_limit(request_line: str) -> u64 {
     MAX_HEADER_BYTES
 }
 
+// RFC 9110 token characters: visible ASCII without delimiters.
+priv fn is_token_char(c: u8) -> bool {
+    if c <= ' ' || c >= 127 { return false }
+    let delimiters = "\"(),/:;<=>?@[\\]{}"
+    for i in 0..delimiters.len() {
+        if delimiters.byte(i) == c { return false }
+    }
+    true
+}
+
 // Validate the header block before any downstream reader splits it. The final
 // CRLF is excluded from `header`, so every CR or LF left here must be paired.
 priv fn inspect_request_headers(header: str, body_limit: u64) -> (Option<u64>, u64) {
@@ -46,6 +56,8 @@ priv fn inspect_request_headers(header: str, body_limit: u64) -> (Option<u64>, u
             if i + 1 >= raw.len() || raw[i + 1] != '\n' { return (.None, 400) }
         } else if c == '\n' {
             if i == 0 || raw[i - 1] != '\r' { return (.None, 400) }
+        } else if (c < ' ' && c != '\t') || c == 127 {
+            return (.None, 400)
         }
     }
     let lines = header.split("\r\n")
@@ -54,14 +66,12 @@ priv fn inspect_request_headers(header: str, body_limit: u64) -> (Option<u64>, u
     let has_te = false
     for i in 1..lines.len() {
         let line = lines[i]
-        if line.is_empty() { return (.None, 400) }
-        let first = line.byte(0)
-        if first == ' ' || first == '\t' { return (.None, 400) }
         let colon = line.find(":") ?? line.len()
         if colon == 0 || colon == line.len() { return (.None, 400) }
+        // Token characters exclude spaces, so this also rejects folded lines
+        // and whitespace before the colon.
         for j in 0..colon {
-            let c = line.byte(j)
-            if c == ' ' || c == '\t' { return (.None, 400) }
+            if !is_token_char(line.byte(j)) { return (.None, 400) }
         }
         let name = line[0..colon].clone()
         let value = line[colon + 1..].trim()
@@ -394,15 +404,20 @@ priv fn playground_body(body: str) -> Option<(u64, str)> {
     .Some((id, out))
 }
 
-priv fn missing_usage_fallback(body: str, outcome: ForwardOutcome) -> Option<TokenUsage> {
+// Charge an estimate when a successful upstream response reports no usage, so
+// a capped key cannot spend without being counted.
+priv fn missing_usage_fallback(endpoint: str, body: str, outcome: ForwardOutcome) -> Option<TokenUsage> {
     if !outcome.forwarded || outcome.status >= 400 { return .None }
     if outcome.cache is .Hit || outcome.usage.is_some() { return .None }
-    let prompt_tokens = body.len() / 4 + 1
-    let completion_tokens = outcome.response_bytes / 4
+    let estimate = estimate_request_tokens(endpoint, body)
+    // Vectors are not generated tokens. Stream framing inflates the byte count,
+    // so the caller's own output cap bounds it.
+    let completion_tokens = if endpoint == "/v1/embeddings" { 0u64 } else { outcome.response_bytes / 4 }
+    if estimate.output_limit > 0 && completion_tokens > estimate.output_limit { completion_tokens = estimate.output_limit }
     .Some(TokenUsage {
-        prompt_tokens: prompt_tokens,
+        prompt_tokens: estimate.prompt,
         completion_tokens: completion_tokens,
-        total_tokens: sat_add_u64(prompt_tokens, completion_tokens),
+        total_tokens: sat_add_u64(estimate.prompt, completion_tokens),
     })
 }
 
@@ -413,13 +428,12 @@ priv fn forward_admitted(
 ) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
     let timer = std.time.Timer.start()
     let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
-    if missing_usage_fallback(request.body, result) is .Some(usage) {
+    if missing_usage_fallback(endpoint, request.body, result) is .Some(usage) {
         result.usage = .Some(usage)
     }
     let elapsed = timer.elapsed_ms()
     metrics_inc_failovers(metrics, result.failovers)
     metrics_add_tokens(metrics, result.usage)
-    if request.key_id == 0 && request.team_id == 0 { return result }
     let status = if result.status > 0 { result.status } else if !result.forwarded { 499u64 } else { 502u64 }
     let entry = RequestLog {
         id: 0, key_id: request.key_id, team_id: request.team_id,
@@ -445,9 +459,12 @@ priv fn forward_admitted(
 }
 
 priv fn plugin_route_target(cfg: FileGatewayConfig, upstream: str, model: str) -> ResolvedTarget {
+    // A configured name wins over another upstream that shares the address.
+    let named = false
+    for u in cfg.upstreams { if u.name == upstream { named = true } }
     for i in 0..cfg.upstreams.len() {
         let u = cfg.upstreams[i]
-        if u.name == upstream || u.addr == upstream || effective_upstream_addr(u) == upstream {
+        if u.name == upstream || (!named && (u.addr == upstream || effective_upstream_addr(u) == upstream)) {
             return ResolvedTarget {
                 name: u.name.clone(),
                 addr: effective_upstream_addr(u),
@@ -485,6 +502,33 @@ priv fn plugin_team_model_allowed(state: GatewayState, team_id: u64, model: str)
     false
 }
 
+// Read the policy as fresh as key admission does, and refuse when it cannot be read.
+priv fn plugin_team_allowed(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, team_id: u64, model: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    if shared_directory(store) {
+        let state = load_state(dir) ?? return false
+        return plugin_team_model_allowed(state, team_id, model)
+    }
+    std.sync.Shared.with_mutex(store, { mut hot =>
+        refresh_store(dir, mut hot) ?? return false
+        plugin_team_model_allowed(hot.state, team_id, model)
+    })
+}
+
+// Hand committed audit entries to the plugin host. This runs outside the state
+// lock and the mutex, so a slow hook delays only its own request.
+priv fn deliver_audits(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str)
+    needs { std.sys.Fs, std.sys.Clock, PluginHost } {
+    if !PluginHost.is_active() { return }
+    for entry in take_new_audits(store, dir) {
+        let _ = PluginHost.on_audit(AuditContext {
+            id: entry.id, actor: entry.actor.clone(), action: entry.action.clone(),
+            target: entry.target.clone(), detail: entry.detail.clone(),
+            timestamp_secs: entry.timestamp, impersonated_by: entry.impersonated_by.clone(),
+        })
+    }
+}
+
 priv fn handle_v1_with_plugins(
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     client: std.os.Fd,
@@ -518,10 +562,11 @@ priv fn handle_v1_with_plugins(
             principal_role = principal.role.clone()
             team_id = principal.team_id
             if team_id > 0 {
-                let allowed = std.sync.Shared.with_mutex(store, { mut hot =>
-                    plugin_team_model_allowed(hot.state, team_id, req.model)
-                })
-                if !allowed {
+                if !plugin_team_allowed(store, cfg.state_dir, team_id, req.model) {
+                    hot_complete(store, cfg.state_dir, RequestLog {
+                        id: 0, key_id: 0, team_id: team_id, model: req.model.clone(), endpoint: admission.endpoint.clone(),
+                        status: 403, stream: admission.stream, outcome: "forbidden", error_code: "model_not_allowed",
+                    }, .None)
                     send_client_deadline(client, json_error("403 Forbidden", "model_not_allowed", "model not allowed"))?
                     return
                 }
@@ -734,7 +779,7 @@ priv fn handle_client_stateful(
             send_client_deadline(client, json_error("429 Too Many Requests", "rate_limited", "Too many passkey requests. Try again in a minute."))?
             return
         }
-        if hot_management(store, history, cfg.state_dir, ManagementRequest {
+        let managed = hot_management(store, history, cfg.state_dir, ManagementRequest {
             max_logs: cfg.max_logs,
             request_line: request_line.clone(),
             header_block: header.clone(),
@@ -743,7 +788,10 @@ priv fn handle_client_stateful(
             default_signup_team_ids: cfg.file_config.default_signup_team_ids.clone(),
             default_signup_team: cfg.file_config.default_signup_team.clone(),
             bootstrap_token: cfg.bootstrap_token.clone(),
-        }) is .Some(response) {
+        })
+        // Before the response, so a caller that hangs up cannot hide its change.
+        if method != "GET" { deliver_audits(store, cfg.state_dir) }
+        if managed is .Some(response) {
             send_client_deadline(client, response)?
         } else {
             reply(client, "404 Not Found")?
@@ -1009,6 +1057,13 @@ test "inbound header parser rejects ambiguous framing" {
         ("$request\r\nTransfer-Encoding: chunked", 501),
         ("$request\r\nContent-Length : 0", 400),
         ("$request\r\n folded: value", 400),
+        ("$request\r\nHost: example\r\n\tfolded: value", 400),
+        ("$request\r\nno-colon", 400),
+        ("$request\r\nX-Test: a\0b", 400),
+        ("$request\r\nContent-Length: +1", 400),
+        ("$request\r\nContent-Length: 1, 1", 400),
+        ("$request\r\nContent-Length: 99999999999999999999999", 400),
+        ("$request\r\nContent-Length: 1\r\ntransfer-encoding: identity", 400),
     ]
     for (raw_header, expected) in cases {
         assert inspect_request_headers(raw_header, 1024).1 == expected
@@ -1016,6 +1071,10 @@ test "inbound header parser rejects ambiguous framing" {
     let (length, status) = inspect_request_headers("$request\r\nContent-Length: 4", 1024)
     assert status == 0 && length == .Some(4)
     assert inspect_request_headers("$request\r\nContent-Length: 4", 3).1 == 413
+    // Ordinary client and reverse-proxy headers keep working.
+    let proxied = "$request\r\nHost: [::1]:8080\r\nX-Forwarded-For: 10.0.0.1, 10.0.0.2\r\nX_Custom.1: a:b\tc\r\nX-Empty:\r\nCookie: a=\u{e9}; b=\"c\"\r\ncontent-length:\t12 "
+    assert inspect_request_headers(proxied, 1024) == (.Some(12), 0)
+    assert inspect_request_headers(request, 1024) == (.None, 0)
 }
 
 test "missing usage fallback is conservative and excludes hits and errors" {
@@ -1023,7 +1082,7 @@ test "missing usage fallback is conservative and excludes hits and errors" {
         forwarded: true, status: 200, usage: .None, failovers: 0,
         cache: .Miss, response_bytes: 40,
     }
-    let .Some(usage) = missing_usage_fallback("12345678", outcome) else {
+    let .Some(usage) = missing_usage_fallback("/v1/chat/completions", "12345678", outcome) else {
         assert false
         return
     }
@@ -1035,17 +1094,44 @@ test "missing usage fallback is conservative and excludes hits and errors" {
         forwarded: true, status: 200, usage: .None, failovers: 0,
         cache: .Hit, response_bytes: 40,
     }
-    assert missing_usage_fallback("12345678", hit).is_none()
+    assert missing_usage_fallback("/v1/chat/completions", "12345678", hit).is_none()
     let error = ForwardOutcome {
         forwarded: true, status: 500, usage: .None, failovers: 0,
         cache: .Miss, response_bytes: 40,
     }
-    assert missing_usage_fallback("12345678", error).is_none()
+    assert missing_usage_fallback("/v1/chat/completions", "12345678", error).is_none()
     let known = ForwardOutcome {
         forwarded: true, status: 200, usage: .Some(TokenUsage {}), failovers: 0,
         cache: .Miss, response_bytes: 40,
     }
-    assert missing_usage_fallback("12345678", known).is_none()
+    assert missing_usage_fallback("/v1/chat/completions", "12345678", known).is_none()
+    let cancelled = ForwardOutcome {
+        forwarded: false, status: 200, usage: .None, failovers: 0,
+        cache: .Miss, response_bytes: 40,
+    }
+    assert missing_usage_fallback("/v1/chat/completions", "12345678", cancelled).is_none()
+}
+
+test "missing usage estimates ignore vectors and respect the output cap" {
+    let outcome = ForwardOutcome {
+        forwarded: true, status: 200, usage: .None, failovers: 0,
+        cache: .Bypass, response_bytes: 400_000,
+    }
+    let .Some(vectors) = missing_usage_fallback("/v1/embeddings", "12345678", outcome) else {
+        assert false
+        return
+    }
+    assert vectors.completion_tokens == 0 && vectors.total_tokens == 3
+    let .Some(capped) = missing_usage_fallback("/v1/chat/completions", "{\"max_tokens\":50,\"n\":2}", outcome) else {
+        assert false
+        return
+    }
+    assert capped.completion_tokens == 100
+    let .Some(open) = missing_usage_fallback("/v1/chat/completions", "{\"n\":2}", outcome) else {
+        assert false
+        return
+    }
+    assert open.completion_tokens == 100_000
 }
 
 test "plugin route overrides isolate credentials" {
@@ -1065,6 +1151,8 @@ test "plugin route overrides isolate credentials" {
     assert configured.api_version == "v2"
     let by_addr = plugin_route_target(cfg, "https://secondary.example", "upstream-model")
     assert by_addr.name == "secondary"
+    cfg.upstreams.insert(0, UpstreamDef { name: "shadow", addr: "secondary", api_key: "other-secret" })?
+    assert plugin_route_target(cfg, "secondary", "upstream-model").api_key == "configured-secret"
 
     let clean = plugin_route_target(cfg, "https://unknown.example", "upstream-model")
     assert clean.api_key.is_empty() && clean.api_key_env.is_empty()
@@ -1113,6 +1201,78 @@ test "plugin team forwarding records logs without key usage" {
             assert log.key_id == 0 && log.team_id == 3 && log.status == 502
             let key = std.sync.Shared.with_mutex(store, { mut hot => hot.state.keys[0].clone() })
             assert key.requests == 0 && key.total_tokens == 0
+        })?
+    }
+}
+
+layer RecordAudits(events: view std.sync.Shared<std.sync.Mutex<Vec<AuditContext>>>): PluginHost {
+    fn is_active() -> bool { true }
+    fn before_auth(_req: HookRequest) -> AuthDecision { .Pass }
+    fn before_route(ctx: RouteContext) -> RouteResult {
+        RouteResult { upstream: ctx.upstream.clone(), upstream_model: ctx.upstream_model.clone(), rejected: .None }
+    }
+    fn before_forward(ctx: ForwardContext) -> ForwardResult {
+        ForwardResult { body: ctx.body.clone(), executed: 0, rejected: .None }
+    }
+    fn after_response(ctx: ResponseContext, _executed: u64) -> ResponseResult {
+        ResponseResult { body: ctx.body.clone(), rejected: .None, invoked: [] }
+    }
+    fn on_audit(ctx: AuditContext) -> Vec<AuditExport> {
+        std.sync.Shared.with_mutex(events, { mut seen => seen.push(ctx.clone()) })
+        []
+    }
+    fn custom_routes(_req: CustomRouteRequest) -> Option<CustomRouteResponse> { .None }
+}
+
+test "management mutations reach on_audit exactly once" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("plugin_audit_events", { dir =>
+            let (hot, records) = prepare_journal(dir, 10)?
+            let store = std.sync.Shared.new_mutex(hot)
+            defer std.sync.Shared.release_mutex(move store)
+            let history = std.sync.Shared.new_mutex(records)
+            defer std.sync.Shared.release_mutex(move history)
+            let window = std.sync.Shared.new_mutex(LoginWindow {})
+            defer std.sync.Shared.release_mutex(move window)
+            let cache = std.sync.Shared.new_mutex(new_response_cache(CacheConfig {
+                max_entries: 0, ttl_secs: 0, max_entry_bytes: 0, default_enabled: false,
+            }))
+            defer std.sync.Shared.release_mutex(move cache)
+            let metrics = new_gateway_metrics()
+            defer std.sync.Shared.release_mutex(move metrics)
+            let events = std.sync.Shared.new_mutex(Vec.new<AuditContext>())
+            defer std.sync.Shared.release_mutex(move events)
+            let .Some(cfg) = parse_cli(["--upstream", "127.0.0.1:1", "--models", "chat", "--state", dir.clone()]) else {
+                assert false
+                return
+            }
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let addr = std.sys.SocketAddr.parse("127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+            let body = "{\"email\":\"admin@example.test\",\"password\":\"correct horse battery\"}"
+            // The second bootstrap is refused, so it records nothing new.
+            for expected in ["HTTP/1.1 201", "HTTP/1.1 409"] {
+                let caller = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move caller)
+                let request = "POST /api/auth/bootstrap HTTP/1.1\r\nHost: gateway.test\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+                send_client_deadline(caller, request)?
+                let client = std.sys.Net.accept(listener)?
+                provide { RecordAudits(events) } {
+                    handle_client_stateful(move client, cfg, cache, metrics, window, store, history)?
+                }
+                let reply = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(caller, mut reply, 4096)?
+                assert std.text.from_utf8_slice(reply.view_of())?.starts_with(expected)
+            }
+            let saved = load_state(dir)?
+            let seen = std.sync.Shared.with_mutex(events, { mut items => items.clone() })
+            assert saved.audit_logs.len() == 1 && seen.len() == 1
+            assert seen[0].id == saved.audit_logs[0].id
+            assert seen[0].actor == "admin@example.test" && seen[0].action == saved.audit_logs[0].action
+            assert seen[0].timestamp_secs == saved.audit_logs[0].timestamp && seen[0].impersonated_by.is_empty()
+            // Reopening the directory must not replay history.
+            let (reopened, _) = prepare_journal(dir, 10)?
+            assert reopened.audit_seen == seen[0].id
         })?
     }
 }

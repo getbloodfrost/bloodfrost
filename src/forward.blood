@@ -344,9 +344,8 @@ priv fn append_line(mut response: Response, mut line: std.bytes.Bytes, c: u8) ->
 }
 
 priv fn consume(mut response: Response, mut line: std.bytes.Bytes, mut capture: UsageCapture, data: [u8]) -> (u64, bool) {
+    let before = response.response_bytes
     for i in 0..data.len() {
-        response.response_bytes = sat_add_u64(response.response_bytes, 1)
-        capture.response_bytes = response.response_bytes
         let c = data[i]
         let state = response.state
         if state == HEADERS || state == TRAILERS || state == CHUNK_SIZE {
@@ -397,8 +396,14 @@ priv fn consume(mut response: Response, mut line: std.bytes.Bytes, mut capture: 
                 response.state = UNFRAMED
             }
         }
-        if response.state == DONE { return (i + 1, true) }
+        if response.state == DONE {
+            response.response_bytes = sat_add_u64(before, i + 1)
+            capture.response_bytes = response.response_bytes
+            return (i + 1, true)
+        }
     }
+    response.response_bytes = sat_add_u64(before, data.len())
+    capture.response_bytes = response.response_bytes
     (data.len(), false)
 }
 
@@ -436,9 +441,9 @@ priv fn append_decoded_body_byte(mut response: Response, mut out_body: std.bytes
 }
 
 priv fn consume_decoded_body(mut response: Response, mut line: std.bytes.Bytes, mut out_body: std.bytes.Bytes, data: [u8]) -> bool {
+    response.response_bytes = sat_add_u64(response.response_bytes, data.len())
     for i in 0..data.len() {
         if response.cap_body && response.invalid { return false }
-        response.response_bytes = sat_add_u64(response.response_bytes, 1)
         let c = data[i]
         let state = response.state
         if state == HEADERS || state == TRAILERS || state == CHUNK_SIZE {
@@ -639,7 +644,6 @@ priv fn poll_peer_or_client(
 priv fn consume_and_send(client: std.os.Fd, bytes: [u8], mut response: Response, mut line: std.bytes.Bytes, mut capture: UsageCapture) -> (bool, bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let (forward_len, done) = consume(mut response, mut line, mut capture, bytes)
-    capture.response_bytes = response.response_bytes
     capture.status = response.status
     if forward_len > 0 {
         if !send_plain_slice_deadline(client, bytes[0..forward_len], CLIENT_WRITE_TIMEOUT_MS) {
@@ -1109,6 +1113,9 @@ test "streaming OpenAI bodies always ask the upstream for usage" {
     assert request_stream_usage(plain) == plain
     let unset = "{\"messages\":[]}"
     assert request_stream_usage(unset) == unset
+    // Rewriting must not alter the caller's other values.
+    let rich = "{\"seed\":12345678901234567890,\"temperature\":0.25,\"stream\":true,\"stream_options\":{\"x\":[1,null],\"include_usage\":false},\"q\\\"k\":\"a\\\"}b\"}"
+    assert request_stream_usage(rich) == "{\"seed\":12345678901234567890,\"temperature\":0.25,\"stream\":true,\"q\\\"k\":\"a\\\"}b\",\"stream_options\":{\"x\":[1,null],\"include_usage\":true}}"
     assert request_stream_usage("not json") == "not json"
     assert request_stream_usage("[true]") == "[true]"
 }

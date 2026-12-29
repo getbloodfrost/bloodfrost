@@ -1657,7 +1657,7 @@
       },
       "AuditLog": {
         "type": "object",
-        "required": ["id", "timestamp", "target_label", "actor", "action", "target", "detail"],
+        "required": ["id", "timestamp", "target_label", "actor", "action", "target", "detail", "impersonated_by"],
         "properties": {
           "id": {"type": "integer", "minimum": 1},
           "timestamp": {"type": "integer", "minimum": 0},
@@ -1665,7 +1665,8 @@
           "actor": {"type": "string"},
           "action": {"type": "string"},
           "target": {"type": "string"},
-          "detail": {"type": "string"}
+          "detail": {"type": "string"},
+          "impersonated_by": {"type": "string"}
         }
       },
       "AuditResponse": {

@@ -36,17 +36,18 @@ priv fn session_user(state: GatewayState, id: u64) -> Option<User> {
     .None
 }
 
+priv fn impersonates_from(child: Session, parent: Session) -> bool {
+    parent.impersonated_by_user_id == 0 && parent.user_id == child.impersonated_by_user_id
+        && std.crypto.ct_eq(hash_secret(parent.token, child.token), child.impersonator_session_token_hash)
+}
+
 // Bind each child to the exact original session. Revocation or demotion also
 // terminates access through the child, even before the browser exits.
 priv fn valid_impersonator(state: GatewayState, child: Session, now: u64) -> bool {
     let .Some(admin) = session_user(state, child.impersonated_by_user_id) else { return false }
     if admin.disabled || !is_admin(admin.role) { return false }
-    let child_material = session_identity_material(child)
     for parent in state.sessions {
-        if parent.user_id == admin.id && parent.impersonated_by_user_id == 0 && session_active(parent, now) {
-            let parent_material = session_identity_material(parent)
-            if std.crypto.ct_eq(hash_secret(parent_material, child_material), child.impersonator_session_token_hash) { return true }
-        }
+        if session_active(parent, now) && impersonates_from(child, parent) { return true }
     }
     false
 }
@@ -84,9 +85,7 @@ priv fn start_impersonation(dir: str, headers: str, body: str) -> str
         prune_expired_sessions(mut state, now_secs)
         let child = make_session(target.id, token.clone(), now_secs + 1800u64)
         child.impersonated_by_user_id = actor.id
-        child.impersonator_session_token_hash = hash_secret(
-            session_identity_material(parent), session_identity_material(child),
-        )
+        child.impersonator_session_token_hash = hash_secret(parent.token, child.token)
         state.sessions.push(child)
         add_audit(mut state, AuditDetails {
             action: "auth.impersonate_start", actor: actor.email.clone(), target: decimal(target.id), detail: "",
@@ -103,18 +102,10 @@ priv fn stop_impersonation(dir: str, headers: str) -> str
     transact(dir, { mut state =>
         let .Some(child) = impersonation(state, token) else { return forbidden() }
         let now_secs = now_epoch_secs()
-        let child_material = session_identity_material(child)
         let parent_matches = false
         for parent in state.sessions {
-            if parent.user_id == child.impersonated_by_user_id && parent.impersonated_by_user_id == 0
-                && session_active(parent, now_secs) && session_matches_token(parent, original) {
-                let parent_material = session_identity_material(parent)
-                if std.crypto.ct_eq(
-                    hash_secret(parent_material, child_material), child.impersonator_session_token_hash,
-                ) {
-                    parent_matches = true
-                }
-            }
+            if session_active(parent, now_secs) && session_matches_token(parent, original)
+                && impersonates_from(child, parent) { parent_matches = true }
         }
         state.sessions.retain({ session => !session_matches_token(session, token) })
         if session_user(state, child.impersonated_by_user_id) is .Some(admin) {

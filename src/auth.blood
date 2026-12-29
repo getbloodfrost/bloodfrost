@@ -853,51 +853,25 @@ priv fn logout(dir: str, header_block: str) -> str
         let now_secs = now_epoch_secs()
         prune_expired_sessions(mut state, now_secs)
         let active = principal(state, token).is_some()
-        let child = impersonation(state, token)
-        let revocations: Vec<str> = []
+        let revoked: Vec<str> = []
         for session in state.sessions {
-            if session_matches_token(session, token) {
-                revocations.push(session_identity_material(session))
-            }
+            let is_backup = session.impersonated_by_user_id == 0 && session_matches_token(session, backup)
+            if is_backup || session_matches_token(session, token) { revoked.push(session.token.clone()) }
         }
-        if child is .Some(impersonated) {
-            let child_material = session_identity_material(impersonated)
-            revocations.push(child_material.clone())
+        // Signing out of an impersonated session also ends the administrator
+        // session behind it, whether or not the browser sent its cookie.
+        if impersonation(state, token) is .Some(child) {
             for parent in state.sessions {
-                if parent.user_id == impersonated.impersonated_by_user_id && parent.impersonated_by_user_id == 0 {
-                    let parent_material = session_identity_material(parent)
-                    let linked = std.crypto.ct_eq(
-                        hash_secret(parent_material, child_material), impersonated.impersonator_session_token_hash,
-                    )
-                    let backup_match = !backup.is_empty() && session_matches_token(parent, backup)
-                    if linked || backup_match { revocations.push(parent_material) }
-                }
+                if impersonates_from(child, parent) { revoked.push(parent.token.clone()) }
             }
-            if session_user(state, impersonated.impersonated_by_user_id) is .Some(admin) {
+            if session_user(state, child.impersonated_by_user_id) is .Some(admin) {
                 add_audit(mut state, AuditDetails {
-                    actor: admin.email.clone(), action: "auth.impersonate_stop", target: decimal(impersonated.user_id), detail: "logout",
+                    actor: admin.email.clone(), action: "auth.impersonate_stop", target: decimal(child.user_id), detail: "logout",
                     impersonated_by: admin.email.clone(),
                 })
             }
-        } else if !backup.is_empty() {
-            for parent in state.sessions {
-                if parent.impersonated_by_user_id == 0 && session_matches_token(parent, backup) {
-                    let parent_material = session_identity_material(parent)
-                    revocations.push(parent_material.clone())
-                    for linked_child in state.sessions {
-                        if linked_child.impersonated_by_user_id == parent.user_id && linked_child.impersonated_by_user_id > 0 {
-                            let child_material = session_identity_material(linked_child)
-                            if std.crypto.ct_eq(
-                                hash_secret(parent_material, child_material), linked_child.impersonator_session_token_hash,
-                            ) {
-                                revocations.push(child_material)
-                            }
-                        }
-                    }
-                }
-            }
         }
-        state.sessions.retain({ session => !revocations.contains(session_identity_material(session)) })
+        state.sessions.retain({ session => !revoked.contains(session.token) })
         if active {
             cookie_response("200 OK", "{\"ok\":true}", "", secure_request(header_block))
         } else {
@@ -1266,8 +1240,10 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                 let role = team_member_role(state.teams[team_at], actor.id)
                 if can_create_team_key(actor.role, role) {
                     let limits = request.clone()
-                    if !is_admin(actor.role) && role != .Some("admin") {
+                    let governed = !is_admin(actor.role) && role != .Some("admin")
+                    if governed {
                         if apply_member_policy(state, team_at, actor.id, mut limits) is .Some(error) { return error }
+                        drop_unused_revoked_keys(mut state, request.team_id, actor.id)
                     }
                     let id = allocate_id(mut state)
                     let key = make_virtual_key(id, request.team_id, request.name, secret)
@@ -1279,6 +1255,7 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                     key.max_requests = limits.max_requests
                     key.max_tokens = limits.max_tokens
                     key.rpm_limit = limits.rpm_limit
+                    if governed { inherit_member_window(state, state.teams[team_at], mut key) }
                     let response = "{\"id\":"
                     response.push_u64(id)
                     response.push(",\"team_id\":")
@@ -2010,6 +1987,9 @@ priv const PROMPT_FLOOR_MARGIN_BYTES: u64 = 256
 priv struct TokenEstimate {
     required: u64,
     reserved: u64,
+    prompt: u64 = 0,
+    // The caller's own output cap, 0 when absent.
+    output_limit: u64 = 0,
 }
 
 priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
@@ -2026,11 +2006,12 @@ priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
         (body.len() - PROMPT_FLOOR_MARGIN_BYTES) / 4
     }
     if endpoint == "/v1/embeddings" {
-        return TokenEstimate { required: required_prompt, reserved: prompt }
+        return TokenEstimate { required: required_prompt, reserved: prompt, prompt: prompt }
     }
     let doc = std.json.Doc.parse(body) ?? return TokenEstimate {
         required: required_prompt,
         reserved: sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS),
+        prompt: prompt,
     }
     let explicit_output = 0u64
     for name in ["max_tokens", "max_completion_tokens"] {
@@ -2053,6 +2034,8 @@ priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
     TokenEstimate {
         required: sat_add_u64(required_prompt, scaled_explicit),
         reserved: sat_add_u64(prompt, output),
+        prompt: prompt,
+        output_limit: scaled_explicit,
     }
 }
 
@@ -2451,8 +2434,7 @@ test "team model updates member removal and auth status work end to end" {
             let .Some(other_value) = second_doc.root().get("token") else { assert false; return }
             let .Some(other) = other_value.as_str() else { assert false; return }
             let saved = load_state(dir)?
-            assert saved.sessions[saved.sessions.len() - 1].token.is_empty()
-            assert saved.sessions[saved.sessions.len() - 1].token_hash == hash_session_token(other)
+            assert saved.sessions[saved.sessions.len() - 1].token == hash_session_token(other)
             assert second.contains("bf_session=$other;")
             let browser = "Cookie: bf_session=$other\r\nSec-Fetch-Site: same-origin\r\nX-Bloodfrost-CSRF: 1\r\nX-Forwarded-Proto: https"
             let ended = management_response(dir, ManagementRequest {
@@ -2774,8 +2756,7 @@ test "auth status and optional self serve signup join configured teams" {
             assert team_has_member(registered_state.teams[2].clone(), user_id)
             assert !team_has_member(registered_state.teams[3].clone(), user_id)
             assert registered_state.sessions.len() == 1
-            assert registered_state.sessions[0].token.is_empty()
-            assert registered_state.sessions[0].token_hash == hash_session_token(session_token)
+            assert registered_state.sessions[0].token == hash_session_token(session_token)
             assert registered_state.sessions[0].expires_at > 0
             assert registered_state.audit_logs[registered_state.audit_logs.len() - 1].action == "user.signup"
 

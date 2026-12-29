@@ -116,7 +116,11 @@ pub struct ResponseContext {
     pub team_id: u64 = 0,
 }
 
-/// Audit event context delivered to `on_audit` plugins.
+/// Audit event delivered to `on_audit` plugins after the change is durable and
+/// before the caller gets its response. Each gateway process delivers an entry
+/// once. Gateways sharing a state directory each deliver it, so use `id` to
+/// remove duplicates. The gateway ignores returned exports: the plugin host
+/// owns their delivery.
 pub struct AuditContext {
     pub id: u64,
     pub actor: str,
@@ -124,6 +128,8 @@ pub struct AuditContext {
     pub target: str,
     pub detail: str,
     pub timestamp_secs: u64 = 0,
+    /// Administrator acting as `actor`, empty outside impersonation.
+    pub impersonated_by: str = "",
 }
 
 /// Request delivered to `custom_routes` plugins.

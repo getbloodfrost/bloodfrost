@@ -490,8 +490,7 @@ test "legacy sessions authenticate and expired sessions are pruned on login" {
             let saved = load_state(dir)?
             assert saved.sessions.len() == 2
             assert saved.sessions[0].token == "legacy-active"
-            assert saved.sessions[1].token.is_empty()
-            assert saved.sessions[1].token_hash == hash_session_token(raw_token)
+            assert saved.sessions[1].token == hash_session_token(raw_token)
             let persisted = std.sys.Fs.read_text(state_file(dir))?
             assert !persisted.contains("expired") && !persisted.contains(raw_token)
         })?
