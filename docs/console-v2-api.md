@@ -32,6 +32,8 @@ Encode binary fields as unpadded base64url. Request fresh options after any fail
 
 Global admins can change a user's role with `PUT /api/users/{id}/role` and a JSON `role` of `admin` or `member`. Demoting the last enabled admin returns `409 last_admin`. The audit action is `user.role_update`.
 
+Global admins can inspect the running binary's compiled build metadata with `GET /api/system/info`, which returns `version`, `commit`, `short_commit`, `channel`, and `display` (for example `v0.1.0-alpha.66 (6cbd04c)`). The embedded console displays `display` in the sidebar footer for global administrators.
+
 Use `POST /api/auth/impersonate` with `{"user_id":2}` to act as an enabled member for up to 30 minutes. The browser receives a temporary `bf_session` and keeps the original session in a second HttpOnly cookie, `bf_admin_session`. The response and `/api/auth/me` include `impersonating` and the administrator’s ID and email in `impersonated_by`. Changes take effect on the member account. Password, passkey and global role changes and nested impersonation are forbidden.
 
 `POST /api/auth/impersonate/stop` revokes the temporary session and restores the original session only if it still belongs to the enabled global admin. An invalid original session clears both cookies. Signing out during impersonation revokes both the temporary session and the administrator session behind it, even when the request carries only the temporary one, and clears both browser cookies. The audit actions are `auth.impersonate_start` and `auth.impersonate_stop`.

@@ -20,19 +20,23 @@ pub enum CliAction {
     Help,
     Version,
     Validate { path: str },
+    Healthcheck { addr: str },
 }
 
 pub fn version_text() -> str {
-    "bloodfrost 0.1.0\n"
+    format_version_text(BUILD_VERSION, BUILD_COMMIT)
 }
 
 pub fn help_text() -> str {
-    r##"Bloodfrost 0.1.0
+    let header = "Bloodfrost "
+    header.push(build_display(BUILD_VERSION, BUILD_COMMIT))
+    header.push(r##"
 
 Usage:
   bloodfrost [OPTIONS] <port> <models>
   bloodfrost --config FILE [--listen ADDR] [--state DIR]
   bloodfrost --validate-config FILE
+  bloodfrost healthcheck [ADDR]
   bloodfrost import-bifrost --input FILE --state DIR [--max-logs COUNT] [--out-config FILE] [--dry-run]
 
 Options:
@@ -60,7 +64,8 @@ Config JSON:
   mcp_servers: [{"name":"name","addr":"host:port","prefix":"","path":"/mcp","allowed_teams":[]}]
 
 Legacy form: bloodfrost <port> <models>
-"##
+"##)
+    header
 }
 
 pub fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
@@ -198,6 +203,12 @@ pub fn parse_cli_action(args: Vec<str>) -> Option<CliAction> {
     if args.len() == 1 {
         if args[0] == "--help" || args[0] == "-h" { return .Some(.Help) }
         if args[0] == "--version" || args[0] == "-V" { return .Some(.Version) }
+        if args[0] == "healthcheck" { return .Some(.Healthcheck { addr: "127.0.0.1:8081" }) }
+    }
+    if args.len() == 2 && args[0] == "healthcheck" {
+        let addr = args[1].clone()
+        if addr.is_empty() || addr.starts_with("--") { return .None }
+        return .Some(.Healthcheck { addr: addr })
     }
     if args.len() == 2 && args[0] == "--validate-config" {
         let path = args[1].clone()
@@ -294,12 +305,88 @@ priv fn run_validate_config_cli(path: str) -> u8
     0u8
 }
 
+priv const HEALTHCHECK_TIMEOUT_MS: u64 = 3000
+
+@derive(std.Json)
+priv struct HealthStatusDoc {
+    pub status: str = "",
+}
+
+priv fn healthcheck_response_ok(raw: str) -> bool {
+    let .Ok(parts) = try raw.split_once("\r\n\r\n") else { return false }
+    let first_line = parts.before.split("\r\n")[0]
+    if !first_line.starts_with("HTTP/1.1 200 ") && !first_line.starts_with("HTTP/1.0 200 ") {
+        return false
+    }
+    let body = parts.after.trim()
+    let doc: HealthStatusDoc = std.json.decode(body) catch {
+        std.json.Bad { .. } => return false,
+    }
+    doc.status == "ok"
+}
+
+priv fn run_healthcheck_cli(addr: str) -> u8
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let .Some(ep) = parse_endpoint(addr, false) else {
+        std.sys.Stdio.eprintln("bloodfrost: invalid healthcheck address: $addr")
+        return 1u8
+    }
+    if ep.tls {
+        std.sys.Stdio.eprintln("bloodfrost: healthcheck expects a plain HTTP endpoint: $addr")
+        return 1u8
+    }
+    let path = if ep.base_path.is_empty() { "/health" } else { ep.base_path.clone() }
+    let timer = std.time.Timer.start()
+    let addrs = resolve_socket_addrs(ep.host, ep.port)
+    if addrs.is_empty() {
+        std.sys.Stdio.eprintln("bloodfrost: healthcheck failed to resolve $addr")
+        return 1u8
+    }
+    let .Some(fd) = connect_tcp(addrs, timer, HEALTHCHECK_TIMEOUT_MS) else {
+        std.sys.Stdio.eprintln("bloodfrost: healthcheck could not connect to $addr")
+        return 1u8
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let host_hdr = if ep.host.contains(":") { "[${ep.host}]:${ep.port}" } else { "${ep.host}:${ep.port}" }
+    let req = "GET $path HTTP/1.1\r\nHost: $host_hdr\r\nConnection: close\r\n\r\n"
+    let elapsed = timer.elapsed_ms()
+    if elapsed >= HEALTHCHECK_TIMEOUT_MS || !send_plain_str_deadline(fd, req, HEALTHCHECK_TIMEOUT_MS - elapsed) {
+        std.sys.Stdio.eprintln("bloodfrost: healthcheck write timed out for $addr")
+        return 1u8
+    }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 4096 {
+        let used = timer.elapsed_ms()
+        if used >= HEALTHCHECK_TIMEOUT_MS { break }
+        match recv_plain_deadline(fd, mut buf, 4096 - buf.len(), HEALTHCHECK_TIMEOUT_MS - used) {
+            .Data { .. } => {},
+            .Eof => break,
+            .Timeout | .Error => {
+                std.sys.Stdio.eprintln("bloodfrost: healthcheck read failed for $addr")
+                return 1u8
+            }
+        }
+    }
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bloodfrost: healthcheck received non-UTF-8 response")
+            return 1u8
+        }
+    }
+    if healthcheck_response_ok(text) {
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("bloodfrost: healthcheck unhealthy response from $addr")
+    1u8
+}
+
 pub fn run_cli_action(action: CliAction) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
     match action {
         .Help => write_cli_text(help_text()),
         .Version => write_cli_text(version_text()),
         .Validate { path } => run_validate_config_cli(path),
+        .Healthcheck { addr } => run_healthcheck_cli(addr),
     }
 }
 
@@ -548,8 +635,24 @@ test "CLI help version and validate-config actions parse without serving" {
     assert path == "/tmp/gateway.json"
     assert parse_cli_action(["--validate-config"]).is_none()
     assert parse_cli_action(["--validate-config", "/tmp/gateway.json", "extra"]).is_none()
+    let .Some(.Healthcheck { addr: default_hc }) = parse_cli_action(["healthcheck"]) else {
+        assert false
+        return
+    }
+    assert default_hc == "127.0.0.1:8081"
+    let .Some(.Healthcheck { addr: custom_hc }) = parse_cli_action(["healthcheck", "127.0.0.1:9090"]) else {
+        assert false
+        return
+    }
+    assert custom_hc == "127.0.0.1:9090"
+    assert parse_cli_action(["healthcheck", "127.0.0.1:9090", "extra"]).is_none()
+    assert healthcheck_response_ok(health_response())
+    assert !healthcheck_response_ok("HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"ok\"}")
+    assert !healthcheck_response_ok("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"degraded\"}")
     assert help_text().contains("--validate-config")
-    assert version_text() == "bloodfrost 0.1.0\n"
+    assert help_text().contains("healthcheck")
+    assert version_text() == format_version_text(BUILD_VERSION, BUILD_COMMIT)
+    assert version_text().starts_with("bloodfrost ")
 }
 
 test "config validation loads JSON and rejects malformed or invalid config" {

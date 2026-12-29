@@ -1,0 +1,91 @@
+namespace mini_proxy
+
+// Stamped at release build time by scripts/stamp_build_info.py.
+priv const BUILD_VERSION: str = "0.1.0"
+priv const BUILD_COMMIT: str = "dev"
+priv const BUILD_CHANNEL: str = "dev"
+
+@derive(std.Json)
+priv struct SystemInfoResponse {
+    pub version: str,
+    pub commit: str,
+    pub short_commit: str,
+    pub channel: str,
+    pub display: str,
+}
+
+priv struct BuildMetadata {
+    pub version: str,
+    pub commit: str,
+    pub channel: str,
+}
+
+priv fn build_short_commit(commit: str) -> str {
+    let trimmed = commit.trim()
+    if trimmed.is_empty() { return "dev" }
+    if trimmed.len() > 7 {
+        let cut = trimmed.floor_char_boundary(7)
+        if cut > 0 { return trimmed[0..cut].clone() }
+    }
+    trimmed
+}
+
+priv fn build_display(version: str, commit: str) -> str {
+    let trimmed = version.trim()
+    let base = if trimmed.is_empty() { "0.1.0" } else { trimmed }
+    let tag = if base.starts_with("v") { base } else { "v$base" }
+    let short = build_short_commit(commit)
+    "$tag ($short)"
+}
+
+priv fn format_version_text(version: str, commit: str) -> str {
+    let trimmed = version.trim()
+    let base = if trimmed.is_empty() { "0.1.0" } else { trimmed }
+    let short = build_short_commit(commit)
+    "bloodfrost $base ($short)\n"
+}
+
+priv fn system_info_json(meta: BuildMetadata) -> str {
+    let short = build_short_commit(meta.commit)
+    let display = build_display(meta.version, meta.commit)
+    let commit = meta.commit.trim()
+    let channel = meta.channel.trim()
+    std.json.encode(SystemInfoResponse {
+        version: meta.version.trim(),
+        commit: if commit.is_empty() { "dev" } else { commit },
+        short_commit: short,
+        channel: if channel.is_empty() { "dev" } else { channel },
+        display: display,
+    })
+}
+
+priv fn current_build_metadata() -> BuildMetadata {
+    BuildMetadata {
+        version: BUILD_VERSION,
+        commit: BUILD_COMMIT,
+        channel: BUILD_CHANNEL,
+    }
+}
+
+test "build info formats dev and stamped release metadata" {
+    assert build_short_commit("dev") == "dev"
+    assert build_short_commit("") == "dev"
+    assert build_short_commit("242616bdfe271c7a7e606ed9222dd446397aa9a2") == "242616b"
+    assert build_display("0.1.0", "dev") == "v0.1.0 (dev)"
+    assert build_display("0.1.0-alpha.66", "242616bdfe271c7a7e606ed9222dd446397aa9a2") == "v0.1.0-alpha.66 (242616b)"
+    assert build_display("v0.1.0", "6cbd04c") == "v0.1.0 (6cbd04c)"
+    assert format_version_text("0.1.0", "dev") == "bloodfrost 0.1.0 (dev)\n"
+    assert format_version_text("0.1.0-alpha.66", "242616bdfe271c7a7e606ed9222dd446397aa9a2") == "bloodfrost 0.1.0-alpha.66 (242616b)\n"
+
+    let encoded = system_info_json(BuildMetadata {
+        version: "0.1.0-alpha.66",
+        commit: "242616bdfe271c7a7e606ed9222dd446397aa9a2",
+        channel: "alpha",
+    })
+    let decoded: SystemInfoResponse = std.json.decode(encoded)?
+    assert decoded.version == "0.1.0-alpha.66"
+    assert decoded.commit == "242616bdfe271c7a7e606ed9222dd446397aa9a2"
+    assert decoded.short_commit == "242616b"
+    assert decoded.channel == "alpha"
+    assert decoded.display == "v0.1.0-alpha.66 (242616b)"
+}

@@ -414,6 +414,7 @@ pub fn is_reserved_oss_route(path: str) -> bool {
         || clean == "/api/virtual-keys"
         || clean.starts_with("/api/virtual-keys/")
         || clean == "/api/providers"
+        || clean == "/api/system/info"
         || clean == "/api/auth/bootstrap"
         || clean.starts_with("/api/auth/passkey/")
         || clean == "/api/auth/passkeys"
@@ -1060,6 +1061,7 @@ test "on_audit collects exports and custom_routes protects reserved OSS paths" {
     assert is_reserved_oss_route("/health")
     assert is_reserved_oss_route("/v1/chat/completions")
     assert is_reserved_oss_route("/api/providers")
+    assert is_reserved_oss_route("/api/system/info")
     assert is_reserved_oss_route("/api/auth/passkey/register/verify")
     assert is_reserved_oss_route("/api/auth/passkeys/1")
     assert is_reserved_oss_route("/api/auth/login")

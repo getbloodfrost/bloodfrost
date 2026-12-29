@@ -293,7 +293,7 @@ test "console MCP grants intersect key and team policies before charging" {
 }
 
 test "console reserves management paths with queries and checks config targets" {
-    for path in ["/api/providers/health", "/api/playground/chat", "/api/virtual-keys/42", "/api/governance/logs/9", "/api/governance/timeseries?window=1h", "/mcp"] {
+    for path in ["/api/providers/health", "/api/playground/chat", "/api/system/info", "/api/virtual-keys/42", "/api/governance/logs/9", "/api/governance/timeseries?window=1h", "/mcp"] {
         assert is_reserved_oss_route(path)
     }
     let cfg = FileGatewayConfig {
@@ -303,6 +303,28 @@ test "console reserves management paths with queries and checks config targets" 
     assert !validate_file_config(cfg)
     cfg.routes[0].targets.push(RouteTarget { upstream: "one", model: "   " })
     assert !validate_file_config(cfg)
+}
+
+test "system info endpoint is restricted to global administrators" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("system_info", { dir =>
+            let state = console_fixture()
+            let future = now_epoch_secs() + 3600
+            state.sessions = [
+                make_session(1, "sys-admin-tok", future),
+                make_session(2, "sys-member-tok", future),
+            ]
+            save_state(dir, state)?
+            let unauth = system_info(dir, "")?
+            assert unauth.contains("401 Unauthorized")
+            let member = system_info(dir, "Authorization: Bearer sys-member-tok\r\n")?
+            assert member.contains("403 Forbidden")
+            let admin = system_info(dir, "Authorization: Bearer sys-admin-tok\r\n")?
+            assert admin.contains("200 OK")
+            let expected = system_info_json(current_build_metadata())
+            assert admin.ends_with(expected)
+        })?
+    }
 }
 
 test "impersonation never confers a newly promoted role or restores another session" {

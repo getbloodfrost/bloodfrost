@@ -22,6 +22,7 @@ import type {
   ProvidersDocument,
   PublicInviteInfo,
   RequestLog,
+  SystemInfo,
   Team,
   TeamMember,
   TimeSeries,
@@ -43,6 +44,7 @@ export const queryKeys = {
   auditLogs: ["auditLogs"] as const,
   providers: ["providers"] as const,
   health: ["health"] as const,
+  systemInfo: ["system", "info"] as const,
 };
 
 function queryString(params: Record<string, string | number | undefined>): string {
@@ -240,6 +242,16 @@ export function useProviders(enabled = true) {
     queryKey: queryKeys.providers,
     queryFn: ({ signal }) => api<ProvidersDocument>("/api/providers", { signal }),
     enabled,
+  });
+}
+
+export function useSystemInfo(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.systemInfo,
+    queryFn: ({ signal }) => api<SystemInfo>("/api/system/info", { signal }),
+    enabled,
+    staleTime: 60_000,
+    retry: false,
   });
 }
 

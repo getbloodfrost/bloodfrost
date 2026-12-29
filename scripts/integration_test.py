@@ -923,6 +923,16 @@ def test_hardening(binary: Path) -> None:
         assert not call("GET", "/api/auth/status")["authenticated"]
         assert call("GET", "/api/auth/status", headers=ah)["authenticated"]
         assert not call("GET", "/api/auth/me", headers=ah)["impersonating"]
+        hc_ok = subprocess.run([str(binary), "healthcheck", f"127.0.0.1:{port}"], capture_output=True, text=True)
+        assert hc_ok.returncode == 0, f"healthcheck failed: {hc_ok.stderr}"
+        hc_bad = subprocess.run([str(binary), "healthcheck", "127.0.0.1:1"], capture_output=True, text=True)
+        assert hc_bad.returncode == 1, "expected healthcheck on closed port to exit 1"
+        call("GET", "/api/system/info", status=401)
+        call("GET", "/api/system/info", headers=mh, status=403)
+        sys_info = call("GET", "/api/system/info", headers=ah)
+        cli_ver = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True).stdout.strip()
+        assert cli_ver == f"bloodfrost {sys_info['version']} ({sys_info['short_commit']})", (cli_ver, sys_info)
+        assert sys_info["display"].endswith(f"({sys_info['short_commit']})") and sys_info["channel"]
         call("PUT", f"/api/users/{aid}/role", {"role": "member"}, ah, 409, "last_admin")
         call("PUT", role, {"role": "admin"}, mh, 403)
         call("PUT", role, {"role": "other"}, ah, 400)
@@ -950,6 +960,7 @@ def test_hardening(binary: Path) -> None:
         me = call("GET", "/api/auth/me", headers=ih)
         assert me["id"] == uid and me["impersonating"] and me["impersonated_by"] == {"id": aid, "email": admin["email"]}
         call("GET", "/api/users", headers=ih, status=403)
+        call("GET", "/api/system/info", headers=ih, status=403)
         for method, path in [("POST", start), ("POST", "/api/auth/change-password"), ("PUT", role),
                              ("POST", "/api/auth/passkey/register/options"), ("POST", "/api/auth/passkey/register/verify"),
                              ("PATCH", "/api/auth/passkeys/1"), ("DELETE", "/api/auth/passkeys/1")]:
