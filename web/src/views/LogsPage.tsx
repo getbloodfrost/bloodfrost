@@ -3,7 +3,7 @@ import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { Pause, Play, X } from "lucide-react";
 import { LogInspector } from "@/components/LogInspector";
-import { OutcomeChart } from "@/components/Metrics";
+import { OutcomeChart, StorageBadge } from "@/components/Metrics";
 import { Badge, Mono, OutcomeBadge } from "@/components/ui/badge";
 import { Button, buttonClass } from "@/components/ui/button";
 import { DataTable, type Column } from "@/components/ui/data-table";
@@ -11,11 +11,24 @@ import { InspectorDrawer, overlays } from "@/components/ui/drawer";
 import { CopyButton, EmptyState, ErrorState } from "@/components/ui/feedback";
 import { SearchInput, Select } from "@/components/ui/input";
 import { useAuth } from "@/lib/auth";
-import { bucketRange, filterLogs, hasLatency, OUTCOMES, outcomeLabels, STATUS_CLASSES, summarize, WINDOWS, windowSpec, type LogFilters } from "@/lib/metrics";
-import { queryKeys, useKeys, useLogDetail, useLogHead, useLogSnapshot, useLogTable, useTeams } from "@/lib/queries";
-import { cn, formatClock, formatCompact, formatDay, formatFull, formatMs, formatNumber, formatPercent, formatTimestamp, plural } from "@/lib/utils";
+import {
+  bucketRange,
+  filterLogs,
+  hasLatency,
+  OUTCOMES,
+  outcomeLabels,
+  STATUS_CLASSES,
+  summarize,
+  WINDOWS,
+  windowSpec,
+  type LogBucket,
+  type LogFilters,
+  type Outcome,
+} from "@/lib/metrics";
+import { queryKeys, useKeys, useLogDetail, useLogHead, useLogSnapshot, useLogTable, useStorageInfo, useTeams, useTimeseries } from "@/lib/queries";
+import { cn, formatClock, formatCompact, formatDay, formatFull, formatMs, formatNumber, formatPercent, formatTimestamp, nowSecs, plural } from "@/lib/utils";
 import type { LogsSearch } from "@/router";
-import type { RequestLog } from "@/types";
+import type { RequestLog, WindowId } from "@/types";
 
 const route = getRouteApi("/logs");
 const NO_FILTERS: LogFilters = {
@@ -67,18 +80,66 @@ function isToday(epochSecs: number): boolean {
   return new Date(epochSecs * 1000).toDateString() === new Date().toDateString();
 }
 
+function mapGatewayOutcome(raw: string): Outcome {
+  switch (raw) {
+    case "ok":
+      return "served";
+    case "forbidden":
+    case "rate_limited":
+      return "blocked";
+    case "upstream_error":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    default:
+      return "error";
+  }
+}
+
+function analyticsWindowForLogs(filters: LogFilters): WindowId {
+  if (filters.window) return filters.window;
+  if (filters.since && filters.since > 0) {
+    const span = Math.max(1, nowSecs() - filters.since);
+    if (span <= 3_600) return "1h";
+    if (span <= 86_400) return "24h";
+    if (span <= 7 * 86_400) return "7d";
+    if (span <= 30 * 86_400) return "30d";
+    if (span <= 90 * 86_400) return "90d";
+  }
+  return "365d";
+}
+
 export function LogsPage(): JSX.Element {
   const { log: selectedId, live, ...filters } = route.useSearch();
   const navigate = useNavigate({ from: "/logs" });
   const queryClient = useQueryClient();
   const { isGlobalAdmin } = useAuth();
+  const admin = isGlobalAdmin();
   const keys = useKeys().data ?? [];
   const teams = useTeams().data ?? [];
-  const snapshot = useLogSnapshot();
+  const storageInfo = useStorageInfo(admin).data;
+  const classed = Boolean(filters.outcome || filters.status);
+  const snapshot = useLogSnapshot(classed);
+  const analyticsWindow = analyticsWindowForLogs(filters);
+  const seriesQuery = useTimeseries(
+    {
+      window: analyticsWindow,
+      group_by: "outcome",
+      top: 12,
+      team_id: filters.team_id,
+      key_id: filters.key_id,
+      model: filters.model,
+      search: filters.search,
+      since: filters.since,
+      until: filters.until,
+    },
+    !classed,
+  );
   const inspecting = selectedId !== undefined;
   const tableQuery = useLogTable(filters, live && !inspecting ? 2_500 : false);
   const rows = useMemo(() => tableQuery.data?.pages.flatMap((page) => page.rows) ?? [], [tableQuery.data]);
   const head = useLogHead(filters, Boolean(live && inspecting)).data ?? [];
+  const firstPage = tableQuery.data?.pages[0];
 
   const update = useCallback(
     (patch: Partial<LogsSearch>, replace = true) =>
@@ -106,19 +167,85 @@ export function LogsPage(): JSX.Element {
 
   const newest = rows[0]?.id;
   useEffect(() => {
-    if (newest) void queryClient.invalidateQueries({ queryKey: [...queryKeys.logs, "snapshot"] });
+    if (!newest) return;
+    void queryClient.invalidateQueries({ queryKey: [...queryKeys.logs, "snapshot"] });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.timeseries });
   }, [newest, queryClient]);
 
   const all = snapshot.data ?? [];
-  const matched = filterLogs(all, filters);
-  const stats = summarize(matched);
-  const models = Array.from(new Set(all.map((log) => log.model).filter(Boolean))).sort();
+  const matched = classed ? filterLogs(all, filters) : [];
+  const snapshotStats = summarize(matched);
+  const series = seriesQuery.data;
+
+  const { stats, chartBuckets, summaryPending } = useMemo(() => {
+    if (classed) {
+      return {
+        stats: snapshotStats,
+        chartBuckets: bucketRange(matched, filters),
+        summaryPending: snapshot.isPending,
+      };
+    }
+    const outcomeCounts: Record<Outcome, number> = { served: 0, blocked: 0, failed: 0, cancelled: 0, error: 0 };
+    for (const item of series?.by_outcome ?? []) {
+      outcomeCounts[mapGatewayOutcome(item.key || item.label)] += item.requests;
+    }
+    const attempted = outcomeCounts.served + outcomeCounts.failed;
+    const step = series?.bucket_seconds ?? windowSpec[analyticsWindow].step;
+    const buckets: LogBucket[] = (series?.buckets ?? []).map((bucket, idx) => {
+      const counts: Record<Outcome, number> = { served: 0, blocked: 0, failed: 0, cancelled: 0, error: 0 };
+      for (const grp of series?.grouped_series ?? []) {
+        const pt = grp.points[idx];
+        if (pt) counts[mapGatewayOutcome(grp.key || grp.label)] += pt.requests;
+      }
+      return {
+        start: bucket.timestamp,
+        end: bucket.timestamp + step - 1,
+        total: bucket.requests,
+        counts,
+        tokens: bucket.total_tokens,
+        p50: bucket.latency_samples ? (bucket.latency_p50_ms ?? null) : null,
+        p95: bucket.latency_samples ? (bucket.latency_p95_ms ?? null) : null,
+        reliability: counts.served + counts.failed ? counts.served / (counts.served + counts.failed) : null,
+      };
+    });
+    const total = firstPage ? firstPage.matched : (series?.summary.requests ?? 0);
+    const sampled = Boolean(series?.buckets.some((bucket) => bucket.latency_samples > 0));
+    return {
+      stats: {
+        total,
+        counts: outcomeCounts,
+        reliability: attempted ? outcomeCounts.served / attempted : null,
+        p50: sampled && series ? series.summary.latency_p50_ms : null,
+        p95: sampled && series ? series.summary.latency_p95_ms : null,
+        tokens: series?.summary.total_tokens ?? 0,
+      },
+      chartBuckets: buckets,
+      summaryPending: seriesQuery.isPending && tableQuery.isPending,
+    };
+  }, [classed, snapshotStats, matched, filters, snapshot.isPending, series, analyticsWindow, firstPage, seriesQuery.isPending, tableQuery.isPending]);
+
+  const models = useMemo(() => {
+    const names = new Set<string>();
+    for (const item of series?.by_model ?? []) {
+      if (item.model) names.add(item.model);
+    }
+    for (const log of rows) {
+      if (log.model) names.add(log.model);
+    }
+    for (const log of all) {
+      if (log.model) names.add(log.model);
+    }
+    return Array.from(names).sort();
+  }, [series, rows, all]);
+
+  const totalRetained = firstPage ? firstPage.retained : all.length;
+  const totalMatched = !classed && firstPage ? firstPage.matched : Math.max(rows.length, stats.total);
   const keyOf = (id: number) => keys.find((key) => key.id === id);
   const teamOf = (id: number) => teams.find((team) => team.id === id);
   const filtered = Object.values(filters).some((value) => value !== undefined);
 
   const local = rows.find((log) => log.id === selectedId) ?? all.find((log) => log.id === selectedId);
-  const detail = useLogDetail(selectedId, inspecting && !local && !snapshot.isPending);
+  const detail = useLogDetail(selectedId, inspecting && !local && (!classed || !snapshot.isPending));
   const selected = local ?? detail.data;
 
   const top = rows[0];
@@ -293,13 +420,22 @@ export function LogsPage(): JSX.Element {
           {figures.map((figure) => (
             <div key={figure.label}>
               <dt className="text-meta text-muted">{figure.label}</dt>{" "}
-              <dd className="font-semibold tabular-nums">{snapshot.isPending ? "…" : figure.value}</dd>
+              <dd className="font-semibold tabular-nums">{summaryPending ? "…" : figure.value}</dd>
             </div>
           ))}
         </dl>
-        {tableQuery.data?.pages[0] && <Badge>Last {formatNumber(tableQuery.data.pages[0].limit)} retained requests</Badge>}
+        {firstPage ? (
+          firstPage.limit > 0 ? (
+            <Badge>Last {formatNumber(firstPage.limit)} retained requests</Badge>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StorageBadge info={storageInfo} />
+              <Badge>{formatNumber(firstPage.retained)} retained</Badge>
+            </div>
+          )
+        ) : null}
         <div className="min-w-40 flex-1">
-          <OutcomeChart buckets={bucketRange(matched, filters)} filters={filters} height={40} compact />
+          <OutcomeChart buckets={chartBuckets} filters={filters} height={40} compact />
         </div>
       </div>
 
@@ -322,13 +458,13 @@ export function LogsPage(): JSX.Element {
           loading={tableQuery.isPending}
           error={tableQuery.error}
           onRetry={() => void tableQuery.refetch()}
-          summary={`Showing ${formatNumber(rows.length)} of ${formatNumber(Math.max(rows.length, stats.total))}, newest first`}
+          summary={`Showing ${formatNumber(rows.length)} of ${formatNumber(totalMatched)}, newest first`}
           more={{ available: hasNextPage, loading: isFetchingNextPage, load: () => void fetchNextPage() }}
           empty={
             filtered ? (
               <EmptyState
                 title="No requests match these filters"
-                description={`${plural(all.length, "request")} retained in total.`}
+                description={`${plural(totalRetained, "request")} retained in total.`}
                 action={<Button onClick={() => update(NO_FILTERS)}>Reset filters</Button>}
               />
             ) : (
