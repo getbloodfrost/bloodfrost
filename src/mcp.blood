@@ -25,7 +25,7 @@ priv enum JsonRpcParse {
     Err { id_raw: str, code: i64, message: str },
 }
 
-priv struct McpToolCallParams {
+priv struct McpCallParams {
     qualified_name: str,
     arguments_raw: str,
 }
@@ -118,11 +118,48 @@ priv fn mcp_server_allowed_for_team(server: McpServerDef, ctx: McpTeamContext) -
     true
 }
 
-priv fn mcp_resolve_tool_route(servers: Vec<McpServerDef>, qualified_name: str) -> Option<(McpServerDef, str)> {
-    let .Some((prefix, tool_name)) = mcp_split_tool_name(qualified_name) else { return .None }
+priv fn mcp_prompt_prefix(prefix: str) -> str {
+    // Keep the "__" boundary unambiguous, even at a trailing underscore.
+    prefix.replace("%", "%25").replace("_", "%5F")
+}
+
+priv fn mcp_resource_uri(prefix: str, uri: str) -> str {
+    let owner = std.enc.base64_str(prefix, .UrlNoPad)
+    let target = std.enc.base64_str(uri, .UrlNoPad)
+    "bloodfrost://mcp/$owner/$target"
+}
+
+priv fn mcp_decode_resource_part(part: str) -> Option<str> {
+    if part.is_empty() { return .None }
+    let bytes = std.enc.base64_decode_vec(part, .UrlNoPad) ?? return .None
+    let decoded = std.text.from_utf8_slice(bytes) ?? return .None
+    if std.enc.base64_str(decoded, .UrlNoPad) != part { return .None }
+    .Some(decoded)
+}
+
+priv fn mcp_split_target(method: str, qualified: str) -> Option<(str, str)> {
+    if method == "resources/read" {
+        let start = "bloodfrost://mcp/"
+        if !qualified.starts_with(start) { return .None }
+        let .Ok(parts) = try qualified[start.len()..].split_once("/") else { return .None }
+        let .Some(owner) = mcp_decode_resource_part(parts.before) else { return .None }
+        let .Some(uri) = mcp_decode_resource_part(parts.after) else { return .None }
+        return .Some((owner, uri))
+    }
+    let .Some((prefix, name)) = mcp_split_tool_name(qualified) else { return .None }
+    if method == "prompts/get" {
+        let .Some(owner) = percent_decode(prefix) else { return .None }
+        if mcp_prompt_prefix(owner) != prefix { return .None }
+        return .Some((owner, name))
+    }
+    .Some((prefix, name))
+}
+
+priv fn mcp_resolve_route(servers: Vec<McpServerDef>, method: str, qualified_name: str) -> Option<(McpServerDef, str)> {
+    let .Some((prefix, name)) = mcp_split_target(method, qualified_name) else { return .None }
     for i in 0..servers.len() {
         if mcp_effective_prefix(servers[i].clone()) == prefix {
-            return .Some((servers[i].clone(), tool_name))
+            return .Some((servers[i].clone(), name))
         }
     }
     .None
@@ -260,7 +297,7 @@ priv fn jsonrpc_error_body(id_raw: str, code: i64, message: str) -> str {
 priv fn mcp_initialize_result() -> str {
     let out = "{\"protocolVersion\":"
     out.push(std.json.encode(MCP_PROTOCOL_VERSION))
-    out.push(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":")
+    out.push(",\"capabilities\":{\"tools\":{\"listChanged\":false},\"prompts\":{\"listChanged\":false},\"resources\":{\"listChanged\":false,\"subscribe\":false}},\"serverInfo\":{\"name\":")
     out.push(std.json.encode(MCP_SERVER_NAME))
     out.push(",\"version\":")
     out.push(std.json.encode(MCP_SERVER_VERSION))
@@ -268,40 +305,46 @@ priv fn mcp_initialize_result() -> str {
     out
 }
 
-priv fn mcp_parse_tool_call_params(params_raw: str) -> Option<McpToolCallParams> {
+priv fn mcp_parse_call_params(method: str, params_raw: str) -> Option<McpCallParams> {
     let doc = std.json.Doc.parse(params_raw) catch {
         std.json.Bad { .. } => return .None
     }
     let root = doc.root()
     if !root.is_object() { return .None }
-    let .Some(name_node) = root.get("name") else { return .None }
+    let key = if method == "resources/read" { "uri" } else { "name" }
+    let .Some(name_node) = root.get(key) else { return .None }
     let .Some(name) = name_node.as_str() else { return .None }
     if name.is_empty() { return .None }
     let arguments_raw = "{}"
     if root.get("arguments") is .Some(args_node) {
         if !args_node.is_null() {
             if !args_node.is_object() { return .None }
+            if method == "prompts/get" {
+                let fields = args_node.fields()
+                loop {
+                    let .Some(field) = fields.next(args_node) else { break }
+                    if field.value.as_str().is_none() { return .None }
+                }
+            }
             let .Some(raw_args) = mcp_node_raw(args_node) else { return .None }
             arguments_raw = raw_args
         }
     }
-    .Some(McpToolCallParams {
+    .Some(McpCallParams {
         qualified_name: name,
         arguments_raw: arguments_raw,
     })
 }
 
-priv fn mcp_rewrite_tool_object(prefix: str, tool_node: std.json.DocNode) -> Option<str> {
-    if !tool_node.is_object() { return .None }
-    let .Some(name_node) = tool_node.get("name") else { return .None }
-    let .Some(orig_name) = name_node.as_str() else { return .None }
-    if orig_name.is_empty() { return .None }
-    let out = "{\"name\":"
-    out.push(std.json.encode(mcp_namespace_tool(prefix, orig_name)))
-    let it = tool_node.fields()
+priv fn mcp_replace_field(node: std.json.DocNode, key: str, value_raw: str) -> Option<str> {
+    let out = "{"
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push(value_raw)
+    let it = node.fields()
     loop {
-        let .Some(field) = it.next(tool_node) else { break }
-        if field.key_eq("name") { continue }
+        let .Some(field) = it.next(node) else { break }
+        if field.key_eq(key) { continue }
         let .Some(val_raw) = mcp_node_raw(field.value) else { return .None }
         out.push(",")
         out.push(std.json.encode(field.key_str()))
@@ -312,44 +355,109 @@ priv fn mcp_rewrite_tool_object(prefix: str, tool_node: std.json.DocNode) -> Opt
     .Some(out)
 }
 
-priv fn mcp_aggregate_tools_json(prefix_responses: Vec<(str, str)>) -> str {
-    let out = "{\"tools\":["
-    let first = true
-    for i in 0..prefix_responses.len() {
-        let prefix = prefix_responses[i].0.clone()
-        let resp_body = prefix_responses[i].1.clone()
-        let doc = std.json.Doc.parse(resp_body) catch {
-            std.json.Bad { .. } => continue
-        }
-        let .Some(result_node) = doc.root().get("result") else { continue }
-        let .Some(tools_node) = result_node.get("tools") else { continue }
-        if !tools_node.is_array() { continue }
-        let it = tools_node.elems()
-        loop {
-            let .Some(tool_node) = it.next(tools_node) else { break }
-            if mcp_rewrite_tool_object(prefix, tool_node) is .Some(rewritten) {
-                if !first { out.push(",") }
-                out.push(rewritten)
-                first = false
-            }
-        }
-    }
-    out.push("]}")
-    out
+priv fn mcp_wrap_uri(prefix: str, node: std.json.DocNode) -> Option<str> {
+    let .Some(field) = node.get("uri") else { return .None }
+    let .Some(uri) = field.as_str() else { return .None }
+    if uri.is_empty() { return .None }
+    mcp_replace_field(node, "uri", std.json.encode(mcp_resource_uri(prefix, uri)))
 }
 
-priv fn mcp_build_upstream_call_body(id_raw: str, tool_name: str, arguments_raw: str) -> str {
+// Only MCP content blocks carry routable links. User text, annotations,
+// structuredContent and arbitrary extension fields stay opaque.
+priv fn mcp_rewrite_block(prefix: str, block: std.json.DocNode) -> Option<str> {
+    let .Some(tag) = block.get("type") else { return mcp_node_raw(block) }
+    if tag.as_str() == .Some("resource_link") { return mcp_wrap_uri(prefix, block) }
+    if tag.as_str() == .Some("resource") {
+        let .Some(resource) = block.get("resource") else { return .None }
+        let .Some(wrapped) = mcp_wrap_uri(prefix, resource) else { return .None }
+        return mcp_replace_field(block, "resource", wrapped)
+    }
+    mcp_node_raw(block)
+}
+
+priv fn mcp_rewrite_entry(prefix: str, kind: str, node: std.json.DocNode) -> Option<str> {
+    if kind == "content" { return mcp_rewrite_block(prefix, node) }
+    if kind == "messages" {
+        let .Some(block) = node.get("content") else { return mcp_node_raw(node) }
+        let .Some(wrapped) = mcp_rewrite_block(prefix, block) else { return .None }
+        return mcp_replace_field(node, "content", wrapped)
+    }
+    if kind == "resources" || kind == "contents" { return mcp_wrap_uri(prefix, node) }
+    if !node.is_object() { return .None }
+    let .Some(field) = node.get("name") else { return .None }
+    let .Some(name) = field.as_str() else { return .None }
+    if name.is_empty() { return .None }
+    let qualified = if kind == "prompts" {
+        mcp_namespace_tool(mcp_prompt_prefix(prefix), name)
+    } else {
+        mcp_namespace_tool(prefix, name)
+    }
+    mcp_replace_field(node, "name", std.json.encode(qualified))
+}
+
+priv fn mcp_append_entries(mut out: str, prefix: str, kind: str, entries: std.json.DocNode) -> bool {
+    if !entries.is_array() { return false }
+    let it = entries.elems()
+    loop {
+        let .Some(entry) = it.next(entries) else { break }
+        let .Some(rewritten) = mcp_rewrite_entry(prefix, kind, entry) else {
+            if kind == "contents" || kind == "content" || kind == "messages" { return false }
+            continue
+        }
+        if !out.ends_with("[") { out.push(",") }
+        out.push(rewritten)
+        if out.len() > MCP_MAX_RESPONSE_BYTES { return false }
+    }
+    true
+}
+
+// A server without this capability contributes no entries. Only a size
+// violation fails the entire response, so a client never sees a cut-off page.
+priv fn mcp_append_page(mut out: str, prefix: str, kind: str, body: str) -> Option<str> {
+    let doc = std.json.Doc.parse(body) ?? return .Some("")
+    let .Some(result) = doc.root().get("result") else { return .Some("") }
+    let .Some(entries) = result.get(kind) else { return .Some("") }
+    if !entries.is_array() { return .Some("") }
+    if !mcp_append_entries(mut out, prefix, kind, entries) { return .None }
+    let .Some(cursor) = result.get("nextCursor") else { return .Some("") }
+    .Some(cursor.as_str() ?? "")
+}
+
+priv fn mcp_build_upstream_call_body(req: JsonRpcRequest, name: str, arguments_raw: str) -> str {
     let out = "{\"jsonrpc\":\"2.0\",\"id\":"
-    out.push(id_raw)
-    out.push(",\"method\":\"tools/call\",\"params\":{\"name\":")
-    out.push(std.json.encode(tool_name))
-    out.push(",\"arguments\":")
-    out.push(arguments_raw)
+    out.push(req.id_raw)
+    out.push(",\"method\":")
+    out.push(std.json.encode(req.method))
+    if req.method == "resources/read" {
+        out.push(",\"params\":{\"uri\":")
+        out.push(std.json.encode(name))
+    } else {
+        out.push(",\"params\":{\"name\":")
+        out.push(std.json.encode(name))
+        out.push(",\"arguments\":")
+        out.push(arguments_raw)
+    }
     out.push("}}")
     out
 }
 
-priv fn mcp_relay_upstream_result(caller_id_raw: str, upstream_body: str) -> str {
+priv fn mcp_result_contents(method: str, prefix: str, result: std.json.DocNode) -> Option<str> {
+    let kind = if method == "resources/read" { "contents" } else if method == "prompts/get" { "messages" } else { "content" }
+    let .Some(contents) = result.get(kind) else {
+        if method == "resources/read" { return .None }
+        return mcp_node_raw(result)
+    }
+    if !contents.is_array() && method != "resources/read" { return mcp_node_raw(result) }
+    let out = "["
+    if !mcp_append_entries(mut out, prefix, kind, contents) { return .None }
+    out.push("]")
+    let .Some(raw) = mcp_replace_field(result, kind, out) else { return .None }
+    if raw.len() > MCP_MAX_RESPONSE_BYTES { return .None }
+    .Some(raw)
+}
+
+priv fn mcp_relay_upstream_result(req: JsonRpcRequest, upstream_body: str, prefix: str) -> str {
+    let caller_id_raw = req.id_raw
     let doc = std.json.Doc.parse(upstream_body) catch {
         std.json.Bad { .. } => return jsonrpc_error_body(caller_id_raw, JSONRPC_INTERNAL_ERROR, "invalid JSON from upstream MCP server")
     }
@@ -371,9 +479,10 @@ priv fn mcp_relay_upstream_result(caller_id_raw: str, upstream_body: str) -> str
         }
     }
     if root.get("result") is .Some(res_node) {
-        if mcp_node_raw(res_node) is .Some(res_raw) {
-            return jsonrpc_result_body(caller_id_raw, res_raw)
+        let .Some(contents) = mcp_result_contents(req.method, prefix, res_node) else {
+            return jsonrpc_error_body(caller_id_raw, JSONRPC_INTERNAL_ERROR, "invalid or oversized upstream MCP content")
         }
+        return jsonrpc_result_body(caller_id_raw, contents)
     }
     jsonrpc_error_body(caller_id_raw, JSONRPC_INTERNAL_ERROR, "missing result in upstream MCP response")
 }
@@ -395,7 +504,7 @@ priv fn mcp_exchange(server: McpServerDef, body: str, mut trace: McpTelemetry) -
     let status = 502u64
     trace.attempts += 1
     let response = mcp_http_post(server.addr, mcp_effective_path(server), body, mut status)
-    // An aggregated tools/list keeps the first failed server and status.
+    // An aggregated catalog keeps the first failed server and status.
     if trace.error.is_empty() {
         trace.status = status
         trace.upstream = server.name.clone()
@@ -473,6 +582,42 @@ priv fn mcp_authenticate(dir: str, header_block: str) -> (u64, u64, McpTeamConte
     (access_code(result.status), result.key_id, result.context)
 }
 
+priv fn mcp_catalog(method: str) -> Option<str> {
+    if method == "tools/list" { return .Some("tools") }
+    if method == "resources/list" { return .Some("resources") }
+    if method == "prompts/list" { return .Some("prompts") }
+    .None
+}
+
+priv fn mcp_is_call(method: str) -> bool {
+    method == "tools/call" || method == "prompts/get" || method == "resources/read"
+}
+
+priv fn mcp_list(servers: Vec<McpServerDef>, ctx: McpTeamContext, kind: str, mut trace: McpTelemetry) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
+    let out = "{\"$kind\":["
+    let total = 0u64
+    for srv in servers {
+        if !mcp_server_allowed_for_team(srv, ctx) { continue }
+        let prefix = mcp_effective_prefix(srv)
+        let params = "{}"
+        for page in 0u64..16u64 {
+            let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$kind/list\",\"params\":$params}"
+            let .Some(body) = mcp_exchange(srv, request, mut trace) else { break }
+            total += body.len()
+            if total > MCP_MAX_RESPONSE_BYTES { return .None }
+            let .Some(next) = mcp_append_page(mut out, prefix, kind, body) else { return .None }
+            if next.is_empty() { break }
+            if page == 15 { return .None }
+            params = "{\"cursor\":"
+            params.push(std.json.encode(next))
+            params.push("}")
+        }
+    }
+    out.push("]}")
+    .Some(out)
+}
+
 priv fn mcp_dispatch(servers: Vec<McpServerDef>, ctx: McpTeamContext, body: str, mut trace: McpTelemetry) -> (str, str)
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
     let parsed = parse_jsonrpc_request(body)
@@ -492,35 +637,27 @@ priv fn mcp_dispatch(servers: Vec<McpServerDef>, ctx: McpTeamContext, body: str,
     if req.method == "ping" {
         return (req.method, json_response("200 OK", jsonrpc_result_body(req.id_raw, "{}")))
     }
-    if req.method == "tools/list" {
-        let collected: Vec<(str, str)> = []
-        let list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
-        for i in 0..servers.len() {
-            let srv = servers[i].clone()
-            if !mcp_server_allowed_for_team(srv, ctx) { continue }
-            let prefix = mcp_effective_prefix(srv)
-            if mcp_exchange(srv, list_req, mut trace) is .Some(resp_body) {
-                collected.push((prefix, resp_body))
-            }
+    if mcp_catalog(req.method) is .Some(kind) {
+        let .Some(aggregated) = mcp_list(servers, ctx, kind, mut trace) else {
+            return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_INTERNAL_ERROR, "MCP catalog limit exceeded")))
         }
-        let aggregated = mcp_aggregate_tools_json(collected)
         return (req.method, json_response("200 OK", jsonrpc_result_body(req.id_raw, aggregated)))
     }
-    if req.method == "tools/call" {
-        let .Some(call) = mcp_parse_tool_call_params(req.params_raw) else {
-            return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_INVALID_PARAMS, "invalid params: expected object with non-empty tool name")))
+    if mcp_is_call(req.method) {
+        let .Some(call) = mcp_parse_call_params(req.method, req.params_raw) else {
+            return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_INVALID_PARAMS, "invalid MCP call parameters")))
         }
-        let .Some((srv, upstream_tool)) = mcp_resolve_tool_route(servers, call.qualified_name) else {
-            return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_INVALID_PARAMS, "unknown tool or server prefix")))
+        let .Some((srv, target)) = mcp_resolve_route(servers, req.method, call.qualified_name) else {
+            return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_INVALID_PARAMS, "unknown MCP target or server prefix")))
         }
         if !mcp_server_allowed_for_team(srv, ctx) {
             return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_FORBIDDEN, "forbidden: team not authorized for MCP server")))
         }
-        let upstream_req = mcp_build_upstream_call_body(req.id_raw, upstream_tool, call.arguments_raw)
+        let upstream_req = mcp_build_upstream_call_body(req, target, call.arguments_raw)
         let .Some(upstream_resp) = mcp_exchange(srv, upstream_req, mut trace) else {
             return (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_INTERNAL_ERROR, "upstream MCP server unavailable")))
         }
-        let relayed = mcp_relay_upstream_result(req.id_raw, upstream_resp)
+        let relayed = mcp_relay_upstream_result(req, upstream_resp, mcp_effective_prefix(srv))
         return (req.method, json_response("200 OK", relayed))
     }
     (req.method, json_response("200 OK", jsonrpc_error_body(req.id_raw, JSONRPC_METHOD_NOT_FOUND, "method not found")))
@@ -544,11 +681,11 @@ priv fn mcp_admission(servers: Vec<McpServerDef>, body: str) -> AdmissionRequest
     let .Ok { req } = parse_jsonrpc_request(body) else { return request }
     let method = req.method
     if method == "initialize" || method == "notifications/initialized" || method == "ping"
-        || method == "tools/list" || method == "tools/call" {
+        || mcp_catalog(method).is_some() || mcp_is_call(method) {
         request.model = "mcp:$method"
     }
-    if method == "tools/call" && mcp_parse_tool_call_params(req.params_raw) is .Some(call) {
-        if mcp_resolve_tool_route(servers, call.qualified_name) is .Some((server, _)) {
+    if mcp_is_call(method) && mcp_parse_call_params(method, req.params_raw) is .Some(call) {
+        if mcp_resolve_route(servers, method, call.qualified_name) is .Some((server, _)) {
             request.mcp_server = .Some(server)
         }
     }
@@ -642,20 +779,23 @@ test "MCP tool namespacing and server routing resolution" {
     assert mcp_split_tool_name("__leading").is_none()
     assert mcp_split_tool_name("trailing__").is_none()
 
-    let .Some((srv, tool)) = mcp_resolve_tool_route(servers, "fs__read_file") else {
+    let .Some((srv, tool)) = mcp_resolve_route(servers, "tools/call", "fs__read_file") else {
         assert false
         return
     }
     assert srv.name == "filesystem"
     assert srv.addr == "127.0.0.1:9102"
     assert tool == "read_file"
-    assert mcp_resolve_tool_route(servers, "unknown__tool").is_none()
+    assert mcp_resolve_route(servers, "tools/call", "unknown__tool").is_none()
 }
 
 test "MCP tool aggregation namespaces tools and preserves schema fields" {
     let gh_resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"list_prs\",\"description\":\"List PRs\",\"inputSchema\":{\"type\":\"object\"}}]}}"
     let fs_resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"read\",\"description\":\"Read file\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"path\"]}}]}}"
-    let aggregated = mcp_aggregate_tools_json([("github", gh_resp), ("fs", fs_resp)])
+    let aggregated = "{\"tools\":["
+    assert mcp_append_page(mut aggregated, "github", "tools", gh_resp) == .Some("")
+    assert mcp_append_page(mut aggregated, "fs", "tools", fs_resp) == .Some("")
+    aggregated.push("]}")
     let doc = std.json.Doc.parse(aggregated)?
     let .Some(tools) = doc.root().get("tools") else {
         assert false
@@ -802,15 +942,16 @@ test "MCP error envelopes, initialize payload, and upstream call relay" {
     }
     assert sname.as_str() == .Some("bloodfrost-mcp-gateway")
 
-    let .Some(call) = mcp_parse_tool_call_params("{\"name\":\"fs__read\",\"arguments\":{\"path\":\"/tmp/a\"}}") else {
+    let .Some(call) = mcp_parse_call_params("tools/call", "{\"name\":\"fs__read\",\"arguments\":{\"path\":\"/tmp/a\"}}") else {
         assert false
         return
     }
     assert call.qualified_name == "fs__read"
     assert call.arguments_raw.contains("\"/tmp/a\"")
-    assert mcp_parse_tool_call_params("{\"arguments\":{}}").is_none()
+    assert mcp_parse_call_params("tools/call", "{\"arguments\":{}}").is_none()
 
-    let forwarded = mcp_build_upstream_call_body("\"c1\"", "read", call.arguments_raw)
+    let req = JsonRpcRequest { id_raw: "\"c1\"", has_id: true, method: "tools/call", params_raw: "{}" }
+    let forwarded = mcp_build_upstream_call_body(req, "read", call.arguments_raw)
     let fwd_doc = std.json.Doc.parse(forwarded)?
     let .Some(fwd_method) = fwd_doc.root().get("method") else {
         assert false
@@ -827,7 +968,7 @@ test "MCP error envelopes, initialize payload, and upstream call relay" {
     }
     assert fwd_name.as_str() == .Some("read")
 
-    let relayed_ok = mcp_relay_upstream_result("\"c1\"", "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}")
+    let relayed_ok = mcp_relay_upstream_result(req, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}", "")
     let ok_doc = std.json.Doc.parse(relayed_ok)?
     let .Some(ok_id) = ok_doc.root().get("id") else {
         assert false
@@ -852,7 +993,8 @@ test "MCP error envelopes, initialize payload, and upstream call relay" {
     }
     assert ok_text.as_str() == .Some("ok")
 
-    let relayed_err = mcp_relay_upstream_result("5", "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"boom\"}}")
+    req.id_raw = "5"
+    let relayed_err = mcp_relay_upstream_result(req, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"boom\"}}", "")
     let rerr_doc = std.json.Doc.parse(relayed_err)?
     let .Some(rerr_id) = rerr_doc.root().get("id") else {
         assert false
@@ -909,7 +1051,10 @@ test "MCP virtual-key auth validates key, team scoping, and budgets against stor
             let denied = admit_key(mut state, AdmissionRequest {
                 endpoint: "/mcp", model: "mcp:tools/call", mcp_server: .Some(fs), tokens: 0,
             }, 0)
-            let .Some(log) = denied.rejection else { assert false; return }
+            let .Some(log) = denied.rejection else {
+        assert false
+        return
+    }
             assert log.status == 403 && log.provider == "mcp" && log.model == "mcp:tools/call"
             assert log.canonical_model.is_empty()
         })?
@@ -925,4 +1070,17 @@ test "MCP endpoints accept HTTP and DNS but reject TLS and embedded paths" {
     assert !validate_file_config(file)
     file.mcp_servers[0].addr = "http://localhost:9101/path"
     assert !validate_file_config(file)
+}
+
+test "MCP catalog names round trip without interpreting the original URI" {
+    let prefix = "ops__docs%_"
+    let prompt = mcp_namespace_tool(mcp_prompt_prefix(prefix), "_ask__doc")
+    assert mcp_split_target("prompts/get", prompt) == .Some((prefix.clone(), "_ask__doc"))
+    let uri = "docs://host/page?x=3#intro"
+    assert mcp_split_target("resources/read", mcp_resource_uri(prefix, uri)) == .Some((prefix, uri.clone()))
+    assert mcp_split_target("resources/read", uri).is_none()
+    assert mcp_split_target("resources/read", "bloodfrost://mcp/QQ/").is_none()
+    assert mcp_split_target("resources/read", "bloodfrost://mcp/QQ/!!!!").is_none()
+    assert mcp_split_target("resources/read", "bloodfrost://mcp/QQ/wA").is_none()
+    assert mcp_parse_call_params("prompts/get", r#"{"name":"docs__ask","arguments":{"value":true}}"#).is_none()
 }
