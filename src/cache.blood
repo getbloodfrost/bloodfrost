@@ -395,6 +395,7 @@ priv struct CacheForwardRequest {
     bypass: bool = false,
     path: str,
     model: str,
+    canonical_model: str = "",
     header_block: str,
     body: str,
     targets: Vec<ResolvedTarget> = [],
@@ -421,7 +422,13 @@ priv fn cache_target_fingerprint(targets: Vec<ResolvedTarget>) -> str {
 }
 
 priv fn scoped_cache_key(request: CacheForwardRequest) -> Option<str> {
-    let .Some(base) = build_cache_key(request.path, request.model, request.body) else { return .None }
+    let base_key = if request.canonical_model.is_empty() || request.canonical_model == request.model {
+        build_cache_key(request.path, request.model, request.body)
+    } else {
+        let body = rewrite_model(request.body, request.canonical_model) ?? return .None
+        build_cache_key(request.path, request.canonical_model, body)
+    }
+    let .Some(base) = base_key else { return .None }
     let team = request.team_id
     let key = request.key_id
     let fingerprint = cache_target_fingerprint(request.targets)
@@ -488,6 +495,28 @@ priv fn forward_with_cache(
         result.forwarded = false
     }
     result
+}
+
+test "cache aliases normalize only the top-level model inside the existing key scope" {
+    let request = CacheForwardRequest {
+        team_id: 1, key_id: 2, path: "/v1/chat/completions", header_block: "",
+        model: "chat", canonical_model: "chat",
+        body: r#"{"model":"chat","metadata":{"model":"chat"}}"#,
+    }
+    let .Some(base) = scoped_cache_key(request) else { assert false; return }
+    request.model = "quick"
+    request.body = r#"{"metadata":{"model":"chat"},"model":"quick"}"#
+    assert scoped_cache_key(request) == .Some(base.clone())
+    request.key_id = 3
+    assert scoped_cache_key(request) != .Some(base.clone())
+    request.key_id = 2
+    request.team_id = 3
+    assert scoped_cache_key(request) != .Some(base.clone())
+    request.team_id = 1
+    request.body = r#"{"model":"quick","metadata":{"model":"quick"}}"#
+    assert scoped_cache_key(request) != .Some(base.clone())
+    request.body = r#"{"model":"quick","model":"chat"}"#
+    assert scoped_cache_key(request).is_none()
 }
 
 test "canonical JSON produces identical cache keys across key order and whitespace" {

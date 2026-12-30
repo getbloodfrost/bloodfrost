@@ -74,7 +74,7 @@ export function ProvidersPage(): JSX.Element {
   const { q } = route.useSearch();
   const navigate = useNavigate();
   const providersQuery = useProviders();
-  const stats = useTimeseries({ window: "24h" }).data;
+  const stats = useTimeseries({ window: "24h", model_view: "route" }).data;
   const health = useHealthResults();
   const probe = useHealthMutation();
   const data = providersQuery.data;
@@ -83,7 +83,7 @@ export function ProvidersPage(): JSX.Element {
 
   const words = (q ?? "").trim().toLowerCase();
   const routes = (data?.routes ?? []).filter((item) =>
-    `${item.model} ${item.targets.map((t) => `${t.upstream} ${t.model}`).join(" ")}`.toLowerCase().includes(words),
+    `${item.model} ${item.aliases?.join(" ") ?? ""} ${item.targets.map((t) => `${t.upstream} ${t.model}`).join(" ")}`.toLowerCase().includes(words),
   );
 
   const test = (upstream: string) =>
@@ -157,9 +157,9 @@ export function ProvidersPage(): JSX.Element {
       <section>
         <SectionHeader
           title="Model routes"
-          description="Clients call the alias. Targets are tried in order until one answers."
+          description="Clients can use the model name or any listed alias. Targets are tried in order."
           actions={
-            <SearchInput aria-label="Search model routes" placeholder="Search aliases or targets" value={q ?? ""} onChange={(event) => setQuery(event.target.value)} className="w-full sm:w-60" />
+            <SearchInput aria-label="Search model routes" placeholder="Search models, aliases or targets" value={q ?? ""} onChange={(event) => setQuery(event.target.value)} className="w-full sm:w-60" />
           }
         />
         <DataTable
@@ -177,7 +177,22 @@ export function ProvidersPage(): JSX.Element {
             )
           }
           columns={[
-            { id: "alias", header: "Alias", className: "w-1/4", sort: (r) => r.model, cell: (r) => <Mono className="text-table">{r.model}</Mono> },
+            {
+              id: "model",
+              header: "Model",
+              className: "w-1/3 whitespace-normal py-1.5",
+              sort: (r) => r.model,
+              cell: (r) => (
+                <div className="break-all">
+                  <Mono className="text-table">{r.model}</Mono>
+                  {r.aliases?.length ? (
+                    <div className="mt-0.5 text-meta text-muted">
+                      {r.aliases.length === 1 ? "Alias" : "Aliases"} · <Mono className="text-muted">{r.aliases.join(", ")}</Mono>
+                    </div>
+                  ) : null}
+                </div>
+              ),
+            },
             {
               id: "targets",
               header: "Fallback order",
@@ -207,7 +222,7 @@ export function ProvidersPage(): JSX.Element {
                 const usage = stats?.by_model.find((m) => m.model === r.model);
                 if (!usage) return <span className="text-muted">No requests</span>;
                 return (
-                  <Link to="/logs" search={{ model: r.model, window: "24h" }} className="tabular-nums hover:text-frost hover:underline">
+                  <Link to="/logs" search={{ model: r.model, model_view: r.aliases?.length ? "route" : undefined, window: "24h" }} className="tabular-nums hover:text-frost hover:underline">
                     {plural(usage.requests, "request")}
                     <span className="text-muted"> · {usage.errors ? plural(usage.errors, "error") : "no errors"}</span>
                   </Link>

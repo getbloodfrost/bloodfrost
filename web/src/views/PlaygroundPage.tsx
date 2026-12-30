@@ -10,7 +10,7 @@ import { Alert, EmptyState } from "@/components/ui/feedback";
 import { Field, Input, Select, Textarea } from "@/components/ui/input";
 import { errorMessage, isAborted, linkedSessionSignal, sessionGeneration, streamPlaygroundChat, type ChatMessage, type PlaygroundRequest, type TokenUsage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { callableModels, keyStatus } from "@/lib/metrics";
+import { keyStatus } from "@/lib/metrics";
 import { findPlaygroundLog, queryKeys, useKeys, useModels, useTeams } from "@/lib/queries";
 import { chatSnippets } from "@/lib/snippets";
 import { cn, formatMs, formatNumber, nowSecs } from "@/lib/utils";
@@ -109,8 +109,9 @@ export function PlaygroundPage(): JSX.Element {
   const loadError = keysQuery.error ?? teamsQuery.error ?? modelsQuery.error;
   const apiKey = usable.find((key) => key.id === search.key_id) ?? usable[0];
   const team = teams.find((item) => item.id === apiKey?.team_id);
-  const models = apiKey ? callableModels(modelsQuery.data ?? [], team?.allowed_models ?? [], apiKey.allowed_models) : [];
-  const model = search.model && models.includes(search.model) ? search.model : models[0];
+  const models = apiKey && modelsQuery.data ? modelsQuery.data.callable(team?.allowed_models ?? [], apiKey.allowed_models) : [];
+  const selected = search.model && modelsQuery.data?.canonical(search.model);
+  const model = selected && models.includes(selected) ? selected : models[0];
 
   const temp = temperature === "" ? undefined : Number(temperature);
   const cap = maxTokens === "" ? undefined : Number(maxTokens);

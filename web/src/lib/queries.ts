@@ -9,6 +9,7 @@ import {
 } from "@tanstack/react-query";
 import { api, captureSession, isCurrentSession, sessionSignal, type SessionMutationContext } from "./api";
 import { logRange, type LogFilters } from "./metrics";
+import { modelCatalog } from "./models";
 import type {
   AnalyticsMetric,
   GroupByDim,
@@ -152,6 +153,7 @@ function logPage(filters: LogFilters, limit: number, cursor: number | null, sign
     outcome: filters.outcome,
     status: filters.status,
     model: filters.model,
+    model_view: filters.model_view,
     key_id: filters.key_id,
     team_id: filters.team_id,
     since: since || undefined,
@@ -221,6 +223,7 @@ export interface SeriesFilters {
   team_id?: number;
   key_id?: number;
   model?: string;
+  model_view?: LogFilters["model_view"];
   outcome?: string;
   status?: string;
   provider?: string;
@@ -245,6 +248,7 @@ export function useTimeseries(filters: SeriesFilters, enabled = true) {
           team_id: filters.team_id,
           key_id: filters.key_id,
           model: filters.model,
+          model_view: filters.model_view,
           outcome: filters.outcome,
           status: filters.status,
           provider: filters.provider,
@@ -351,6 +355,8 @@ export function useCheckUpdatesMutation() {
   });
 }
 
+const selectModels = (data: ProvidersDocument) => modelCatalog(data.routes);
+
 export function useModels(enabled = true) {
   return useQuery({
     // Browser sessions can read configured routes through the management API;
@@ -358,7 +364,7 @@ export function useModels(enabled = true) {
     queryKey: queryKeys.providers,
     queryFn: ({ signal }) => api<ProvidersDocument>("/api/providers", { signal }),
     enabled,
-    select: (data) => Array.from(new Set(data.routes.map((route) => route.model))),
+    select: selectModels,
   });
 }
 

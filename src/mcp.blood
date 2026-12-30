@@ -906,6 +906,12 @@ test "MCP virtual-key auth validates key, team scoping, and budgets against stor
             let fs = McpServerDef { name: "filesystem", addr: "127.0.0.1:9102", prefix: "fs" }
             assert mcp_server_allowed_for_team(gh, ctx)
             assert !mcp_server_allowed_for_team(fs, ctx)
+            let denied = admit_key(mut state, AdmissionRequest {
+                endpoint: "/mcp", model: "mcp:tools/call", mcp_server: .Some(fs), tokens: 0,
+            }, 0)
+            let .Some(log) = denied.rejection else { assert false; return }
+            assert log.status == 403 && log.provider == "mcp" && log.model == "mcp:tools/call"
+            assert log.canonical_model.is_empty()
         })?
     }
 }

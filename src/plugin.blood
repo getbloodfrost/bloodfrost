@@ -77,7 +77,9 @@ pub struct HookRequest {
     pub path: str,
     pub header_block: str,
     pub body: str,
+    /// Original client spelling. Use canonical_model for route-wide policies.
     pub model: str,
+    pub canonical_model: str = "",
     pub request_id: str = "",
 }
 
@@ -85,7 +87,10 @@ pub struct HookRequest {
 pub struct RouteContext {
     pub method: str,
     pub path: str,
+    /// Original client spelling, retained across overrides.
     pub requested_model: str,
+    /// Public route name before any upstream overrides.
+    pub canonical_model: str = "",
     pub upstream: str,
     pub upstream_model: str,
     pub principal_subject: str = "",
@@ -463,6 +468,15 @@ pub fn run_custom_routes(pipeline: PluginPipeline, req: CustomRouteRequest) -> O
 /// Executes `before_auth` hooks in stage/priority order until a plugin authenticates or rejects.
 pub fn run_before_auth(pipeline: PluginPipeline, req: HookRequest) -> AuthDecision {
     if pipeline.plugins.is_empty() { return .Pass }
+    if req.canonical_model.is_empty() && !req.model.is_empty() {
+        let legacy = req.clone()
+        legacy.canonical_model = req.model.clone()
+        return dispatch_before_auth(pipeline, legacy)
+    }
+    dispatch_before_auth(pipeline, req)
+}
+
+priv fn dispatch_before_auth(pipeline: PluginPipeline, req: HookRequest) -> AuthDecision {
     for i in 0..pipeline.plugins.len() {
         if pipeline.plugins[i].before_auth is .Some(hook) {
             let decision = hook(req)
@@ -491,6 +505,7 @@ pub fn run_before_route(pipeline: PluginPipeline, ctx: RouteContext) -> RouteRes
                 method: ctx.method.clone(),
                 path: ctx.path.clone(),
                 requested_model: ctx.requested_model.clone(),
+                canonical_model: if ctx.canonical_model.is_empty() { ctx.requested_model.clone() } else { ctx.canonical_model.clone() },
                 upstream: upstream.clone(),
                 upstream_model: upstream_model.clone(),
                 principal_subject: ctx.principal_subject.clone(),
@@ -739,7 +754,7 @@ priv fn hook_auth_oidc(req: HookRequest) -> AuthDecision {
 }
 
 priv fn hook_route_override(ctx: RouteContext) -> RouteDecision {
-    if ctx.requested_model == "local/mistral" {
+    if ctx.canonical_model == "local/mistral" {
         return .Override(RouteOverride {
             upstream: "10.0.0.20:8000",
             upstream_model: "mistral-enterprise-tuned",
@@ -749,7 +764,7 @@ priv fn hook_route_override(ctx: RouteContext) -> RouteDecision {
 }
 
 priv fn hook_route_deny(ctx: RouteContext) -> RouteDecision {
-    if ctx.requested_model == "restricted/model" {
+    if ctx.canonical_model == "restricted/model" {
         return .Reject(HookRejection {
             status: "403 Forbidden",
             code: "policy_denied",
@@ -953,6 +968,16 @@ test "before_auth and before_route support authentication, overrides, and reject
         upstream_model: "restricted",
     })
     assert denied.rejected is .Some(_)
+
+    let alias = RouteContext {
+        method: "POST", path: "/v1/chat/completions",
+        requested_model: "fast", canonical_model: "restricted/model",
+        upstream: "127.0.0.1:8000", upstream_model: "restricted",
+    }
+    assert run_before_route(pipeline, alias).rejected is .Some(_)
+    alias.canonical_model = "local/mistral"
+    let override = run_before_route(pipeline, alias)
+    assert override.upstream == routed.upstream && override.upstream_model == routed.upstream_model
 }
 
 test "before_forward and after_response unwind in strict reverse order" {

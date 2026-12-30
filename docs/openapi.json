@@ -49,11 +49,11 @@
     "/v1/models": {
       "get": {
         "tags": ["Gateway"],
-        "summary": "List public model aliases",
+        "summary": "List canonical model names",
         "operationId": "listModels",
         "responses": {
           "200": {
-            "description": "Configured public model aliases",
+            "description": "One name per route. Explicit aliases remain callable.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/ModelList"}
@@ -66,11 +66,11 @@
     "/openai/v1/models": {
       "get": {
         "tags": ["Gateway"],
-        "summary": "List public model aliases",
+        "summary": "List canonical model names",
         "operationId": "listOpenAIModels",
         "responses": {
           "200": {
-            "description": "Configured public model aliases",
+            "description": "One name per route. Explicit aliases remain callable.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/ModelList"}
@@ -83,11 +83,11 @@
     "/anthropic/v1/models": {
       "get": {
         "tags": ["Gateway"],
-        "summary": "List public model aliases",
+        "summary": "List canonical model names",
         "operationId": "listAnthropicModels",
         "responses": {
           "200": {
-            "description": "Configured public model aliases",
+            "description": "One name per route. Explicit aliases remain callable.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/ModelList"}
@@ -946,6 +946,7 @@
           {"name": "team_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
           {"name": "key_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
           {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "model_view", "in": "query", "description": "Use route to combine explicit aliases or canonical to also group matching legacy namespaced routes. Logs retain requested names.", "schema": {"type": "string", "enum": ["requested", "route", "canonical"], "default": "requested"}},
           {"name": "status", "in": "query", "schema": {"type": "integer", "minimum": 0}},
           {"name": "outcome", "in": "query", "schema": {"type": "string"}},
           {"name": "since", "in": "query", "schema": {"type": "integer", "minimum": 0}},
@@ -1172,6 +1173,7 @@
           {"name": "team_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
           {"name": "key_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
           {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "model_view", "in": "query", "description": "Use route to combine explicit aliases or canonical to also group matching legacy namespaced routes. Logs retain requested names.", "schema": {"type": "string", "enum": ["requested", "route", "canonical"], "default": "requested"}},
           {"name": "provider", "in": "query", "schema": {"type": "string"}},
           {"name": "upstream", "in": "query", "schema": {"type": "string"}},
           {"name": "cache_status", "in": "query", "schema": {"type": "string"}},
@@ -1221,6 +1223,7 @@
           {"name": "team_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
           {"name": "key_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
           {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "model_view", "in": "query", "description": "Use route to combine explicit aliases or canonical to also group matching legacy namespaced routes. Logs retain requested names.", "schema": {"type": "string", "enum": ["requested", "route", "canonical"], "default": "requested"}},
           {"name": "provider", "in": "query", "schema": {"type": "string"}},
           {"name": "upstream", "in": "query", "schema": {"type": "string"}},
           {"name": "cache_status", "in": "query", "schema": {"type": "string"}},
@@ -1471,7 +1474,10 @@
         "type": "object",
         "required": ["model", "targets"],
         "properties": {
-          "model": {"type": "string"},
+          "model": {"type": "string", "description": "Canonical public name"},
+          "aliases": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "default": []},
+          "input_cost_per_1m_usd": {"type": "number", "minimum": 0},
+          "output_cost_per_1m_usd": {"type": "number", "minimum": 0},
           "targets": {
             "type": "array",
             "items": {"$ref": "#/components/schemas/RouteTarget"}
@@ -1804,6 +1810,7 @@
           "endpoint": {"type": "string"},
           "upstream": {"type": "string"},
           "upstream_model": {"type": "string"},
+          "canonical_model": {"type": "string", "description": "Public route selected at request time, empty on legacy records and MCP calls."},
           "provider": {"type": "string"},
           "latency_ms": {"type": "integer", "minimum": 0},
           "stream": {"type": "boolean"},
@@ -2068,6 +2075,14 @@
           "group_by": {"type": "string", "enum": ["team", "key", "model", "provider", "upstream", "user", "outcome", "none"]},
           "summary": {"$ref": "#/components/schemas/UsageSummary"},
           "by_model": {"type": "array", "items": {"$ref": "#/components/schemas/ModelUsage"}},
+          "model_aliases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["alias", "model"],
+              "properties": {"alias": {"type": "string"}, "model": {"type": "string"}, "inferred": {"type": "boolean"}}
+            }
+          },
           "by_team": {"type": "array", "items": {"$ref": "#/components/schemas/DimensionStats"}},
           "by_key": {"type": "array", "items": {"$ref": "#/components/schemas/DimensionStats"}},
           "by_provider": {"type": "array", "items": {"$ref": "#/components/schemas/DimensionStats"}},

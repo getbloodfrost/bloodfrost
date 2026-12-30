@@ -62,6 +62,7 @@ export interface LogFilters {
   outcome?: Outcome;
   status?: StatusClass;
   model?: string;
+  model_view?: "canonical" | "route";
   key_id?: number;
   team_id?: number;
   window?: WindowId;
@@ -186,16 +187,5 @@ export function keyPressure(key: VirtualKey): number {
     ratio(key.requests, key.max_requests),
     ratio(key.total_tokens, key.max_tokens),
     ratio(key.rpm_used, key.rpm_limit),
-  );
-}
-
-export function isMcpGrant(model: string): boolean {
-  return model.startsWith("mcp:");
-}
-
-// A key can call a configured model only when its team allows it and its own list does too.
-export function callableModels(configured: string[], teamModels: string[], keyModels: string[]): string[] {
-  return configured.filter(
-    (model) => !isMcpGrant(model) && teamModels.includes(model) && (!keyModels.length || keyModels.includes(model)),
   );
 }

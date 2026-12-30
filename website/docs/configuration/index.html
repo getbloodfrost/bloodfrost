@@ -90,7 +90,7 @@
       {"upstream": "primary", "model": "gpt-4o-mini"},
       {"upstream": "local", "model": "local-model"}
     ]},
-    {"model": "local-chat", "targets": [
+    {"model": "local-chat", "aliases": ["local/chat"], "targets": [
       {"upstream": "local", "model": "local-model"}
     ]}
   ],
@@ -188,6 +188,9 @@
 
       <h2 id="routing">Routing &amp; failover</h2>
       <p>Each route maps a public <code>model</code> to a <code>targets</code> array. Each target pairs an <code>upstream</code> name with the provider’s <code>model</code> ID. The gateway rewrites the model before forwarding. Teams grant access to the public name.</p>
+      <p>The optional <code>aliases</code> array lets older clients keep using a previous name. In the example above, both <code>local/chat</code> and <code>local-chat</code> select the same route. Discovery lists <code>local-chat</code> once. Providers shows both names.</p>
+      <p>Use unique, case-sensitive names across all routes and aliases. Avoid empty names, surrounding whitespace, commas and the reserved <code>mcp:</code> prefix. Run <code>bloodfrost --validate-config gateway.json</code> before restarting.</p>
+      <p class="note">A team or key grant for any name covers the entire route. Both the team and any nonempty key allowlist must allow the route. Before replacing duplicate routes with aliases, check their grants, prices and target order. Keep separate routes when any of these should differ.</p>
       <p>Targets run in order. A connection failure or HTTP <code>502</code>, <code>503</code> or <code>504</code> can trigger the next target before a response starts. A <code>401</code> or <code>429</code> does not trigger failover. Choose fallback providers that may receive the same data.</p>
       <p>The gateway translates chat requests, responses and incremental SSE events between OpenAI and Anthropic formats. Route embeddings to a target that implements the OpenAI embeddings API.</p>
 
@@ -198,7 +201,7 @@
         <li>Send <code>Cache-Control: no-store</code> or <code>X-Bloodfrost-Cache: bypass</code> to skip lookup and storage. The latter also accepts <code>disable</code>, <code>off</code>, <code>false</code> and <code>0</code>.</li>
         <li>The response header <code>X-Bloodfrost-Cache</code> reports <code>HIT</code> or <code>MISS</code>. Only non-SSE HTTP 200 bodies up to 1 MiB enter the cache. Entries expire after the TTL, with least-recently-used eviction at capacity.</li>
       </ul>
-      <p class="note">The cache key combines the path, public model, resolved target fingerprint, canonical JSON body, and (in stateful mode) the team ID and virtual key ID, isolating cached entries per team and virtual key.</p>
+      <p class="note">The cache key combines the path, canonical model, resolved target fingerprint, canonical JSON body, and (in stateful mode) the team ID and virtual key ID, isolating cached entries per team and virtual key.</p>
 
       <h2 id="mcp">MCP isolation</h2>
       <p>Each <code>mcp_servers</code> entry needs a <code>name</code> and a plain HTTP <code>addr</code> in host:port form. The <code>path</code> defaults to <code>/mcp</code>. A missing or empty <code>prefix</code> uses the server name. Give servers distinct prefixes.</p>

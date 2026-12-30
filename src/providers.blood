@@ -16,7 +16,7 @@ pub struct UpstreamDef {
     pub api_version: str = "",
 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 pub struct RouteTarget {
     pub upstream: str,
     pub model: str,
@@ -25,6 +25,7 @@ pub struct RouteTarget {
 @derive(std.Json)
 pub struct ModelRoute {
     pub model: str,
+    pub aliases: Vec<str> = [],
     pub targets: Vec<RouteTarget>,
     pub input_cost_per_1m_usd: f64 = 0.0,
     pub output_cost_per_1m_usd: f64 = 0.0,
@@ -261,6 +262,21 @@ pub fn load_gateway_config(path: str) -> FileGatewayConfig
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
     std.json.decode(text)?
+}
+
+priv struct ModelIdentity {
+    canonical: str,
+    aliases: Vec<str> = [],
+}
+
+// Only explicit aliases share a route's policy, price and cache identity.
+priv fn model_identity(cfg: FileGatewayConfig, requested: str) -> ModelIdentity {
+    for route in cfg.routes {
+        if route.model == requested || route.aliases.contains(requested) {
+            return ModelIdentity { canonical: route.model.clone(), aliases: route.aliases.clone() }
+        }
+    }
+    ModelIdentity { canonical: requested.clone() }
 }
 
 priv fn resolve_route_targets(cfg: FileGatewayConfig, public_model: str) -> Vec<(str, str)> {

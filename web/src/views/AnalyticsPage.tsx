@@ -351,6 +351,7 @@ export function AnalyticsPage(): JSX.Element {
   const seriesQuery = useTimeseries({
     window,
     group_by: activeGroup,
+    model_view: "canonical",
     metric,
     team_id: search.team_id,
     key_id: search.key_id,
@@ -373,7 +374,7 @@ export function AnalyticsPage(): JSX.Element {
   const teamsQuery = useTeams();
   const keysQuery = useKeyUsage();
   const storageInfo = useStorageInfo(isGlobalAdmin()).data;
-  const configured = useModels().data ?? [];
+  const configured = useModels().data?.names ?? [];
   const providersDocument = useProviders().data;
   const teams = teamsQuery.data ?? [];
   const keys = keysQuery.data ?? [];
@@ -441,8 +442,14 @@ export function AnalyticsPage(): JSX.Element {
     (key) => (!search.team_id || key.team_id === search.team_id) && (!search.key_id || key.key_id === search.key_id),
   );
   const keyFilterOptions = keys.filter((key) => !search.team_id || key.team_id === search.team_id);
+  const aliases = new Map(series?.model_aliases?.map(({ alias, model }) => [alias, model]));
+  const selectedModel = search.model && (aliases.get(search.model) ?? search.model);
+  const modelLogSearch = (model?: string) => ({
+    model,
+    model_view: series?.model_aliases?.some((pair) => pair.model === model) ? ("canonical" as const) : undefined,
+  });
   const modelOptions = Array.from(
-    new Set([...configured, ...byModel.map((item) => item.model), ...(search.model ? [search.model] : [])]),
+    new Set([...configured.map((name) => aliases.get(name) ?? name), ...byModel.map((item) => item.model), ...(selectedModel ? [selectedModel] : [])]),
   )
     .filter(Boolean)
     .sort();
@@ -508,7 +515,7 @@ export function AnalyticsPage(): JSX.Element {
         until: bucket.end,
         team_id: search.team_id,
         key_id: search.key_id,
-        model: search.model,
+        ...modelLogSearch(selectedModel),
       },
     });
   const setCompareTeams = (ids: number[]) => update({ compare_teams: compareParam(ids), team_id: undefined });
@@ -986,7 +993,7 @@ export function AnalyticsPage(): JSX.Element {
       header: "Model",
       sort: (item) => item.model,
       cell: (item) => (
-        <Link to="/logs" search={{ model: item.model || undefined, window }} className="hover:text-frost hover:underline">
+        <Link to="/logs" search={{ ...modelLogSearch(item.model || undefined), window }} className="hover:text-frost hover:underline">
           <Mono className="text-inherit">{item.model || "(none)"}</Mono>
         </Link>
       ),
@@ -1296,7 +1303,7 @@ export function AnalyticsPage(): JSX.Element {
         <div className="flex flex-wrap items-center gap-2">
           {pick("Team", search.team_id, "Any team", teams.map((team) => [team.id, team.name] as [number, string]), (value) => update({ team_id: value ? Number(value) : undefined, compare_teams: undefined, compare_keys: undefined }))}
           {pick("Key", search.key_id, "Any key", keyFilterOptions.map((key) => [key.key_id, key.name] as [number, string]), (value) => update({ key_id: value ? Number(value) : undefined, compare_keys: undefined }))}
-          {pick("Model", search.model, "Any model", modelOptions.map((model) => [model, model] as [string, string]), (value) => update({ model: value }))}
+          {pick("Model", selectedModel, "Any model", modelOptions.map((model) => [model, model] as [string, string]), (value) => update({ model: value }))}
           {pick("Provider", search.provider, "Any provider", providerOptions.map((provider) => [provider, provider] as [string, string]), (value) => update({ provider: value }))}
           {pick("Upstream", search.upstream, "Any upstream", upstreamOptions.map((upstream) => [upstream, upstream] as [string, string]), (value) => update({ upstream: value }))}
           {scoped ? (

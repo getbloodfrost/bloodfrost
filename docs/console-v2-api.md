@@ -147,7 +147,7 @@ An upstream that stalls before sending anything leads to the next target or a 50
   "logs":[{
     "id":91, "request_id":"req_91", "metadata_version":1,
     "timestamp":1700000010, "key_id":17, "team_id":3,
-    "endpoint":"/api/playground/chat", "model":"chat", "upstream":"local",
+    "endpoint":"/api/playground/chat", "model":"local/chat", "canonical_model":"chat", "upstream":"local",
     "upstream_model":"resolved", "provider":"openai_compat",
     "stream":true, "attempts":2, "failovers":1, "cache_status":"bypass",
     "latency_ms":250, "status":200, "outcome":"ok", "error_code":"",
@@ -164,6 +164,16 @@ Outcomes are `ok`, `upstream_error`, `rate_limited`, `forbidden`, `cancelled`, `
 ## Time series & grouped analytics
 
 `GET /api/governance/timeseries` (and alias `GET /api/governance/analytics`) accepts `window` (default `24h`), optional single filters (`team_id`, `key_id`, `model`, `provider`, `upstream`, `cache_status`, `user_id`, `status`, `outcome`, `since`, `until`, `search`), multi-ID comparison filters (`team_ids=1,2`, `key_ids=4,7`, `models=a,b`), grouping (`group_by=team|key|model|provider|upstream|user|outcome|none`, default `team`), top-N series count (`top`, default `6`, clamped `1..12`), and sort metric (`metric=tokens|requests|errors|cost`, default `tokens`). Buckets are consecutive, oldest first, ending at the current second. Empty buckets contain zeros.
+
+Choose how to interpret the `model` and `models` filters and group usage with `model_view`.
+
+| View | Behavior |
+| --- | --- |
+| `requested` (API default) | Match the exact name sent by the client. |
+| `route` (Providers) | Group the canonical name and the aliases declared on that route. |
+| `canonical` (Overview and Analytics) | Also group legacy pairs such as `local/chat` and `chat` when neither route declares aliases and both have identical ordered targets. This inference affects reporting only. |
+
+Grouped views accept any name in the group. The response includes `model_aliases` pairs with `alias`, `model` and `inferred`. The current configuration applies to historical requests and hourly rollups. Changing or removing aliases can regroup older traffic. The same filters on `/api/governance/logs` preserve each record's original `model`, the route's `canonical_model` at request time (empty for older records and MCP calls), and the actual `upstream_model`.
 
 | Window | Seconds per bucket | Buckets |
 | --- | ---: | ---: |
@@ -198,10 +208,12 @@ The response keeps every legacy field (`window`, `bucket_seconds`, `coverage_sta
 {
   "zero_log":true,
   "upstreams":[{"name":"local","addr":"","provider":"openai_compat","tls":false,"auth_declared":true,"auth_configured":false}],
-  "routes":[{"model":"chat","targets":[{"upstream":"local","model":"resolved"}]}],
+  "routes":[{"model":"chat","aliases":["local/chat"],"targets":[{"upstream":"local","model":"resolved"}]}],
   "mcp_servers":[{"name":"docs","prefix":"docs","endpoint":"","enabled":true}]
 }
 ```
+
+The route’s `model` is the canonical public name listed by `GET /v1/models`. Each optional `aliases` entry accepts another spelling on the same route. Any of those names grants the same route in team and key allowlists. Pricing and eligible cache entries are shared across names within the existing team, key and target scope. Use separate routes for independent policies.
 
 `POST /api/providers/health` requires a global admin. Send `{"upstream":"local"}` for one configured name or `{}`, `{"upstream":"all"}` or `"all"` for all. Unknown names return 400. The gateway makes sequential TCP or verified TLS connections with a three-second connection budget per provider. Host name resolution uses the system resolver. Probes send no inference requests. The response is always an array on success, including for a single upstream.
 

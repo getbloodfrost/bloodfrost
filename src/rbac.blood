@@ -45,6 +45,14 @@ pub fn team_allows_model(allowed_models: Vec<str>, model: str) -> bool {
     allowed_models.contains(model)
 }
 
+priv fn grants_route(allowed: Vec<str>, canonical: str, aliases: Vec<str>) -> bool {
+    if team_allows_model(allowed, canonical) { return true }
+    for alias in aliases {
+        if allowed.contains(alias) { return true }
+    }
+    false
+}
+
 pub fn extract_bearer(header_block: str) -> Option<str> {
     for line in header_block.split("\n") {
         let .Ok(header) = try line.split_once(":") else { continue }
