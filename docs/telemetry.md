@@ -11,7 +11,7 @@ By default, the gateway exports nothing. Add either or both destinations to the 
 }
 ```
 
-For remote receivers use HTTPS. Optional `otlp_token_env` and `clickhouse_token_env` name environment variables containing a bearer token. A named token must exist and contain 1–8,192 printable non-space ASCII bytes. The gateway strips trailing CR and LF bytes at startup. If a token is missing or invalid, startup diagnostics identify the field and variable without printing the token. The gateway rejects URL credentials, queries and fragments. Use a receiver or reverse proxy that supports bearer authentication when configuring these options.
+For remote receivers use HTTPS. Optional `otlp_token_env` and `clickhouse_token_env` name environment variables containing a bearer token. `--validate-config` checks the configuration structure offline. The gateway resolves these environment variables at startup. A named token must exist and contain 1–8,192 printable non-space ASCII bytes. The gateway strips trailing CR and LF bytes at startup. If a token is missing or invalid, startup diagnostics identify the field and variable without printing the token. The gateway rejects URL credentials, queries and fragments. Use a receiver or reverse proxy that supports bearer authentication when configuring these options.
 
 ## OpenTelemetry
 

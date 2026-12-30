@@ -377,13 +377,19 @@ pub fn validate_file_config(file: FileGatewayConfig) -> bool {
     true
 }
 
-pub fn read_valid_config(path: str) -> Option<FileGatewayConfig>
+priv fn try_load_config(path: str) -> Option<FileGatewayConfig>
     needs { std.sys.Fs } {
     let file = load_gateway_config(path) catch {
         std.sys.IoError { .. } => return .None,
         std.Malformed { .. } => return .None,
         std.json.Bad { .. } => return .None,
     }
+    .Some(file)
+}
+
+pub fn read_valid_config(path: str) -> Option<FileGatewayConfig>
+    needs { std.sys.Fs } {
+    let .Some(file) = try_load_config(path) else { return .None }
     if !validate_file_config(file) { return .None }
     .Some(file)
 }
@@ -658,18 +664,24 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
         return .Some(resolved)
     }
     let resolved = cfg.clone()
-    let loaded = load_gateway_config(cfg.config_path) catch {
-        std.sys.IoError { .. } => return .None,
-        std.Malformed { .. } => return .None,
-        std.json.Bad { .. } => return .None,
+    let path = cfg.config_path
+    let .Some(file) = try_load_config(path) else {
+        std.sys.Stdio.eprintln("bloodfrost: invalid or unreadable config: $path")
+        return .None
     }
-    let file = loaded
     if resolved.listen_override { file.listen = resolved.listen.clone() }
     if resolved.state_override { file.state_dir = resolved.state_dir.clone() }
     if resolved.zero_log { file.zero_log = true }
     if resolved.allow_signup { file.allow_signup = true }
     if resolved.metrics_labeled { file.metrics_labeled = true }
-    if !validate_file_config(file) { return .None }
+    if !validate_file_config(file) {
+        if !valid_telemetry(file.telemetry) {
+            std.sys.Stdio.eprintln("bloodfrost: invalid telemetry endpoint or missing endpoint for token in $path")
+        } else {
+            std.sys.Stdio.eprintln("bloodfrost: invalid gateway config: $path")
+        }
+        return .None
+    }
     for i in 0..file.upstreams.len() {
         if !resolve_credential_pool(mut file.upstreams[i]) { return .None }
         if file.upstreams[i].api_key.is_empty() && !file.upstreams[i].api_key_env.is_empty() {

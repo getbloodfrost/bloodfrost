@@ -52,12 +52,19 @@ def check(binary, stateful):
             'telemetry': {'otlp_endpoint': base+'/collect', 'clickhouse_endpoint': base+'/collect/logs',
                           'otlp_token_env':'TEST_EXPORT_KEY', 'clickhouse_token_env':'TEST_EXPORT_KEY'},
         }))
-        for invalid in ['https://user@example.com','http://example.test/?bad=1','https://bad host','file:///tmp/collector']:
+        for invalid in ['', 'https://user@example.com','http://example.test/?bad=1','https://bad host','file:///tmp/collector']:
             bad=Path(td)/'invalid.json'
             spec=json.loads(config.read_text())
             spec['telemetry']['otlp_endpoint']=invalid
             bad.write_text(json.dumps(spec))
             assert subprocess.run([binary,'--validate-config',bad],capture_output=True,timeout=5).returncode!=0
+            startup = subprocess.run([binary, "--config", bad], capture_output=True, timeout=5)
+            assert startup.returncode == 2 and b"telemetry" in startup.stderr and b"invalid.json" in startup.stderr, startup
+            assert not invalid or invalid.encode() not in startup.stderr
+        for contents in ("{", json.dumps({"listen": "no-port"})):
+            bad.write_text(contents)
+            startup = subprocess.run([binary, "--config", bad], capture_output=True, timeout=5)
+            assert startup.returncode == 2 and b"invalid.json" in startup.stderr, startup
         for field in ("otlp_token_env", "clickhouse_token_env"):
             spec = json.loads(config.read_text())
             spec["telemetry"][field] = "TEST_MISSING_TOKEN"
