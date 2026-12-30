@@ -6,7 +6,7 @@ import { scrimClass } from "@/components/ui/dialog";
 import { useAuth } from "@/lib/auth";
 import { outcomeLabels, outcomeOf } from "@/lib/metrics";
 import { navItems } from "@/lib/navigation";
-import { useKeys, useLogSnapshot, useModels, useTeams, useUsers } from "@/lib/queries";
+import { useKeys, useModels, useRecentLogs, useTeams, useUsers } from "@/lib/queries";
 import { cn, formatAgo } from "@/lib/utils";
 
 interface Command {
@@ -42,12 +42,18 @@ function PaletteBody({ close }: { close: () => void }): JSX.Element {
   const admin = isGlobalAdmin();
   const listId = useId();
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [active, setActive] = useState(0);
+  useEffect(() => {
+    const trimmed = query.trim();
+    const timer = setTimeout(() => setDebouncedQuery(trimmed), 150);
+    return () => clearTimeout(timer);
+  }, [query]);
   const keys = useKeys().data;
   const teams = useTeams().data;
   const users = useUsers(admin).data;
   const models = useModels().data;
-  const logs = useLogSnapshot().data;
+  const logs = useRecentLogs({ limit: 15, search: debouncedQuery || undefined }).data?.logs;
 
   const commands = useMemo<Command[]>(() => {
     const keyNames = new Map(keys?.map((key) => [key.id, key.name]));

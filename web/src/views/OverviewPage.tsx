@@ -12,8 +12,8 @@ import { DataTable } from "@/components/ui/data-table";
 import { EmptyState, ErrorState, Quota, Skeleton } from "@/components/ui/feedback";
 import { Segmented } from "@/components/ui/tabs";
 import { useAuth } from "@/lib/auth";
-import { hasLatency, keyPressure, keyStatus, outcomeOf, WINDOWS, windowSpec, type LogBucket, type Outcome } from "@/lib/metrics";
-import { useHealthMutation, useHealthResults, useKeys, useLogSnapshot, useProviders, useTeams, useTimeseries } from "@/lib/queries";
+import { hasLatency, keyPressure, keyStatus, WINDOWS, windowSpec, type LogBucket, type Outcome } from "@/lib/metrics";
+import { useHealthMutation, useHealthResults, useKeys, useProviders, useRecentLogs, useTeams, useTimeseries } from "@/lib/queries";
 import { cn, formatClock, formatCompact, formatFull, formatMs, formatNumber, formatPercent, plural, readLocal, writeLocal } from "@/lib/utils";
 import type { KeySecretResponse, WindowId } from "@/types";
 import { InviteUserDialog } from "@/views/UsersInvitesPage";
@@ -31,13 +31,13 @@ function SetupChecklist({ onCreateKey }: { onCreateKey: () => void }): JSX.Eleme
   const providers = useProviders().data;
   const teams = useTeams().data;
   const keys = useKeys().data;
-  const logs = useLogSnapshot().data;
+  const servedLogs = useRecentLogs({ limit: 1, outcome: "served" }).data;
   const health = useHealthResults();
   const probe = useHealthMutation();
   const [state, setState] = useState<SetupState>(() => readLocal(setupKey(user?.id)) as SetupState);
 
-  const ready = Boolean(providers && teams && keys && logs);
-  const served = logs?.some((log) => outcomeOf(log) === "served") ?? false;
+  const ready = Boolean(providers && teams && keys && servedLogs);
+  const served = (servedLogs?.total_matched ?? 0) > 0;
   const fresh = ready && (!teams?.length || !keys?.some((key) => keyStatus(key) === "active") || !served);
   const save = (next: SetupState) => {
     writeLocal(setupKey(user?.id), next);
@@ -93,8 +93,8 @@ function SetupChecklist({ onCreateKey }: { onCreateKey: () => void }): JSX.Eleme
     {
       label: "Find it in the logs",
       done: false,
-      action: logs?.length ? (
-        <Link to="/logs" search={{ log: logs[0].id }} onClick={() => save("done")} className={buttonClass("secondary", "sm")}>
+      action: servedLogs?.logs.length ? (
+        <Link to="/logs" search={{ log: servedLogs.logs[0].id }} onClick={() => save("done")} className={buttonClass("secondary", "sm")}>
           Open logs
         </Link>
       ) : null,
@@ -163,7 +163,7 @@ export function OverviewPage(): JSX.Element {
   const navigate = useNavigate();
   const window: WindowId = route.useSearch().window ?? "24h";
   const seriesQuery = useTimeseries({ window, group_by: "outcome", top: 12 });
-  const logsQuery = useLogSnapshot();
+  const logsQuery = useRecentLogs({ limit: 8 });
   const keysQuery = useKeys({ live: true });
   const [createOpen, setCreateOpen] = useState(false);
   const [tokenDimension, setTokenDimension] = useState<"models" | "teams" | "keys">("models");
@@ -171,7 +171,7 @@ export function OverviewPage(): JSX.Element {
   const [secret, setSecret] = useState<KeySecretResponse | null>(null);
 
   const series = seriesQuery.data;
-  const all = logsQuery.data ?? [];
+  const recentLogs = logsQuery.data?.logs ?? [];
   const keys = keysQuery.data ?? [];
   const keyName = new Map(keys.map((key) => [key.id, key.name]));
   const { label } = windowSpec[window];
@@ -347,7 +347,7 @@ export function OverviewPage(): JSX.Element {
           />
           <DataTable
             label="Recent requests"
-            rows={all.slice(0, 8)}
+            rows={recentLogs}
             rowKey={(log) => log.id}
             rowLabel={(log) => `request ${log.request_id || log.id}`}
             onRowClick={(log) => void navigate({ to: "/logs", search: { log: log.id } })}

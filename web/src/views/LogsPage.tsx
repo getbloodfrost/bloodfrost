@@ -12,20 +12,17 @@ import { CopyButton, EmptyState, ErrorState } from "@/components/ui/feedback";
 import { SearchInput, Select } from "@/components/ui/input";
 import { useAuth } from "@/lib/auth";
 import {
-  bucketRange,
-  filterLogs,
   hasLatency,
   OUTCOMES,
   outcomeLabels,
   STATUS_CLASSES,
-  summarize,
   WINDOWS,
   windowSpec,
   type LogBucket,
   type LogFilters,
   type Outcome,
 } from "@/lib/metrics";
-import { queryKeys, useKeys, useLogDetail, useLogHead, useLogSnapshot, useLogTable, useStorageInfo, useTeams, useTimeseries } from "@/lib/queries";
+import { queryKeys, useKeys, useLogDetail, useLogHead, useLogTable, useStorageInfo, useTeams, useTimeseries } from "@/lib/queries";
 import { cn, formatClock, formatCompact, formatDay, formatFull, formatMs, formatNumber, formatPercent, formatTimestamp, nowSecs, plural } from "@/lib/utils";
 import type { LogsSearch } from "@/router";
 import type { RequestLog, WindowId } from "@/types";
@@ -118,23 +115,20 @@ export function LogsPage(): JSX.Element {
   const keys = useKeys().data ?? [];
   const teams = useTeams().data ?? [];
   const storageInfo = useStorageInfo(admin).data;
-  const classed = Boolean(filters.outcome || filters.status);
-  const snapshot = useLogSnapshot(classed);
   const analyticsWindow = analyticsWindowForLogs(filters);
-  const seriesQuery = useTimeseries(
-    {
-      window: analyticsWindow,
-      group_by: "outcome",
-      top: 12,
-      team_id: filters.team_id,
-      key_id: filters.key_id,
-      model: filters.model,
-      search: filters.search,
-      since: filters.since,
-      until: filters.until,
-    },
-    !classed,
-  );
+  const seriesQuery = useTimeseries({
+    window: analyticsWindow,
+    group_by: "outcome",
+    top: 12,
+    team_id: filters.team_id,
+    key_id: filters.key_id,
+    model: filters.model,
+    outcome: filters.outcome,
+    status: filters.status,
+    search: filters.search,
+    since: filters.since,
+    until: filters.until,
+  });
   const inspecting = selectedId !== undefined;
   const tableQuery = useLogTable(filters, live && !inspecting ? 2_500 : false);
   const rows = useMemo(() => tableQuery.data?.pages.flatMap((page) => page.rows) ?? [], [tableQuery.data]);
@@ -168,23 +162,12 @@ export function LogsPage(): JSX.Element {
   const newest = rows[0]?.id;
   useEffect(() => {
     if (!newest) return;
-    void queryClient.invalidateQueries({ queryKey: [...queryKeys.logs, "snapshot"] });
     void queryClient.invalidateQueries({ queryKey: queryKeys.timeseries });
   }, [newest, queryClient]);
 
-  const all = snapshot.data ?? [];
-  const matched = classed ? filterLogs(all, filters) : [];
-  const snapshotStats = summarize(matched);
   const series = seriesQuery.data;
 
   const { stats, chartBuckets, summaryPending } = useMemo(() => {
-    if (classed) {
-      return {
-        stats: snapshotStats,
-        chartBuckets: bucketRange(matched, filters),
-        summaryPending: snapshot.isPending,
-      };
-    }
     const outcomeCounts: Record<Outcome, number> = { served: 0, blocked: 0, failed: 0, cancelled: 0, error: 0 };
     for (const item of series?.by_outcome ?? []) {
       outcomeCounts[mapGatewayOutcome(item.key || item.label)] += item.requests;
@@ -222,7 +205,7 @@ export function LogsPage(): JSX.Element {
       chartBuckets: buckets,
       summaryPending: seriesQuery.isPending && tableQuery.isPending,
     };
-  }, [classed, snapshotStats, matched, filters, snapshot.isPending, series, analyticsWindow, firstPage, seriesQuery.isPending, tableQuery.isPending]);
+  }, [series, analyticsWindow, firstPage, seriesQuery.isPending, tableQuery.isPending]);
 
   const models = useMemo(() => {
     const names = new Set<string>();
@@ -232,20 +215,17 @@ export function LogsPage(): JSX.Element {
     for (const log of rows) {
       if (log.model) names.add(log.model);
     }
-    for (const log of all) {
-      if (log.model) names.add(log.model);
-    }
     return Array.from(names).sort();
-  }, [series, rows, all]);
+  }, [series, rows]);
 
-  const totalRetained = firstPage ? firstPage.retained : all.length;
-  const totalMatched = !classed && firstPage ? firstPage.matched : Math.max(rows.length, stats.total);
+  const totalRetained = firstPage?.retained ?? 0;
+  const totalMatched = firstPage ? firstPage.matched : Math.max(rows.length, stats.total);
   const keyOf = (id: number) => keys.find((key) => key.id === id);
   const teamOf = (id: number) => teams.find((team) => team.id === id);
   const filtered = Object.values(filters).some((value) => value !== undefined);
 
-  const local = rows.find((log) => log.id === selectedId) ?? all.find((log) => log.id === selectedId);
-  const detail = useLogDetail(selectedId, inspecting && !local && (!classed || !snapshot.isPending));
+  const local = rows.find((log) => log.id === selectedId);
+  const detail = useLogDetail(selectedId, inspecting && !local);
   const selected = local ?? detail.data;
 
   const top = rows[0];

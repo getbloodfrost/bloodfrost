@@ -138,7 +138,7 @@ An upstream that stalls before sending anything leads to the next target or a 50
 `GET /api/governance/logs` without parameters returns `{"logs":[RequestLog],"retention_limit":5000}` by default for all visible retained records. Any supported query selects a page. Use `?page_format=envelope` for the default first page.
 
 - `limit` defaults to 50 and caps at 100. Use the returned `next_before_id` as the exclusive `before_id` cursor and keep filters unchanged.
-- `status`, `model`, `key_id`, `team_id`, `outcome` match exactly. `since` and `until` include their endpoints. `search` matches a case-insensitive substring in the serialized visible record. URL-encode values.
+- `status` matches an exact HTTP code (`200`, `403`, `429`, ...) or status class (`2xx`, `4xx`, `5xx`). `model`, `key_id`, and `team_id` match exactly. `outcome` accepts exact values (`ok`, `upstream_error`, `forbidden`, `rate_limited`, `cancelled`, `error`) or grouped aliases (`served`, `blocked`, `failed`). `since` and `until` include their endpoints. `search` matches a case-insensitive substring in the serialized visible record. URL-encode values.
 - Rows sort by timestamp descending, then ID descending. A cursor absent from the filtered records yields an empty page. `total_matched` ignores the cursor. `total_retained` counts visible records before filtering. The default window is 5,000 records across the gateway. Set `--max-logs` to a positive count to change it.
 - `GET /api/governance/logs/{id}` returns the single object below or 404 for both missing and inaccessible IDs.
 
