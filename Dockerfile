@@ -2,10 +2,10 @@
 
 # Prepare an empty 0700 state directory owned by distroless nonroot (65532:65532)
 # so fresh named/anonymous Docker volumes are writable without running as root.
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS state-dir
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS state-dir
 RUN install -d -m 0700 -o 65532 -g 65532 /data
 
-FROM gcr.io/distroless/base-debian12:nonroot
+FROM gcr.io/distroless/base-debian13:nonroot
 
 ARG TARGETOS=linux
 ARG TARGETARCH
