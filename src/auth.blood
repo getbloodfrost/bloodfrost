@@ -1829,6 +1829,7 @@ priv fn member_delete_ids(path: str) -> Option<(u64, u64)> {
 }
 
 pub struct ManagementRequest {
+    pub model_aliases: Vec<ModelAlias> = [],
     pub max_logs: u64 = LOG_RETENTION,
     pub request_line: str,
     pub header_block: str,
@@ -1843,6 +1844,7 @@ pub struct ManagementRequest {
 pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
     needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let ManagementRequest {
+        model_aliases,
         max_logs,
         request_line,
         header_block,
@@ -1964,7 +1966,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
         } else if method == "GET" && path == "/api/governance/usage" {
             .Some(list_usage(dir, header_block)?)
         } else if method == "GET" && path.starts_with("/api/governance/") {
-            .Some(governance_response(dir, header_block, GovernancePath { max_logs: max_logs, path: path.clone(), query: query.clone() })?)
+            .Some(governance_response(dir, header_block, GovernancePath { model_aliases: model_aliases, max_logs: max_logs, path: path.clone(), query: query.clone() })?)
         } else {
             .None
         }
@@ -1991,6 +1993,8 @@ priv fn management_actor(dir: str, header: str) -> Option<User>
 priv struct AdmissionRequest {
     endpoint: str,
     model: str,
+    requested_model: str = "",
+    aliases: Vec<str> = [],
     stream: bool = false,
     playground_key: u64 = 0,
     mcp_server: Option<McpServerDef> = .None,
@@ -2108,7 +2112,9 @@ priv fn owner_active(state: GatewayState, team: Team, owner: u64) -> bool {
 priv fn reject_known(state: GatewayState, request: AdmissionRequest, at: u64, status: u64, code: str) -> Admission {
     let log = RequestLog {
         id: 0, key_id: state.keys[at].id, team_id: state.keys[at].team_id,
-        model: request.model.clone(), endpoint: request.endpoint.clone(), stream: request.stream,
+        model: if request.requested_model.is_empty() { request.model.clone() } else { request.requested_model.clone() },
+        canonical_model: if request.endpoint == "/mcp" { "" } else { request.model.clone() },
+        endpoint: request.endpoint.clone(), stream: request.stream,
         status: status, error_code: code.clone(),
         outcome: if status == 429 { "rate_limited" } else { "forbidden" },
         provider: if request.endpoint == "/mcp" { "mcp" } else { "" },
@@ -2139,8 +2145,8 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
         if request.mcp_server is .Some(server) && !mcp_server_allowed_for_team(server, ctx) {
             return reject_known(state, request, at, 403, "mcp_forbidden")
         }
-    } else if !team_allows_model(team.allowed_models, request.model) ||
-        (!key.allowed_models.is_empty() && !key.allowed_models.contains(request.model)) {
+    } else if !grants_route(team.allowed_models, request.model, request.aliases) ||
+        (!key.allowed_models.is_empty() && !grants_route(key.allowed_models, request.model, request.aliases)) {
         return reject_known(state, request, at, 403, "model_not_allowed")
     }
     let (ok, start, count) = rpm_allows(key.rpm_limit, key.window_start, key.window_count, now)

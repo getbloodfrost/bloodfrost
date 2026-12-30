@@ -88,10 +88,11 @@ function PaletteBody({ close }: { close: () => void }): JSX.Element {
         icon: User,
         run: () => void navigate({ to: "/users", search: { q: user.email } }),
       })),
-      ...(models ?? []).map((model) => ({
+      ...(models?.names ?? []).map((model) => ({
         id: `model-${model}`,
         group: "Models",
         label: model,
+        hint: models?.aliases.get(model)?.join(", "),
         icon: Box,
         run: () => void navigate({ to: "/providers", search: { q: model } }),
       })),

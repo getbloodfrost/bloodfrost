@@ -98,7 +98,7 @@
         <thead><tr><th scope="col">Hook</th><th scope="col">Description</th></tr></thead>
         <tbody>
           <tr><th scope="row"><code>before_auth</code></th><td>Inspect credentials, reject the request, provide a principal or continue to local virtual-key authentication.</td></tr>
-          <tr><th scope="row"><code>before_route</code></th><td>Apply routing policy or change the primary model and upstream while preserving the ordered fallback list.</td></tr>
+          <tr><th scope="row"><code>before_route</code></th><td>Use <code>canonical_model</code> for policies that cover every alias. The original client spelling remains available as <code>requested_model</code>. Overrides can change the primary model and upstream while preserving the ordered fallback list.</td></tr>
           <tr><th scope="row"><code>before_forward</code></th><td>Inspect, rewrite or reject the outbound request body. Track how many plugins ran.</td></tr>
           <tr><th scope="row"><code>after_response</code></th><td>Unwind entered forwarding hooks in strict reverse order, including on rejection. Receive response status without buffering a full SSE stream.</td></tr>
           <tr><th scope="row"><code>on_audit</code></th><td>Observe committed audit events for export to an external system.</td></tr>

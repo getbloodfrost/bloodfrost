@@ -13,7 +13,7 @@ import { Field, Input, Select } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
 import { errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { callableModels } from "@/lib/metrics";
+import { emptyCatalog, type ModelCatalog } from "@/lib/models";
 import { useCreateKeyMutation, useKeys, useModels, useTeams, useUpdateKeyMutation } from "@/lib/queries";
 import { chatSnippets } from "@/lib/snippets";
 import { formatAgo, formatFull, formatNumber, nowSecs, plural, toDatetimeLocal } from "@/lib/utils";
@@ -66,10 +66,10 @@ function draftValid(draft: PolicyDraft): boolean {
 }
 
 // One sentence saying what the key will and will not allow, before it is saved.
-function describePolicy(policy: KeyPolicy, team: Team | undefined, configured: string[]): string {
+function describePolicy(policy: KeyPolicy, team: Team | undefined, configured: ModelCatalog): string {
   const teamModels = team?.allowed_models ?? [];
-  const callable = callableModels(configured, teamModels, policy.allowed_models);
-  const teamCallable = callableModels(configured, teamModels, []);
+  const callable = configured.callable(teamModels, policy.allowed_models);
+  const teamCallable = configured.callable(teamModels, []);
   let models: string;
   if (!team) {
     models = "call every model its team allows";
@@ -121,11 +121,12 @@ function PolicyFields({
 }): JSX.Element {
   const { isGlobalAdmin } = useAuth();
   const configuredQuery = useModels();
-  const configuredModels = configuredQuery.data ?? [];
+  const catalog = configuredQuery.data ?? emptyCatalog;
+  const selected = catalog.grants(draft.models);
   const configuredReady = configuredQuery.data !== undefined;
-  const teamModels = team?.allowed_models ?? [];
-  const teamCallable = callableModels(configuredModels, teamModels, []);
-  const callable = callableModels(configuredModels, teamModels, draft.models);
+  const teamModels = catalog.grants(team?.allowed_models ?? []);
+  const teamCallable = catalog.callable(teamModels, []);
+  const callable = catalog.callable(teamModels, selected);
   const set = (patch: Partial<PolicyDraft>) => onChange({ ...draft, ...patch });
   const setExpiryIn = (days: string) => set({ expires: days ? toDatetimeLocal(nowSecs() + Number(days) * 86400) : "" });
   return (
@@ -134,16 +135,17 @@ function PolicyFields({
         <div className="flex items-baseline justify-between">
           <span className="text-table font-medium">Allowed models</span>
           <span className="text-meta text-muted">
-            {draft.models.length ? `${draft.models.length} selected` : "None selected: inherits the team list"}
+            {selected.length ? `${selected.length} selected` : "None selected: inherits the team list"}
           </span>
         </div>
         <ModelPicker
           label="Allowed models"
+          catalog={catalog}
           options={teamModels}
-          selected={draft.models}
+          selected={selected}
           onChange={(models) => set({ models })}
           disabled={disabled || !team}
-          configured={configuredReady ? configuredModels : undefined}
+          configured={configuredReady ? catalog.names : undefined}
         />
       </div>
       {team ? (
@@ -160,7 +162,7 @@ function PolicyFields({
           ) : callable.length ? (
             <>
               <p className="mt-1 text-meta text-muted">
-                {draft.models.length === 0
+                {selected.length === 0
                   ? `Inheriting ${plural(teamCallable.length, "callable model")} from ${team.name}:`
                   : `Restricted to ${callable.length} of ${plural(teamCallable.length, "callable model")} in ${team.name}:`}
               </p>
@@ -261,6 +263,7 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
   const { isGlobalAdmin, user } = useAuth();
   const keys = useKeys();
   const teamsQuery = useTeams();
+  const catalog = useModels().data ?? emptyCatalog;
   const createKey = useCreateKeyMutation();
   const teams = teamsQuery.data ?? [];
   const [picked, setPicked] = useState("");
@@ -338,7 +341,7 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
         {(field) => (
           <SearchCombobox
             id={field.id}
-            options={teams.map((item) => ({ value: String(item.id), label: item.name, meta: plural(item.allowed_models.length, "allowed model") }))}
+            options={teams.map((item) => ({ value: String(item.id), label: item.name, meta: plural(catalog.grants(item.allowed_models).length, "allowed model") }))}
             value={teamId}
             onChange={(value) => {
               setPicked(value);
@@ -420,7 +423,9 @@ function EditKeyForm({ apiKey, onClose }: { apiKey: VirtualKey; onClose: () => v
     if (after.allowed_models.join("\n") !== before.allowed_models.join("\n")) patch.allowed_models = after.allowed_models;
   }
   const dirty = Object.keys(patch).length > 0;
-  const outside = after.allowed_models.filter((model) => team && !team.allowed_models.includes(model));
+  const catalog = useModels().data ?? emptyCatalog;
+  const teamModels = catalog.grants(team?.allowed_models ?? []);
+  const outside = catalog.grants(after.allowed_models).filter((model) => team && !teamModels.includes(model));
   const exhausted =
     (after.max_requests > 0 && apiKey.requests >= after.max_requests) ||
     (after.max_tokens > 0 && apiKey.total_tokens >= after.max_tokens);
@@ -489,7 +494,8 @@ export function SecretRevealDialog({ secret, onClose }: { secret: KeySecretRespo
   const configured = useModels(Boolean(secret)).data;
   const mine = secret && (secret.owner_user_id === user?.id || (!secret.owner_user_id && isGlobalAdmin()));
   const team = teams?.find((item) => item.id === secret?.team_id);
-  const model = callableModels(configured ?? [], team?.allowed_models ?? [], [])[0] ?? "your-model";
+  const key = useKeys({ enabled: Boolean(secret) }).data?.find((item) => item.id === secret?.id);
+  const model = configured?.callable(team?.allowed_models ?? [], key?.allowed_models ?? [])[0] ?? "your-model";
 
   return (
     <ModalDialog

@@ -33,6 +33,7 @@ const NO_FILTERS: LogFilters = {
   outcome: undefined,
   status: undefined,
   model: undefined,
+  model_view: undefined,
   key_id: undefined,
   team_id: undefined,
   window: undefined,
@@ -123,6 +124,7 @@ export function LogsPage(): JSX.Element {
     team_id: filters.team_id,
     key_id: filters.key_id,
     model: filters.model,
+    model_view: filters.model_view,
     outcome: filters.outcome,
     status: filters.status,
     search: filters.search,
@@ -215,8 +217,14 @@ export function LogsPage(): JSX.Element {
     for (const log of rows) {
       if (log.model) names.add(log.model);
     }
+    // A grouped drilldown can span more aliases than the first page contains.
+    if (filters.model_view && filters.model) {
+      for (const pair of series?.model_aliases ?? []) {
+        if (pair.model === filters.model) names.add(pair.alias);
+      }
+    }
     return Array.from(names).sort();
-  }, [series, rows]);
+  }, [series, rows, filters.model_view, filters.model]);
 
   const totalRetained = firstPage?.retained ?? 0;
   const totalMatched = firstPage ? firstPage.matched : Math.max(rows.length, stats.total);
@@ -259,7 +267,10 @@ export function LogsPage(): JSX.Element {
   if (filters.search) chips.push({ label: `Contains “${filters.search}”`, clear: { search: undefined } });
   if (filters.outcome) chips.push({ label: outcomeLabels[filters.outcome], clear: { outcome: undefined } });
   if (filters.status) chips.push({ label: `Status ${filters.status}`, clear: { status: undefined } });
-  if (filters.model) chips.push({ label: `Model ${filters.model}`, clear: { model: undefined } });
+  if (filters.model) {
+    chips.push({ label: `Model ${filters.model}`, clear: { model: undefined, model_view: undefined } });
+    if (filters.model_view) chips.push({ label: "Include aliases", clear: { model_view: undefined } });
+  }
   if (filters.key_id) chips.push({ label: `Key ${keyOf(filters.key_id)?.name ?? `#${filters.key_id}`}`, clear: { key_id: undefined } });
   if (filters.team_id) chips.push({ label: `Team ${teamOf(filters.team_id)?.name ?? `#${filters.team_id}`}`, clear: { team_id: undefined } });
   if (filters.window) chips.push({ label: `In the ${windowSpec[filters.window].label}`, clear: { window: undefined } });
@@ -340,7 +351,7 @@ export function LogsPage(): JSX.Element {
           any="Any model"
           value={filters.model}
           options={models.map((value) => ({ value, label: value }))}
-          onChange={(model) => update({ model })}
+          onChange={(model) => update({ model, model_view: undefined })}
         />
         <FilterSelect
           label="Key"

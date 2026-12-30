@@ -73,6 +73,7 @@ priv struct SqlRequestLogRow {
     endpoint: str,
     upstream: str,
     upstream_model: str,
+    canonical_model: str,
     provider: str,
     latency_ms: i64,
     stream: i64,
@@ -152,6 +153,7 @@ priv fn sanitize_log_for_sql(log: RequestLog) -> RequestLog {
     clean.error_code = strip_nul(clean.error_code)
     clean.outcome = strip_nul(clean.outcome)
     clean.model = strip_nul(clean.model)
+    clean.canonical_model = strip_nul(clean.canonical_model)
     clean.prompt_tokens = clamp_ingest_u64(clean.prompt_tokens)
     clean.completion_tokens = clamp_ingest_u64(clean.completion_tokens)
     clean.total_tokens = clamp_ingest_u64(clean.total_tokens)
@@ -223,6 +225,7 @@ priv fn sql_row_to_request_log(row: SqlRequestLogRow) -> RequestLog {
         endpoint: row.endpoint.clone(),
         upstream: row.upstream.clone(),
         upstream_model: row.upstream_model.clone(),
+        canonical_model: row.canonical_model.clone(),
         provider: row.provider.clone(),
         latency_ms: sql_i64_to_u64(row.latency_ms),
         stream: row.stream != 0,
@@ -374,6 +377,11 @@ CREATE TABLE IF NOT EXISTS analytics_rollups (
 CREATE INDEX IF NOT EXISTS idx_analytics_rollups_hour ON analytics_rollups (hour_ts);
 CREATE INDEX IF NOT EXISTS idx_analytics_rollups_team_hour ON analytics_rollups (team_id, hour_ts);
 "##,
+        },
+        sql.Migration {
+            version: 2,
+            name: "request_canonical_model",
+            up: "ALTER TABLE request_logs ADD COLUMN canonical_model TEXT NOT NULL DEFAULT '';",
         },
     ]
 }
@@ -559,6 +567,7 @@ priv fn sql_insert_request_log(raw_log: RequestLog, ignore_conflict: bool)
     let endpoint = log.endpoint.clone()
     let upstream = log.upstream.clone()
     let upstream_model = log.upstream_model.clone()
+    let canonical_model = log.canonical_model.clone()
     let provider = log.provider.clone()
     let latency = u64_to_sql_i64(log.latency_ms)
     let stream_i = if log.stream { 1i64 } else { 0i64 }
@@ -578,11 +587,11 @@ priv fn sql_insert_request_log(raw_log: RequestLog, ignore_conflict: bool)
     let cost = u64_to_sql_i64(log.cost_microusd)
     let ts = u64_to_sql_i64(log.timestamp)
     if ignore_conflict {
-        let _ = sql"INSERT INTO request_logs (id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp) VALUES ($id, $mv, $req_id, $endpoint, $upstream, $upstream_model, $provider, $latency, $stream_i, $attempts, $failovers, $cache_status, $usage_known, $error_code, $outcome, $key_id, $team_id, $model, $status, $pt, $ct, $tt, $cost, $ts) ON CONFLICT (id) DO NOTHING".exec() catch {
+        let _ = sql"INSERT INTO request_logs (id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp) VALUES ($id, $mv, $req_id, $endpoint, $upstream, $upstream_model, $canonical_model, $provider, $latency, $stream_i, $attempts, $failovers, $cache_status, $usage_known, $error_code, $outcome, $key_id, $team_id, $model, $status, $pt, $ct, $tt, $cost, $ts) ON CONFLICT (id) DO NOTHING".exec() catch {
             e => fail StorageError.Sql(e)
         }
     } else {
-        let _ = sql"INSERT INTO request_logs (id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp) VALUES ($id, $mv, $req_id, $endpoint, $upstream, $upstream_model, $provider, $latency, $stream_i, $attempts, $failovers, $cache_status, $usage_known, $error_code, $outcome, $key_id, $team_id, $model, $status, $pt, $ct, $tt, $cost, $ts)".exec() catch {
+        let _ = sql"INSERT INTO request_logs (id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp) VALUES ($id, $mv, $req_id, $endpoint, $upstream, $upstream_model, $canonical_model, $provider, $latency, $stream_i, $attempts, $failovers, $cache_status, $usage_known, $error_code, $outcome, $key_id, $team_id, $model, $status, $pt, $ct, $tt, $cost, $ts)".exec() catch {
             e => fail StorageError.Sql(e)
         }
     }
@@ -955,7 +964,7 @@ priv fn sql_filter_clauses(spec: SqlLogQuerySpec) -> Vec<sql.Query> {
             parts.push(sql"1 = 0")
         } else {
             let pat = escape_like_pattern(q.search)
-            parts.push(sql"(LOWER(model) LIKE $pat ESCAPE '\\' OR LOWER(upstream) LIKE $pat ESCAPE '\\' OR LOWER(upstream_model) LIKE $pat ESCAPE '\\' OR LOWER(provider) LIKE $pat ESCAPE '\\' OR LOWER(endpoint) LIKE $pat ESCAPE '\\' OR LOWER(request_id) LIKE $pat ESCAPE '\\' OR LOWER(error_code) LIKE $pat ESCAPE '\\' OR LOWER(outcome) LIKE $pat ESCAPE '\\' OR LOWER(cache_status) LIKE $pat ESCAPE '\\')")
+            parts.push(sql"(LOWER(model) LIKE $pat ESCAPE '\\' OR LOWER(upstream) LIKE $pat ESCAPE '\\' OR LOWER(canonical_model) LIKE $pat ESCAPE '\\' OR LOWER(upstream_model) LIKE $pat ESCAPE '\\' OR LOWER(provider) LIKE $pat ESCAPE '\\' OR LOWER(endpoint) LIKE $pat ESCAPE '\\' OR LOWER(request_id) LIKE $pat ESCAPE '\\' OR LOWER(error_code) LIKE $pat ESCAPE '\\' OR LOWER(outcome) LIKE $pat ESCAPE '\\' OR LOWER(cache_status) LIKE $pat ESCAPE '\\')")
         }
     }
     parts
@@ -964,7 +973,7 @@ priv fn sql_filter_clauses(spec: SqlLogQuerySpec) -> Vec<sql.Query> {
 priv fn sql_query_log_by_id(id: u64) -> Option<RequestLog>
     needs { sql.Db } fails { StorageError } {
     let id_i = u64_to_sql_i64(id)
-    let row: Option<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs WHERE id = $id_i".query_opt<SqlRequestLogRow>() catch {
+    let row: Option<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs WHERE id = $id_i".query_opt<SqlRequestLogRow>() catch {
         e => fail StorageError.Sql(e)
     }
     match row {
@@ -1013,7 +1022,7 @@ priv fn sql_query_logs_page(spec: SqlLogQuerySpec) -> SqlLogPage
     let page_where = sql.where_all(page_parts.view_of())
     let limit = if spec.bare { SQL_BARE_LOG_LIMIT } else { spec.query.limit }
     let fetch_limit = u64_to_sql_i64(sat_add_u64(limit, 1))
-    let rows: Vec<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs $page_where ORDER BY timestamp DESC, id DESC LIMIT $fetch_limit".query_as<SqlRequestLogRow>() catch {
+    let rows: Vec<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs $page_where ORDER BY timestamp DESC, id DESC LIMIT $fetch_limit".query_as<SqlRequestLogRow>() catch {
         e => fail StorageError.Sql(e)
     }
     let has_more = !spec.bare && rows.len() > limit
@@ -1045,7 +1054,7 @@ priv fn sql_query_logs_window(spec: SqlLogQuerySpec, since: u64, until: u64, cap
     parts.push(sql"timestamp >= $since_i")
     parts.push(sql"timestamp <= $until_i")
     let where_q = sql.where_all(parts.view_of())
-    let rows: Vec<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs $where_q ORDER BY id DESC LIMIT $fetch".query_as<SqlRequestLogRow>() catch {
+    let rows: Vec<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs $where_q ORDER BY id DESC LIMIT $fetch".query_as<SqlRequestLogRow>() catch {
         e => fail StorageError.Sql(e)
     }
     let truncated = rows.len() > cap
@@ -1153,6 +1162,26 @@ priv fn sql_storage_info(cfg: SqlStorageConfig) -> StorageInfo
         oldest_log_at: match oldest_i { .Some(v) => sql_i64_to_u64(v), .None => 0u64 },
         newest_log_at: match newest_i { .Some(v) => sql_i64_to_u64(v), .None => 0u64 },
         migrated_from_file: migrated,
+    }
+}
+
+test "canonical model migration preserves populated v1 request logs" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            let migrations = bloodfrost_sql_migrations()
+            let _ = sql.migrate(migrations[0..1])?
+            let _ = sql"INSERT INTO request_logs (id, model, upstream_model, status, total_tokens, cost_microusd) VALUES (7, 'old/chat', 'backend', 200, 125, 300)".exec()?
+            sql_run_migrations()?
+            let .Some(old) = sql_query_log_by_id(7)? else { assert false; return }
+            assert old.model == "old/chat" && old.upstream_model == "backend" && old.canonical_model.is_empty()
+            assert old.total_tokens == 125 && old.cost_microusd == 300
+            sql_insert_request_log(RequestLog {
+                id: 8, key_id: 1, team_id: 1, model: "old/chat", canonical_model: "chat", status: 200,
+            }, false)?
+            sql_run_migrations()?
+            let .Some(new_log) = sql_query_log_by_id(8)? else { assert false; return }
+            assert new_log.model == "old/chat" && new_log.canonical_model == "chat"
+        }
     }
 }
 

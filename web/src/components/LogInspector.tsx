@@ -184,6 +184,9 @@ export function LogInspector({
           { label: "Cache", value: { hit: "Hit", miss: "Miss", bypass: "Bypassed" }[log.cache_status] ?? "Not recorded" },
           { label: "Endpoint", value: log.endpoint || "Not recorded", mono: true },
           { label: "Provider", value: log.provider || "Not recorded", mono: true },
+          { label: "Requested model", value: log.model || "Not recorded", mono: true },
+          { label: "Canonical model", value: log.canonical_model || "Not recorded", mono: true },
+          { label: "Upstream model", value: log.upstream_model || "Not recorded", mono: true },
           { label: "Team", value: team?.name ?? `#${log.team_id}` },
           { label: "Time", value: formatFull(log.timestamp) },
         ]}

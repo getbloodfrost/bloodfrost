@@ -122,6 +122,7 @@ export interface RequestLog {
   team_id: number;
   endpoint: string;
   model: string;
+  canonical_model?: string;
   upstream: string;
   upstream_model: string;
   provider: string;
@@ -276,6 +277,7 @@ export interface TimeSeries {
     rollup_backed?: boolean;
   };
   by_model: ModelUsage[];
+  model_aliases?: Array<{ alias: string; model: string }>;
   buckets: UsageBucket[];
   group_by?: GroupByDim;
   by_team?: DimensionStats[];
@@ -299,6 +301,7 @@ export interface UpstreamInfo {
 
 export interface RouteInfo {
   model: string;
+  aliases?: string[];
   targets: Array<{ upstream: string; model: string }>;
   input_cost_per_1m_usd?: number;
   output_cost_per_1m_usd?: number;

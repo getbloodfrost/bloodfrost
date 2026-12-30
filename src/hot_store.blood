@@ -687,7 +687,7 @@ priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
             if path != "/api/governance/audit-logs" {
                 sql_flush_telemetry(history, store) ?? return .Some(error)
             }
-            return .Some(render_governance_sql(state, header, GovernancePath { max_logs: 0, path: path, query: query }))
+            return .Some(render_governance_sql(state, header, GovernancePath { model_aliases: request.model_aliases, max_logs: 0, path: path, query: query }))
         }
         let limit = request.max_logs
         if path != "/api/governance/audit-logs" {
@@ -720,7 +720,7 @@ priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
         } else {
             RollupStore {}
         }
-        return .Some(render_governance_with_rollups(state, header, GovernancePath { max_logs: limit, path: path, query: query }, rollups))
+        return .Some(render_governance_with_rollups(state, header, GovernancePath { model_aliases: request.model_aliases, max_logs: limit, path: path, query: query }, rollups))
     }
     // Existing admin transactions keep their synchronous lock/rename/fsync
     // semantics. Their new inode invalidates the cache before next admission.

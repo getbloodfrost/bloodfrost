@@ -749,6 +749,205 @@ def test_invitations_and_signup_flow(binary: Path) -> None:
                 expect([t["name"] for t in n_teams["teams"]] == ["community"], f"signup default team join failed: {n_teams!r}")
 
 
+def test_model_alias_analytics(binary: Path) -> None:
+    for driver in ("file", "sqlite"):
+        with tempfile.TemporaryDirectory() as td, socket.socket() as up:
+            up.bind(LOCALHOST)
+            up.listen(4)
+            up.settimeout(TIMEOUT)
+            addr = f"127.0.0.1:{up.getsockname()[1]}"
+            cfg = Path(td) / "gateway.json"
+            routes = [("local/chat", "chat"), ("chat", "chat"), ("other/chat", "different")]
+            cfg.write_text(json.dumps({
+                "state_dir": td, "storage": {"driver": driver},
+                "upstreams": [{"name": "local", "addr": addr}],
+                "routes": [{"model": name, "targets": [{"upstream": "local", "model": target}]}
+                           for name, target in routes],
+            }))
+            with start_gateway(binary, ["--config", str(cfg)]) as (port, _):
+                creds = {"email": "admin@aliases.test", "password": "alias-password-123"}
+                expect(http_json(port, "POST", "/api/auth/bootstrap", creds)[0] == 201, "bootstrap failed")
+                ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+                team = http_json(port, "POST", "/api/teams", {"name": "aliases", "allowed_models": [name for name, _ in routes]}, ah)[2]
+                key = http_json(port, "POST", "/api/virtual-keys", {"name": "test", "team_id": team["id"]}, ah)[2]
+                kh = {"Authorization": "Bearer " + key["key"]}
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    for name, target in routes:
+                        call = pool.submit(http_json, port, "POST", "/v1/chat/completions", {"model": name}, kh)
+                        with up.accept()[0] as peer:
+                            request = json.loads(read_upstream_request(peer, CHAT_LINE, addr.encode()))
+                            expect(request["model"] == target, "wrong target")
+                            body = b'{"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
+                            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+                        expect(call.result()[0] == 200, "request failed")
+
+                def get(path):
+                    code, _, data = http_json(port, "GET", "/api/governance/" + path, headers=ah)
+                    expect(code == 200, f"{driver} {path}: {code} {data}")
+                    return data
+
+                expect(get("timeseries?group_by=model")["summary"]["active_models"] == 3, "lost requested aliases")
+                series = get("timeseries?group_by=model&model_view=canonical")
+                expect(series["summary"]["active_models"] == 2, "model count split or overmerged")
+                expect({m["model"]: m["total_tokens"] for m in series["by_model"]} == {"chat": 10, "other/chat": 5},
+                       "incorrect grouped tokens")
+                expect(len(series["grouped_series"]) == 2, "duplicate trend")
+                for query in ("model=chat", "models=local%2Fchat", "model=local%2Fchat&models=chat"):
+                    filtered = get("analytics?model_view=canonical&" + query)
+                    expect(filtered["summary"]["requests"] == 2, "model filter omitted an alias")
+                expect(get("logs?model=chat")["total_matched"] == 1, "exact log filter broadened")
+                logs = get("logs?model=chat&model_view=canonical")
+                expect({row["model"] for row in logs["logs"]} == {"chat", "local/chat"}, "lost raw log names")
+
+
+def test_explicit_route_aliases(binary: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="bf-explicit-aliases-") as td, socket.socket() as up:
+        up.bind(LOCALHOST)
+        up.listen(8)
+        up.settimeout(TIMEOUT)
+        addr = f"127.0.0.1:{up.getsockname()[1]}"
+        cfg = Path(td) / "gateway.json"
+        cfg.write_text(json.dumps({
+            "state_dir": td,
+            "storage": {"driver": "sqlite"},
+            "cache_max_entries": 16,
+            "cache_default_enabled": True,
+            "upstreams": [{"name": "local", "addr": addr}],
+            "routes": [
+                {
+                    "model": "chat", "aliases": ["local/chat", "fast"],
+                    "targets": [{"upstream": "local", "model": "upstream/chat"}],
+                    "input_cost_per_1m_usd": 1, "output_cost_per_1m_usd": 2,
+                },
+                {"model": "other", "targets": [{"upstream": "local", "model": "upstream/other"}]},
+            ],
+        }))
+        args = ["--config", str(cfg)]
+        creds = {"email": "admin@explicit-aliases.test", "password": "explicit-alias-password-123"}
+
+        def get(listen, headers, path):
+            code, _, data = http_json(listen, "GET", "/api/governance/" + path, headers=headers)
+            expect(code == 200, f"{path}: {code} {data!r}")
+            return data
+
+        def raw_identities(page):
+            return sorted((row["model"], row["canonical_model"], row["status"]) for row in page["logs"])
+
+        with start_gateway(binary, args) as (port, _):
+            def api(method, path, body=None, headers=None, status=200):
+                code, _, result = http_json(port, method, path, body, headers)
+                expect(code == status, f"{method} {path}: expected {status}, got {code} {result!r}")
+                return result
+
+            api("POST", "/api/auth/bootstrap", creds, status=201)
+            ah = {"Authorization": "Bearer " + api("POST", "/api/auth/login", creds)["token"]}
+
+            models = api("GET", "/v1/models")
+            expect([model["id"] for model in models["data"]] == ["chat", "other"],
+                   f"explicit aliases leaked into /v1/models: {models!r}")
+            providers = api("GET", "/api/providers", headers=ah)
+            chat_route = next(route for route in providers["routes"] if route["model"] == "chat")
+            expect(chat_route["aliases"] == ["local/chat", "fast"], f"provider route lost aliases: {chat_route!r}")
+            expect((chat_route["input_cost_per_1m_usd"], chat_route["output_cost_per_1m_usd"]) == (1, 2),
+                   f"provider route lost pricing: {chat_route!r}")
+
+            team = api("POST", "/api/teams", {"name": "explicit", "allowed_models": ["fast"]}, ah, 201)
+            expect(team["allowed_models"] == ["fast"], f"team grant changed: {team!r}")
+            key = api("POST", "/api/virtual-keys", {
+                "name": "restricted", "team_id": team["id"], "allowed_models": ["chat", "local/chat"],
+            }, ah, 201)
+            kh = {"Authorization": "Bearer " + key["key"]}
+            key_record = next(row for row in api("GET", "/api/virtual-keys", headers=ah)["keys"]
+                              if row["id"] == key["id"])
+            expect(key_record["allowed_models"] == ["chat", "local/chat"],
+                   f"key grant changed: {key_record!r}")
+
+            upstream_reply = {"usage": {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}}
+            reply_body = json.dumps(upstream_reply, separators=(",", ":")).encode()
+            first_payload = {
+                "model": "local/chat", "temperature": 0,
+                "messages": [{"role": "user", "content": "deterministic"}],
+            }
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first_call = pool.submit(http_json, port, "POST", "/v1/chat/completions", first_payload, kh)
+                with up.accept()[0] as peer:
+                    peer.settimeout(TIMEOUT)
+                    forwarded = json.loads(read_upstream_request(peer, CHAT_LINE, addr.encode()))
+                    expect(forwarded["model"] == "upstream/chat", f"wrong upstream model: {forwarded!r}")
+                    peer.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(reply_body)).encode() + b"\r\nConnection: close\r\n\r\n" + reply_body
+                    )
+                    peer.shutdown(socket.SHUT_WR)
+                first_code, first_headers, first_body = first_call.result(timeout=TIMEOUT)
+            expect(first_code == 200, f"paid alias request failed: {first_code} {first_body!r}")
+            expect(first_headers.get("x-bloodfrost-cache") == "MISS", "first request was not a cache miss")
+            expect(first_body == upstream_reply, f"upstream tokens changed: {first_body!r}")
+
+            second_code, second_headers, second_body = http_json(
+                port, "POST", "/v1/chat/completions", dict(first_payload, model="fast"), kh,
+            )
+            expect(not select.select([up], [], [], 0)[0], "different alias did not share the cache entry")
+            expect(second_code == 200 and second_headers.get("x-bloodfrost-cache") == "HIT",
+                   f"cross-alias request was not a cache hit: {second_code} {second_headers!r}")
+            expect(second_body == first_body, "cache hit changed the deterministic response")
+
+            denied_code, _, denied_body = http_json(
+                port, "POST", "/v1/chat/completions", dict(first_payload, model="other"), kh,
+            )
+            expect(not select.select([up], [], [], 0)[0], "independent route reached the upstream")
+            expect(denied_code == 403 and denied_body.get("error", {}).get("type") == "model_not_allowed",
+                   f"independent route was not denied: {denied_code} {denied_body!r}")
+
+            # A cached response still requires both grants. Revoke one at a time.
+            for path, grants in ((f"/api/virtual-keys/{key['id']}", ["chat", "local/chat"]),
+                                 (f"/api/teams/{team['id']}", ["fast"])):
+                api("PATCH", path, {"allowed_models": ["other"]}, ah)
+                blocked = api("POST", "/v1/chat/completions", dict(first_payload, model="fast"), kh, 403)
+                expect(blocked["error"]["type"] == "model_not_allowed", "alias bypassed a restricted grant")
+                api("PATCH", path, {"allowed_models": grants}, ah)
+            expect(not select.select([up], [], [], 0)[0], "blocked aliases reached the upstream")
+
+            expected_identities = sorted([
+                ("local/chat", "chat", 200), ("fast", "chat", 200), ("other", "other", 403),
+                ("fast", "chat", 403), ("fast", "chat", 403),
+            ])
+            page = get(port, ah, "logs?limit=10")
+            expect(page["total_retained"] == 5 and raw_identities(page) == expected_identities,
+                   f"raw log identities were not retained: {page!r}")
+            rows = {(row["model"], row["canonical_model"]): row for row in page["logs"] if row["status"] == 200}
+            paid = rows[("local/chat", "chat")]
+            expect((paid["prompt_tokens"], paid["completion_tokens"], paid["total_tokens"]) == (1000, 500, 1500),
+                   f"paid usage was not exact: {paid!r}")
+            expect(paid["cost_microusd"] == 2000, f"paid cost was not 2000 micro-USD: {paid!r}")
+            cached = rows[("fast", "chat")]
+            expect(cached["cache_status"] == "hit" and cached["cost_microusd"] == 0,
+                   f"cache hit was charged or mislabeled: {cached!r}")
+
+            canonical = get(port, ah, "analytics?model_view=canonical&model=chat&group_by=model")
+            expect(canonical["summary"]["requests"] == 4, f"canonical analytics did not combine aliases: {canonical!r}")
+            expect(canonical["summary"]["cost_microusd"] == 2000, f"canonical cost mismatch: {canonical!r}")
+            expect(abs(canonical["summary"]["cost_usd"] - 0.002) < 1e-9, f"canonical USD cost mismatch: {canonical!r}")
+            expect({row["model"] for row in canonical["by_model"]} == {"chat"},
+                   f"canonical analytics split model dimensions: {canonical!r}")
+
+            route_page = get(port, ah, "logs?model_view=route&model=local%2Fchat")
+            expect(route_page["total_matched"] == 4, f"route view rejected an alias: {route_page!r}")
+            expect({row["model"] for row in route_page["logs"]} == {"local/chat", "fast"},
+                   f"route view lost raw aliases: {route_page!r}")
+
+        with start_gateway(binary, args) as (port, _):
+            login_code, _, login = http_json(port, "POST", "/api/auth/login", creds)
+            expect(login_code == 200 and login.get("token"), "fresh admin login after restart failed")
+            ah = {"Authorization": "Bearer " + login["token"]}
+            persisted = get(port, ah, "logs?limit=10")
+            expect(persisted["total_retained"] == 5 and raw_identities(persisted) == expected_identities,
+                   f"logs did not persist after restart: {persisted!r}")
+            canonical = get(port, ah, "analytics?model_view=canonical&model=chat&group_by=model")
+            expect(canonical["summary"]["requests"] == 4 and canonical["summary"]["cost_microusd"] == 2000,
+                   f"canonical analytics did not persist after restart: {canonical!r}")
+
+
 def test_console_v2(binary: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="bf-v2-") as td, socket.socket() as up, socket.socket() as dead:
         up.bind(LOCALHOST)
@@ -1947,6 +2146,8 @@ TESTS = (
     ("retention", test_retention),
     ("sqlite_persistence_and_migration", test_sqlite_persistence_and_migration),
     ("sqlite_concurrency_and_shared_budgets", test_sqlite_concurrency_and_shared_budgets),
+    ("model_alias_analytics", test_model_alias_analytics),
+    ("explicit_route_aliases", test_explicit_route_aliases),
     ("console_v2", test_console_v2),
     ("health_models_and_routing", test_health_models_and_routing),
     ("streaming_framing_and_rst", test_streaming_framing_and_rst),

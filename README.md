@@ -110,6 +110,25 @@ curl -sS http://127.0.0.1:8081/v1/chat/completions \
   -d '{"model":"local/mistral","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
+### Give one model multiple names
+
+In a JSON configuration, put client compatibility names in a route’s `aliases` list. For example, both `mistral-5-nano` and `ryzen/mistral-5-nano` can use one route.
+
+```json
+{
+  "upstreams": [{"name": "ryzen", "addr": "127.0.0.1:8000"}],
+  "routes": [{
+    "model": "mistral-5-nano",
+    "aliases": ["ryzen/mistral-5-nano"],
+    "targets": [{"upstream": "ryzen", "model": "mistral-5-nano"}]
+  }]
+}
+```
+
+Discovery and model pickers list the canonical name once. All names on a route share its grants, pricing, ordered targets, and eligible cache entries within the same team and key. Logs preserve the name each caller used.
+
+When combining existing routes, compare their grants, prices and failover targets first. Granting **any** name on a route allows **all** its names. Remove the duplicate route, add its name to the retained route’s `aliases`, and run `bloodfrost --validate-config gateway.json` before restarting. Keep separate routes for independent policies or pricing. Existing `--models` mappings remain independent. If you use custom authentication or routing plugins, [check their model policies](docs/enterprise-architecture.md#43-hook-signatures--data-types) against `canonical_model` before enabling aliases.
+
 **Docs:** [Getting Started & Configuration](https://www.bloodfrost.ai/docs/) · [Console & Governance API](docs/console-v2-api.md) · [OpenAPI](docs/openapi.json) · [Enterprise Architecture](docs/enterprise-architecture.md)
 
 **Migrating from Bifrost?** Use `bloodfrost import-bifrost --dry-run` (plus [`tools/extract_bifrost.py`](tools/extract_bifrost.py) for SQLite databases; Python 3.9+, not bundled in release archives) to transfer teams, `sk-bf-*` keys (`Bearer` and `x-bf-vk`), 1-minute RPM limits, usage, and logs into a fresh state directory — see the [Bifrost Migration Guide](https://www.bloodfrost.ai/migrate/bifrost/).

@@ -15,6 +15,7 @@ import { RowMenu } from "@/components/ui/menu";
 import { toast } from "@/components/ui/toast";
 import { ApiError, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { emptyCatalog } from "@/lib/models";
 import { keyStatus } from "@/lib/metrics";
 import {
   useCreateTeamMutation,
@@ -41,7 +42,7 @@ const limits = [
 ] as const;
 
 function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () => void; onSaved: (team: Team) => void }): JSX.Element {
-  const configured = useModels().data ?? [];
+  const catalog = useModels().data ?? emptyCatalog;
   const mcp = useProviders().data?.mcp_servers ?? [];
   const createTeam = useCreateTeamMutation();
   const updateTeam = useUpdateTeamMutation();
@@ -54,9 +55,10 @@ function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () =
     default_key_rpm_limit: team?.default_key_rpm_limit ?? 0,
   }));
   const [models, setModels] = useState(team?.allowed_models ?? []);
+  const selected = catalog.grants(models);
   const [error, setError] = useState("");
   const pending = createTeam.isPending || updateTeam.isPending;
-  const options = [...configured, ...(mcp.length ? ["mcp:*", ...mcp.map((server) => `mcp:${server.name}`)] : [])];
+  const options = [...catalog.names, ...(mcp.length ? ["mcp:*", ...mcp.map((server) => `mcp:${server.name}`)] : [])];
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -81,9 +83,9 @@ function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () =
       <div className="space-y-1">
         <div className="flex items-baseline justify-between">
           <span className="text-table font-medium">Allowed models</span>
-          <span className="text-meta text-muted">{models.length} selected</span>
+          <span className="text-meta text-muted">{selected.length} selected</span>
         </div>
-        <ModelPicker label="Allowed models" options={options} selected={models} onChange={setModels} allowCustom />
+        <ModelPicker label="Allowed models" catalog={catalog} options={options} selected={selected} onChange={setModels} allowCustom />
         <p className="text-meta text-muted">
           {models.length ? "Keys in this team can never call anything outside this list." : "With nothing selected, keys in this team cannot call any model."}
         </p>
@@ -173,6 +175,7 @@ export function TeamsPage(): JSX.Element {
   const search = route.useSearch();
   const navigate = useNavigate();
   const teamsQuery = useTeams();
+  const catalog = useModels().data ?? emptyCatalog;
   const keys = useKeys().data ?? [];
   const users = useUsers(admin).data ?? [];
   const saveMember = useSaveMemberMutation();
@@ -206,7 +209,10 @@ export function TeamsPage(): JSX.Element {
     seesMembers(team) ? plural(team.members.length, "member") : <span className="text-muted">Member</span>;
 
   const words = (search.q ?? "").trim().toLowerCase();
-  const rows = teams.filter((team) => `${team.name} ${team.allowed_models.join(" ")}`.toLowerCase().includes(words));
+  const rows = teams.filter((team) => {
+    const models = catalog.grants(team.allowed_models).flatMap((name) => [name, ...(catalog.aliases.get(name) ?? [])]);
+    return `${team.name} ${models.join(" ")}`.toLowerCase().includes(words);
+  });
 
   const setRole = async (team: Team, member: TeamMember) => {
     const role = member.role === "admin" ? "member" : "admin";
@@ -304,15 +310,17 @@ export function TeamsPage(): JSX.Element {
             id: "models",
             header: "Allowed models",
             className: "hidden @3xl:table-cell w-1/4",
-            cell: (team) =>
-              team.allowed_models.length ? (
-                <span title={team.allowed_models.join(", ")}>
-                  <Mono>{team.allowed_models.slice(0, 2).join(", ")}</Mono>
-                  {team.allowed_models.length > 2 ? <span className="text-muted"> +{team.allowed_models.length - 2}</span> : null}
+            cell: (team) => {
+              const models = catalog.grants(team.allowed_models);
+              return models.length ? (
+                <span title={models.join(", ")}>
+                  <Mono>{models.slice(0, 2).join(", ")}</Mono>
+                  {models.length > 2 ? <span className="text-muted"> +{models.length - 2}</span> : null}
                 </span>
               ) : (
                 <span className="text-warning">None, all calls blocked</span>
-              ),
+              );
+            },
           },
           { id: "keys", header: admin ? "Active keys" : "Visible keys", numeric: true, className: "w-28", sort: (team) => usage(team).active, cell: (team) => formatNumber(usage(team).active) },
           { id: "requests", header: "Requests", numeric: true, className: "hidden @4xl:table-cell w-24", sort: (team) => usage(team).requests, cell: (team) => formatCompact(usage(team).requests) },
@@ -353,7 +361,7 @@ export function TeamsPage(): JSX.Element {
               <h3 className="mb-1.5 text-table font-semibold">Allowed models</h3>
               {open.allowed_models.length ? (
                 <ul className="flex flex-wrap gap-1.5">
-                  {open.allowed_models.map((model) => (
+                  {catalog.grants(open.allowed_models).map((model) => (
                     <li key={model} className="rounded border border-border bg-canvas px-1.5 py-0.5"><Mono>{model}</Mono></li>
                   ))}
                 </ul>

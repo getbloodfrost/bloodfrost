@@ -105,6 +105,7 @@ pub struct RequestLog {
     pub endpoint: str = "",
     pub upstream: str = "",
     pub upstream_model: str = "",
+    pub canonical_model: str = "",
     pub provider: str = "",
     pub latency_ms: u64 = 0,
     pub stream: bool = false,

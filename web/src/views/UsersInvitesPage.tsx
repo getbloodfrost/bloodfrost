@@ -13,10 +13,12 @@ import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { api, ApiError, errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { emptyCatalog } from "@/lib/models";
 import {
   useCreateInvitationMutation,
   useCreateUserMutation,
   useInvitations,
+  useModels,
   useRevokeInvitationMutation,
   useSetUserStatusMutation,
   useSetUserRoleMutation,
@@ -102,6 +104,7 @@ function AddUserForm({ onClose }: { onClose: () => void }): JSX.Element {
 
 function InviteForm({ onClose, onCreated }: { onClose: () => void; onCreated: (invitation: CreatedInvitation) => void }): JSX.Element {
   const teams = useTeams().data ?? [];
+  const catalog = useModels().data ?? emptyCatalog;
   const createInvitation = useCreateInvitationMutation();
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<UserRole>("member");
@@ -131,7 +134,7 @@ function InviteForm({ onClose, onCreated }: { onClose: () => void; onCreated: (i
         {(field) => (
           <MultiCombobox
             id={field.id}
-            options={teams.map((team) => ({ value: String(team.id), label: team.name, meta: plural(team.allowed_models.length, "allowed model") }))}
+            options={teams.map((team) => ({ value: String(team.id), label: team.name, meta: plural(catalog.grants(team.allowed_models).length, "allowed model") }))}
             values={teamIds}
             onChange={setTeamIds}
             placeholder="Select teams"

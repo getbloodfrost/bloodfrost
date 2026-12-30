@@ -1,10 +1,12 @@
 import { useState, type JSX } from "react";
 import { Check, Plus } from "lucide-react";
 import { SearchInput } from "@/components/ui/input";
+import type { ModelCatalog } from "@/lib/models";
 import { cn } from "@/lib/utils";
 
 export function ModelPicker({
   label,
+  catalog,
   options,
   selected,
   onChange,
@@ -13,6 +15,7 @@ export function ModelPicker({
   configured,
 }: {
   label: string;
+  catalog: ModelCatalog;
   options: string[];
   selected: string[];
   onChange: (models: string[]) => void;
@@ -25,8 +28,12 @@ export function ModelPicker({
   const [filter, setFilter] = useState("");
   const all = Array.from(new Set([...options, ...selected]));
   const query = filter.trim();
-  const visible = all.filter((model) => model.toLowerCase().includes(query.toLowerCase()));
-  const canAdd = allowCustom && query !== "" && !all.includes(query);
+  const words = query.toLowerCase();
+  const visible = all.filter((model) =>
+    model.toLowerCase().includes(words) || catalog.aliases.get(model)?.some((name) => name.toLowerCase().includes(words)),
+  );
+  const exact = catalog.canonical(query);
+  const canAdd = allowCustom && query !== "" && !all.includes(exact);
 
   const toggle = (model: string) =>
     onChange(selected.includes(model) ? selected.filter((item) => item !== model) : [...selected, model]);
@@ -48,6 +55,7 @@ export function ModelPicker({
             if (event.key !== "Enter") return;
             event.preventDefault();
             if (canAdd) add();
+            else if (all.includes(exact)) toggle(exact);
             else if (visible.length === 1) toggle(visible[0]);
           }}
         />
@@ -55,6 +63,7 @@ export function ModelPicker({
       <div className="max-h-44 overflow-y-auto p-1">
         {visible.map((model) => {
           const on = selected.includes(model);
+          const aliases = catalog.aliases.get(model);
           const notConfigured = configured
             ? options.includes(model) && !configured.includes(model)
             : !options.includes(model);
@@ -76,7 +85,10 @@ export function ModelPicker({
               >
                 {on ? <Check className="size-3" strokeWidth={3} /> : null}
               </span>
-              <span className="min-w-0 break-all">{model}</span>
+              <span className="min-w-0 break-all">
+                {model}
+                {aliases?.length ? <span className="block text-meta text-muted">{aliases.length === 1 ? "Alias" : "Aliases"} · {aliases.join(", ")}</span> : null}
+              </span>
               {notConfigured ? <span className="ml-auto shrink-0 font-sans text-meta text-warning">not configured</span> : null}
             </label>
           );

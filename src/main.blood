@@ -556,7 +556,7 @@ priv fn forward_admitted(
     let status = if result.status > 0 { result.status } else if !result.forwarded { 499u64 } else { 502u64 }
     let entry = RequestLog {
         id: 0, key_id: request.key_id, team_id: request.team_id,
-        model: request.model.clone(), endpoint: endpoint.clone(), status: status,
+        model: request.model.clone(), canonical_model: request.canonical_model.clone(), endpoint: endpoint.clone(), status: status,
         stream: request_wants_stream(request.body), latency_ms: elapsed,
         attempts: result.attempts, failovers: result.failovers,
         upstream: result.upstream.clone(), upstream_model: result.upstream_model.clone(), provider: result.provider.clone(),
@@ -573,7 +573,7 @@ priv fn forward_admitted(
     }
     let ev = MetricEvent {
         team: metric_team_name(store, entry.team_id),
-        model: entry.model.clone(),
+        model: entry.canonical_model.clone(),
         provider: entry.provider.clone(),
         outcome: normalized_log_outcome(entry),
         prompt_tokens: entry.prompt_tokens,
@@ -624,34 +624,34 @@ priv fn plugin_route_target(cfg: FileGatewayConfig, upstream: str, model: str) -
     }
 }
 
-priv fn plugin_team_model_allowed(state: GatewayState, team_id: u64, model: str) -> bool {
+priv fn plugin_team_model_allowed(state: GatewayState, team_id: u64, model: str, aliases: Vec<str>) -> bool {
     for i in 0..state.teams.len() {
         if state.teams[i].id == team_id {
-            return team_allows_model(state.teams[i].allowed_models.clone(), model)
+            return grants_route(state.teams[i].allowed_models, model, aliases)
         }
     }
     false
 }
 
 // Read the policy as fresh as key admission does, and refuse when it cannot be read.
-priv fn plugin_team_allowed(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, team_id: u64, model: str) -> bool
+priv fn plugin_team_allowed(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, team_id: u64, model: str, aliases: Vec<str>) -> bool
     needs { Storage, std.sys.Fs, std.sys.Clock } {
     if Storage.is_sql() {
         if shared_directory(store) {
             let state = storage_load_state(dir) ?? return false
-            return plugin_team_model_allowed(state, team_id, model)
+            return plugin_team_model_allowed(state, team_id, model, aliases)
         }
         return std.sync.Shared.with_mutex(store, { mut hot =>
-            plugin_team_model_allowed(hot.state, team_id, model)
+            plugin_team_model_allowed(hot.state, team_id, model, aliases)
         })
     }
     if shared_directory(store) {
         let state = load_state(dir) ?? return false
-        return plugin_team_model_allowed(state, team_id, model)
+        return plugin_team_model_allowed(state, team_id, model, aliases)
     }
     std.sync.Shared.with_mutex(store, { mut hot =>
         refresh_store(dir, mut hot) ?? return false
-        plugin_team_model_allowed(hot.state, team_id, model)
+        plugin_team_model_allowed(hot.state, team_id, model, aliases)
     })
 }
 
@@ -678,7 +678,7 @@ priv fn handle_v1_with_plugins(
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
 ) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
-    let targets = configured_targets(cfg, req.model)
+    let targets = configured_targets(cfg, admission.model)
     if targets.is_empty() {
         reply(client, "404 Not Found")?
         return
@@ -702,9 +702,9 @@ priv fn handle_v1_with_plugins(
             principal_role = principal.role.clone()
             team_id = principal.team_id
             if team_id > 0 {
-                if !plugin_team_allowed(store, cfg.state_dir, team_id, req.model) {
+                if !plugin_team_allowed(store, cfg.state_dir, team_id, admission.model, admission.aliases) {
                     hot_complete(store, cfg.state_dir, RequestLog {
-                        id: 0, key_id: 0, team_id: team_id, model: req.model.clone(), endpoint: admission.endpoint.clone(),
+                        id: 0, key_id: 0, team_id: team_id, model: req.model.clone(), canonical_model: admission.model.clone(), endpoint: admission.endpoint.clone(),
                         status: 403, stream: admission.stream, outcome: "forbidden", error_code: "model_not_allowed",
                     }, .None)
                     send_client_deadline(client, json_error("403 Forbidden", "model_not_allowed", "model not allowed"))?
@@ -716,7 +716,7 @@ priv fn handle_v1_with_plugins(
             let access = hot_admit(store, cfg.state_dir, req.header_block, admission)
             if access.status != 200 {
                 if access.status == 429 { metrics_inc_rate_limited(metrics) }
-                record_admission_metric(metrics, metric_team_name(store, access.team_id), req.model, access.status)
+                record_admission_metric(metrics, metric_team_name(store, access.team_id), admission.model, access.status)
                 send_client_deadline(client, admission_error(access))?
                 return
             }
@@ -730,7 +730,7 @@ priv fn handle_v1_with_plugins(
     let routed = PluginHost.before_route(RouteContext {
         method: req.method.clone(),
         path: req.path.clone(),
-        requested_model: req.model.clone(),
+        requested_model: req.model.clone(), canonical_model: admission.model.clone(),
         upstream: primary_upstream.clone(),
         upstream_model: primary_model.clone(),
         principal_subject: principal_subject.clone(),
@@ -781,9 +781,9 @@ priv fn handle_v1_with_plugins(
         return
     }
     let outcome = forward_admitted(client, store, cfg.state_dir, effective_targets, CacheForwardRequest {
-        path: req.path.clone(), model: req.model.clone(), header_block: req.header_block.clone(),
+        path: req.path.clone(), model: req.model.clone(), canonical_model: admission.model.clone(), header_block: req.header_block.clone(),
         body: fwd.body, team_id: team_id, key_id: key_id, bypass: true,
-    }, admission.endpoint, cache, metrics, route_pricing(cfg.file_config, req.model))
+    }, admission.endpoint, cache, metrics, route_pricing(cfg.file_config, admission.model))
     let _ = PluginHost.after_response(ResponseContext {
         path: req.path.clone(),
         upstream: routed.upstream.clone(),
@@ -956,19 +956,22 @@ priv fn handle_client_stateful(
             (0u64, body)
         }
         let model = model_name(payload) ?? ""
+        let identity = model_identity(cfg.file_config, model)
         let estimate = estimate_request_tokens(path, payload)
         let admission = AdmissionRequest {
-            endpoint: path.clone(), model: model.clone(), stream: request_wants_stream(payload), playground_key: key,
+            endpoint: path.clone(), model: identity.canonical.clone(), requested_model: model.clone(), aliases: identity.aliases,
+            stream: request_wants_stream(payload), playground_key: key,
             tokens: estimate.reserved, required_tokens: estimate.required,
         }
         let upstream_path = if playground { "/v1/chat/completions" } else { path }
         if PluginHost.is_active() {
             handle_v1_with_plugins(store, client, cfg, HookRequest {
                 method: method, path: upstream_path, header_block: header, body: payload, model: model,
+                canonical_model: admission.model.clone(),
             }, admission, cache, metrics)?
             return
         }
-        let targets = configured_targets(cfg, model)
+        let targets = configured_targets(cfg, identity.canonical)
         if targets.is_empty() {
             send_client_deadline(client, json_error("404 Not Found", "model_not_found", "unknown model"))?
             return
@@ -977,14 +980,14 @@ priv fn handle_client_stateful(
         let access = hot_admit(store, cfg.state_dir, header, admission)
         if access.status != 200 {
             if access.status == 429 { metrics_inc_rate_limited(metrics) }
-            record_admission_metric(metrics, metric_team_name(store, access.team_id), model, access.status)
+            record_admission_metric(metrics, metric_team_name(store, access.team_id), identity.canonical, access.status)
             send_client_deadline(client, admission_error(access))?
             return
         }
         defer hot_release(store, access.key_id, access.reserved)
-        let pricing = route_pricing(cfg.file_config, model)
+        let pricing = route_pricing(cfg.file_config, identity.canonical)
         let _ = forward_admitted(client, store, cfg.state_dir, targets, CacheForwardRequest {
-            path: upstream_path, model: model, header_block: header, body: payload,
+            path: upstream_path, model: model, canonical_model: identity.canonical, header_block: header, body: payload,
             team_id: access.team_id, key_id: access.key_id,
         }, admission.endpoint, cache, metrics, pricing)
         return
@@ -997,6 +1000,7 @@ priv fn handle_client_stateful(
         }
         let managed = hot_management(store, history, cfg.state_dir, ManagementRequest {
             max_logs: cfg.max_logs,
+            model_aliases: if path.starts_with("/api/governance/") { cfg.model_aliases.clone() } else { [] },
             request_line: request_line.clone(),
             header_block: header.clone(),
             body: body.clone(),
@@ -1062,29 +1066,31 @@ priv fn handle_client(
         return
     }
     let model = model_name(body) ?? ""
+    let identity = model_identity(cfg.file_config, model)
     let aliases = configured_model_aliases(cfg)
-    if !accepts(request_line, model, aliases) {
+    if !accepts(request_line, identity.canonical, aliases) {
         reply(client, "404 Not Found")?
         return
     }
-    let .Some(path) = accepts_path(request_line, model, aliases) else {
+    let .Some(path) = accepts_path(request_line, identity.canonical, aliases) else {
         reply(client, "404 Not Found")?
         return
     }
-    let targets = configured_targets(cfg, model)
+    let targets = configured_targets(cfg, identity.canonical)
     if targets.is_empty() {
         reply(client, "404 Not Found")?
         return
     }
     metrics_inc_requests(metrics)
-    let pricing = route_pricing(cfg.file_config, model)
+    let pricing = route_pricing(cfg.file_config, identity.canonical)
     let timer = std.time.Timer.start()
     let outcome = forward_with_cache(
         client,
         targets,
         CacheForwardRequest {
             path: path,
-            model: model.clone(),
+            model: model,
+            canonical_model: identity.canonical.clone(),
             header_block: header,
             body: body,
         },
@@ -1105,7 +1111,7 @@ priv fn handle_client(
     }
     metrics_record_event(metrics, MetricEvent {
         team: "",
-        model: model.clone(),
+        model: identity.canonical,
         provider: outcome.provider.clone(),
         outcome: if !outcome.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
         prompt_tokens: prompt_tokens,
@@ -1322,12 +1328,20 @@ test "streaming playground requests ask for usage" {
 
 layer RejectForwardPlugin: PluginHost {
     fn is_active() -> bool { true }
-    fn before_auth(_req: HookRequest) -> AuthDecision { .Pass }
+    fn before_auth(req: HookRequest) -> AuthDecision {
+        if req.path == "/v1/messages" {
+            assert req.model == "quick" && req.canonical_model == "chat"
+        }
+        .Pass
+    }
     fn before_route(ctx: RouteContext) -> RouteResult {
+        if ctx.path == "/v1/messages" {
+            assert ctx.requested_model == "quick" && ctx.upstream_model == "backend"
+        }
         let denied = HookRejection { status: "403 Forbidden", code: "policy_denied", message: "denied" }
         RouteResult {
             upstream: ctx.upstream.clone(), upstream_model: ctx.upstream_model.clone(),
-            rejected: if ctx.path == "/v1/embeddings" { .Some(denied) } else { .None },
+            rejected: if ctx.path == "/v1/embeddings" || (ctx.path == "/v1/messages" && ctx.canonical_model == "chat") { .Some(denied) } else { .None },
         }
     }
     fn before_forward(ctx: ForwardContext) -> ForwardResult {
@@ -1376,6 +1390,28 @@ test "plugin rejections after admission release reserved budget" {
                 assert std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.is_empty() })
             }
             assert std.sync.Shared.with_mutex(store, { mut hot => hot.state.keys[0].requests }) == 2
+
+            // Drive the HTTP entry point so alias resolution and both plugin hooks run together.
+            let window = std.sync.Shared.new_mutex(LoginWindow {})
+            defer std.sync.Shared.release_mutex(move window)
+            let history = std.sync.Shared.new_mutex(History {})
+            defer std.sync.Shared.release_mutex(move history)
+            cfg.config_path = "gateway.json"
+            cfg.file_config.upstreams = [UpstreamDef { name: "local", addr: "127.0.0.1:1" }]
+            cfg.file_config.routes = [ModelRoute {
+                model: "chat", aliases: ["quick"], targets: [RouteTarget { upstream: "local", model: "backend" }],
+            }]
+            let caller = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move caller)
+            let body = r#"{"model":"quick","messages":[],"max_tokens":1}"#
+            send_client_deadline(caller, "POST /v1/messages HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer test-token\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+            let client = std.sys.Net.accept(listener)?
+            handle_client_stateful(move client, cfg, cache, metrics, window, store, history)?
+            let reply = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(caller, mut reply, 4096)?
+            let text = std.text.from_utf8_slice(reply.view_of())?
+            assert text.starts_with("HTTP/1.1 403") && text.contains("policy_denied")
+            assert std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.is_empty() && hot.state.keys[0].requests == 3 })
         })?
     }
 }
@@ -1501,9 +1537,10 @@ test "plugin authentication enforces team model allowlists" {
         teams: [Team { id: 7, name: "team", allowed_models: ["chat"], members: [] }],
         keys: [], audit_logs: [],
     }
-    assert plugin_team_model_allowed(state, 7, "chat")
-    assert !plugin_team_model_allowed(state, 7, "other")
-    assert !plugin_team_model_allowed(state, 8, "chat")
+    assert plugin_team_model_allowed(state, 7, "chat", [])
+    assert plugin_team_model_allowed(state, 7, "canonical", ["chat"])
+    assert !plugin_team_model_allowed(state, 7, "other", [])
+    assert !plugin_team_model_allowed(state, 8, "chat", [])
 }
 
 test "plugin team forwarding records logs without key usage" {

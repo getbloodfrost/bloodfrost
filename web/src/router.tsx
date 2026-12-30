@@ -121,6 +121,7 @@ const logsRoute = createRoute({
     outcome: oneOf(s.outcome, OUTCOMES),
     status: oneOf(s.status, STATUS_CLASSES),
     model: text(s.model),
+    model_view: text(s.model) ? oneOf(s.model_view, ["canonical", "route"] as const) : undefined,
     key_id: id(s.key_id),
     team_id: id(s.team_id),
     window: oneOf(s.window, WINDOWS),

@@ -1,6 +1,39 @@
 namespace mini_proxy
 
+@derive(std.Json)
+pub struct ModelAlias {
+    pub alias: str,
+    pub model: str,
+    pub inferred: bool = false,
+}
+
+// A namespace alone is not evidence of equivalence. Compare the entire
+// ordered failover chain, and keep independently named public routes distinct.
+priv fn analytics_aliases(routes: Vec<ModelRoute>) -> Vec<ModelAlias> {
+    let aliases: Vec<ModelAlias> = []
+    for route in routes {
+        if !route.aliases.is_empty() {
+            for alias in route.aliases {
+                aliases.push(ModelAlias { alias: alias.clone(), model: route.model.clone() })
+            }
+            continue
+        }
+        let .Ok(parts) = try route.model.split_once("/") else { continue }
+        if parts.before.is_empty() || parts.after.contains("/") { continue }
+        for base in routes {
+            if base.model != parts.after { continue }
+            if base.aliases.is_empty() && route.targets == base.targets {
+                aliases.push(ModelAlias { alias: route.model.clone(), model: base.model.clone(), inferred: true })
+            }
+            break
+        }
+    }
+    aliases
+}
+
 priv struct LogQuery {
+    model_view: str = "requested",
+    model_aliases: Vec<ModelAlias> = [],
     max_logs: u64 = LOG_RETENTION,
     limit: u64 = 50,
     before_id: u64 = 0,
@@ -67,6 +100,10 @@ priv fn log_query(query: str) -> Option<LogQuery> {
         let .Some(key) = percent_decode(fields.before) else { return .None }
         let .Some(value) = percent_decode(fields.after.replace("+", " ")) else { return .None }
         if key == "model" { q.model = value.clone() }
+        else if key == "model_view" {
+            if value != "canonical" && value != "requested" && value != "route" { return .None }
+            q.model_view = value.clone()
+        }
         else if key == "outcome" { q.outcome = value.clone() }
         else if key == "action" { q.action = value.clone() }
         else if key == "search" { q.search = std.text.ascii_lower_str(value) }
@@ -314,6 +351,7 @@ priv struct TimeSeries {
     partial: bool,
     summary: Summary = Summary {},
     by_model: Vec<ModelStats> = [],
+    model_aliases: Vec<ModelAlias> = [],
     buckets: Vec<TimeBucket> = [],
     group_by: str = "team",
     by_team: Vec<DimensionStats> = [],
@@ -815,6 +853,8 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
     let summary = AnalyticsAccumulator {}
     let bucket_accs: Vec<AnalyticsAccumulator> = []
     for _ in 0..count { bucket_accs.push(AnalyticsAccumulator {}) }
+    let names = Map.new<str, str>()
+    for pair in q.model_aliases { names.insert(pair.alias.clone(), pair.model.clone()) }
     let models: Vec<DimensionAccumulator> = []
     let teams: Vec<DimensionAccumulator> = []
     let keys: Vec<DimensionAccumulator> = []
@@ -872,6 +912,7 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
         let bucket = (row.timestamp - start) / step
         if bucket >= count { continue }
         let record = analytics_from_log(log)
+        if names.lookup(log.model) is .Some(name) { record.model = name.clone() }
         add_record(mut summary, record, false)
         add_record(mut bucket_accs[bucket], record, false)
         add_dimension_record(mut models, state, actor, record, "model", false)
@@ -901,6 +942,7 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
             let bucket = (entry.hour_ts - start) / step
             if bucket >= count { continue }
             let record = analytics_from_rollup(entry)
+            if names.lookup(entry.model) is .Some(name) { record.model = name.clone() }
             add_record(mut summary, record, true)
             add_record(mut bucket_accs[bucket], record, true)
             add_dimension_record(mut models, state, actor, record, "model", true)
@@ -927,6 +969,7 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
         retention_limit: limit,
         partial: effective_coverage == 0 || effective_coverage > start || raw_partial_truncation,
         group_by: q.group_by.clone(),
+        model_aliases: q.model_aliases.clone(),
     }
     series.summary = summary_from_acc(summary)
     series.summary.active_teams = teams.len()
@@ -1030,7 +1073,33 @@ priv fn render_page(state: GatewayState, move rows: Vec<LogRow>, q: LogQuery, re
     json_response("200 OK", body)
 }
 
+// Expand before SQL pagination or window limits. File logs and rollups use
+// the same filter. A single model and a list still intersect when both are set.
+priv fn governance_query(route: GovernancePath) -> Option<LogQuery> {
+    let .Some(q) = log_query(route.query) else { return .None }
+    if q.model_view == "requested" { return .Some(q) }
+    for pair in route.model_aliases {
+        if q.model_view == "canonical" || !pair.inferred { q.model_aliases.push(pair.clone()) }
+    }
+    if q.model_aliases.is_empty() { return .Some(q) }
+    if q.model.is_empty() && q.models.is_empty() { return .Some(q) }
+    for pair in q.model_aliases {
+        if q.model == pair.alias { q.model = pair.model.clone() }
+        if q.models.contains(pair.alias) && !q.models.contains(pair.model) { q.models.push(pair.model.clone()) }
+    }
+    if !q.model.is_empty() {
+        if !q.models.is_empty() && !q.models.contains(q.model) { return .Some(q) }
+        q.models = [q.model.clone()]
+        q.model = ""
+    }
+    for pair in q.model_aliases {
+        if q.models.contains(pair.model) && !q.models.contains(pair.alias) { q.models.push(pair.alias.clone()) }
+    }
+    .Some(q)
+}
+
 priv struct GovernancePath {
+    model_aliases: Vec<ModelAlias> = [],
     max_logs: u64 = LOG_RETENTION,
     path: str,
     query: str,
@@ -1068,7 +1137,7 @@ priv fn render_governance_sql(state: GatewayState, header: str, route: Governanc
     let .Some(actor) = principal(state, session_credential(header)) else { return unauthorized() }
     let audit = route.path == "/api/governance/audit-logs"
     if audit && !is_admin(actor.role) { return forbidden() }
-    let .Some(q) = log_query(route.query) else { return json_error("400 Bad Request", "invalid_query", "invalid log query") }
+    let .Some(q) = governance_query(route) else { return json_error("400 Bad Request", "invalid_query", "invalid log query") }
     if audit {
         let rows: Vec<LogRow> = []
         for i in 0..state.audit_logs.len() {
@@ -1156,7 +1225,7 @@ priv fn render_governance_with_rollups(state: GatewayState, header: str, route: 
     let .Some(actor) = principal(state, session_credential(header)) else { return unauthorized() }
     let audit = route.path == "/api/governance/audit-logs"
     if audit && !is_admin(actor.role) { return forbidden() }
-    let .Some(q) = log_query(route.query) else { return json_error("400 Bad Request", "invalid_query", "invalid log query") }
+    let .Some(q) = governance_query(route) else { return json_error("400 Bad Request", "invalid_query", "invalid log query") }
     let rows: Vec<LogRow> = []
     if audit {
         for i in 0..state.audit_logs.len() {
@@ -1392,6 +1461,68 @@ test "governance analytics enforces team and owner privacy" {
     assert member.by_key[0].id == 6 && member.by_key[1].id == 5
     assert member.by_user[0].id == 3 && member.by_user[0].label == "bob@example.test"
     assert !member_response.contains("alice@example.test")
+}
+
+test "route filters expand explicit aliases only and preserve intersections" {
+    let target = RouteTarget { upstream: "local", model: "model" }
+    let aliases = analytics_aliases([
+        ModelRoute { model: "chat", aliases: ["quick", "old/name"], targets: [target.clone()] },
+        ModelRoute { model: "local/chat", targets: [target.clone()] },
+        ModelRoute { model: "code", targets: [target.clone()] },
+        ModelRoute { model: "local/code", targets: [target] },
+    ])
+    assert aliases.len() == 3
+    let route = GovernancePath {
+        path: "/api/governance/logs", model_aliases: aliases,
+        query: "model_view=route&model=quick&models=old%2Fname,code",
+    }
+    let q = governance_query(route) ?? LogQuery {}
+    assert q.model_aliases.len() == 2 && q.model.is_empty()
+    assert q.models.len() == 3 && q.models.contains("quick") && q.models.contains("old/name") && q.models.contains("chat")
+    route.query = "model_view=route&model=code"
+    let code = governance_query(route) ?? LogQuery {}
+    assert code.models == ["code"]
+    route.query = "model_view=canonical&model=code"
+    let merged = governance_query(route) ?? LogQuery {}
+    assert merged.models == ["code", "local/code"]
+    route.query = "model_view=canonical&model=chat&models=code"
+    let disjoint = governance_query(route) ?? LogQuery {}
+    for log in governance_test_logs() { assert !matches_log(governance_test_state(), disjoint, log) }
+    assert log_query("model_view=invalid").is_none()
+}
+
+test "canonical models require matching routes and combine raw usage with historical aliases" {
+    let a = RouteTarget { upstream: "a", model: "chat" }
+    let b = RouteTarget { upstream: "b", model: "chat" }
+    let aliases = analytics_aliases([
+        ModelRoute { model: "local/chat", targets: [a.clone(), b.clone()] },
+        ModelRoute { model: "chat", targets: [a.clone(), b.clone()] },
+        ModelRoute { model: "remote/chat", targets: [b.clone(), a.clone()] },
+        ModelRoute { model: "single/chat", targets: [a.clone()] },
+        ModelRoute { model: "code", targets: [a, b] },
+    ])
+    assert aliases.len() == 1 && aliases[0].alias == "local/chat" && aliases[0].model == "chat"
+    let q = governance_query(GovernancePath {
+        path: "/api/governance/timeseries", model_aliases: aliases,
+        query: "window=7d&model_view=canonical&model=chat&group_by=model",
+    }) ?? LogQuery {}
+    let logs: Vec<RequestLog> = [RequestLog {
+        id: 1, team_id: 1, key_id: 4, model: "chat", status: 200, timestamp: 500400,
+        prompt_tokens: 2, completion_tokens: 3, total_tokens: 5, cost_microusd: 50,
+    }]
+    let rollups = RollupStore { entries: [RollupEntry {
+        hour_ts: 396000, team_id: 1, key_id: 4, model: "local/chat",
+        requests: 2, errors: 1, prompt_tokens: 20, completion_tokens: 10, total_tokens: 30, cost_microusd: 300,
+    }] }
+    let series = governance_test_series(timeseries_with_rollups(
+        governance_test_state(), governance_test_actor(1, "admin"), logs, governance_test_rows(logs),
+        rollups, q, 500400, 1000000, LOG_RETENTION,
+    ))
+    assert series.summary.rollup_backed && series.summary.active_models == 1
+    assert series.by_model.len() == 1 && series.by_model[0].model == "chat"
+    assert series.by_model[0].prompt_tokens == 22 && series.by_model[0].completion_tokens == 13
+    assert series.grouped_series.len() == 1 && series.grouped_series[0].key == "chat"
+    assert series.grouped_series[0].cost_microusd == 350 && series.grouped_series[0].requests == 3
 }
 
 test "governance analytics merges older rollups without double counting" {

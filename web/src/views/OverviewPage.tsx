@@ -162,7 +162,7 @@ export function OverviewPage(): JSX.Element {
   const admin = isGlobalAdmin();
   const navigate = useNavigate();
   const window: WindowId = route.useSearch().window ?? "24h";
-  const seriesQuery = useTimeseries({ window, group_by: "outcome", top: 12 });
+  const seriesQuery = useTimeseries({ window, group_by: "outcome", top: 12, model_view: "canonical" });
   const logsQuery = useRecentLogs({ limit: 8 });
   const keysQuery = useKeys({ live: true });
   const [createOpen, setCreateOpen] = useState(false);

@@ -124,6 +124,8 @@ All hook fields on `Plugin` are optional Blood function pointers (`Option<fn(Inp
 | `on_audit` | `Option<fn(AuditContext) -> AuditAction>` | Observe committed audit entries and return `.Observe` or `.Export { sink, payload }` for SIEM export, signed webhooks, or compliance pipelines. Runs after the change is durable and before the caller gets its response. Gateways sharing a state directory each deliver every entry, so remove duplicates by `id`. |
 | `custom_routes` | `Option<fn(CustomRouteRequest) -> Option<CustomRouteResponse>>` | Serve plugin-owned HTTP endpoints (OIDC callbacks, SCIM `/scim/v2/*`, `/api/enterprise/*`). Returns `.Some(CustomRouteResponse)` or `.None` to fall through. |
 
+For route-wide policy, compare `HookRequest.canonical_model` in `before_auth` and `RouteContext.canonical_model` in `before_route`. The gateway resolves these fields from the configured public route before invoking either hook. `HookRequest.model` and `RouteContext.requested_model` preserve the spelling the client sent. Use them for auditing or intentionally alias-specific behavior. Upstream overrides leave both identities unchanged. Update existing plugins that compare raw names before enabling aliases on a protected route.
+
 ### 4.4 Effectful Service Layer (`PluginHost`)
 
 Because Blood tracks all host I/O explicitly through `needs { ... }`, `src/plugin.blood` also exports an effect-polymorphic `pub service PluginHost default PluginHost.Noop` covering the exact same six lifecycle operations (`before_auth`, `before_route`, `before_forward`, `after_response`, `on_audit`, `custom_routes`).

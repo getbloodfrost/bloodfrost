@@ -30,6 +30,7 @@ pub struct GatewayConfig {
     pub update_check_url: str = "",
     pub runtime_kind: str = "binary",
     pub file_config: FileGatewayConfig,
+    pub model_aliases: Vec<ModelAlias> = [],
     // Optional. When set, first-run setup needs a matching X-Bootstrap-Token.
     pub bootstrap_token: str = "",
 }
@@ -75,7 +76,7 @@ Options:
   --allow-signup             Enable self-serve sign-up
   --metrics-labeled          Expose per-team/model/provider labels on unauthenticated /metrics
   --check-updates            Opt in to daily release update checks (off by default)
-  --config FILE              Load gateway JSON configuration
+  --config FILE              Load gateway JSON configuration (routes support aliases)
   --validate-config FILE     Validate JSON configuration without starting the server
 
 Environment:
@@ -94,7 +95,7 @@ Config JSON:
   storage: {"driver":"sqlite|postgres|file","path":"","dsn_env":"BLOODFROST_DATABASE_URL","log_retention_days":365,"rollup_retention_days":365,"pool_max_size":16,"sqlite_readers":4}
 
   upstreams: [{"name":"name","addr":"host:port"}]
-  routes: [{"model":"public","targets":[{"upstream":"name","model":"org/model"}]}]
+  routes: [{"model":"public","aliases":["legacy"],"targets":[{"upstream":"name","model":"org/model"}]}]
   mcp_servers: [{"name":"name","addr":"host:port","prefix":"","path":"/mcp","allowed_teams":[]}]
 
 Legacy form: bloodfrost <port> <models>
@@ -315,6 +316,11 @@ pub fn parse_cli_action(args: Vec<str>) -> Option<CliAction> {
     .None
 }
 
+priv fn valid_alias_name(name: str) -> bool {
+    !name.is_empty() && name == name.trim() && !name.contains(",") && !name.contains("\0")
+        && !name.contains("\r") && !name.contains("\n") && !name.starts_with("mcp:")
+}
+
 pub fn validate_file_config(file: FileGatewayConfig) -> bool {
     if !valid_endpoint(file.listen, true) { return false }
     for i in 0..file.upstreams.len() {
@@ -325,12 +331,15 @@ pub fn validate_file_config(file: FileGatewayConfig) -> bool {
         if !valid_provider_kind(file.upstreams[i].provider) { return false }
         if resolve_upstream_endpoint(file.upstreams[i]).is_none() { return false }
     }
-    for i in 0..file.routes.len() {
-        let route = file.routes[i]
-        if route.model.trim().is_empty() || route.targets.is_empty() { return false }
+    let names = Set.new<str>()
+    for route in file.routes {
+        if route.model.trim().is_empty() || route.targets.is_empty() || names.contains(route.model) { return false }
+        let _ = names.insert(route.model.clone())
         if !valid_price_per_1m(route.input_cost_per_1m_usd) || !valid_price_per_1m(route.output_cost_per_1m_usd) { return false }
-        for j in 0..i {
-            if file.routes[j].model == route.model { return false }
+        if !route.aliases.is_empty() && !valid_alias_name(route.model) { return false }
+        for alias in route.aliases {
+            if !valid_alias_name(alias) || names.contains(alias) { return false }
+            let _ = names.insert(alias.clone())
         }
         for target in route.targets {
             if target.model.trim().is_empty() { return false }
@@ -606,6 +615,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
         if resolved.metrics_labeled { resolved.file_config.metrics_labeled = true }
         resolved.allow_signup = resolved.file_config.allow_signup
         resolved.metrics_labeled = resolved.file_config.metrics_labeled
+        resolved.model_aliases = analytics_aliases(legacy_file_config(cfg).routes)
         resolved.bootstrap_token = bootstrap_token
         resolved.updates_disabled_by_env = dnt
         resolved.check_updates = !dnt && (resolved.check_updates || env_updates)
@@ -640,6 +650,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     resolved.allow_signup = file.allow_signup
     resolved.metrics_labeled = file.metrics_labeled
     resolved.models = config_model_list(file)
+    resolved.model_aliases = analytics_aliases(file.routes)
     resolved.file_config = file
     resolved.bootstrap_token = bootstrap_token
     resolved.updates_disabled_by_env = dnt
@@ -937,6 +948,17 @@ test "signup configuration defaults loads JSON and merges CLI flag" {
         assert enabled.allow_signup
         assert enabled.file_config.allow_signup
         }
+    }
+}
+
+test "explicit model aliases must be unique and unambiguous" {
+    let source = r#"{"upstreams":[{"name":"one","addr":"localhost:9000"}],"routes":[{"model":"chat","aliases":["fast","local/chat"],"targets":[{"upstream":"one","model":"resolved"}]},{"model":"other","aliases":["second"],"targets":[{"upstream":"one","model":"resolved"}]}]}"#
+    let cfg: FileGatewayConfig = std.json.decode(source)?
+    assert validate_file_config(cfg)
+    assert config_model_list(cfg) == "chat,other"
+    for bad in ["chat", "local/chat", "other", "second", "", "  ", " fast", "a,b", "mcp:*", "a\0b"] {
+        let invalid: FileGatewayConfig = std.json.decode(source.replace("\"fast\"", std.json.encode(bad)))?
+        assert !validate_file_config(invalid)
     }
 }
 

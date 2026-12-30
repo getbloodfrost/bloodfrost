@@ -13,7 +13,8 @@ import { toast } from "@/components/ui/toast";
 import { errorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { keyStatus } from "@/lib/metrics";
-import { useKeys, useRevokeKeyMutation, useRotateKeyMutation, useTeams, useUsers } from "@/lib/queries";
+import { emptyCatalog } from "@/lib/models";
+import { useKeys, useModels, useRevokeKeyMutation, useRotateKeyMutation, useTeams, useUsers } from "@/lib/queries";
 import { cn, formatAgo, formatExpiry, formatFull, plural } from "@/lib/utils";
 import type { KeysSearch } from "@/router";
 import type { KeySecretResponse, VirtualKey } from "@/types";
@@ -26,6 +27,7 @@ export function KeysPage(): JSX.Element {
   const search = route.useSearch();
   const navigate = useNavigate();
   const keysQuery = useKeys({ live: true });
+  const catalog = useModels().data ?? emptyCatalog;
   const teams = useTeams().data ?? [];
   const creationDisabled = teams.length > 0 && teams.every((team) =>
     memberPolicy(team, admin, user?.id) && !team.members_can_create_keys);
@@ -97,15 +99,17 @@ export function KeysPage(): JSX.Element {
       id: "models",
       header: "Models",
       className: "hidden @min-[86rem]:table-cell w-40",
-      cell: (key) =>
-        key.allowed_models.length ? (
-          <span title={key.allowed_models.join(", ")}>
-            <Mono>{key.allowed_models[0]}</Mono>
-            {key.allowed_models.length > 1 ? <span className="text-muted"> +{key.allowed_models.length - 1}</span> : null}
+      cell: (key) => {
+        const models = catalog.grants(key.allowed_models);
+        return models.length ? (
+          <span title={models.join(", ")}>
+            <Mono>{models[0]}</Mono>
+            {models.length > 1 ? <span className="text-muted"> +{models.length - 1}</span> : null}
           </span>
         ) : (
           <span className="text-muted">Inherits team</span>
-        ),
+        );
+      },
     },
     { id: "requests", header: "Requests", className: "w-42", sort: (key) => key.requests, cell: (key) => <Quota used={key.requests} cap={key.max_requests} unit="requests" /> },
     { id: "tokens", header: "Tokens", className: "hidden @min-[46rem]:table-cell w-42", sort: (key) => key.total_tokens, cell: (key) => <Quota used={key.total_tokens} cap={key.max_tokens} unit="tokens" /> },
