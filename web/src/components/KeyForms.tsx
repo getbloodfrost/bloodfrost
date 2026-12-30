@@ -3,6 +3,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageSquare } from "lucide-react";
 import { ModelPicker } from "@/components/ModelPicker";
 import { SnippetTabs } from "@/components/Snippets";
+import { LimitEditor, LimitUsage, limitDrafts, limitPatch, validateLimits } from "@/components/UsageLimits";
 import { VirtualKeysInfoTooltip } from "@/components/VirtualKeysInfoTooltip";
 import { Button, buttonClass } from "@/components/ui/button";
 import { SearchCombobox } from "@/components/ui/combobox";
@@ -21,6 +22,7 @@ import type { KeyPatch, KeyPolicy, KeySecretResponse, Team, VirtualKey } from "@
 
 /** Editable text for a policy. Blank limits inherit any member ceilings. A blank expiry means never. */
 interface PolicyDraft {
+  windows: ReturnType<typeof limitDrafts>;
   maxRequests: string;
   maxTokens: string;
   rpm: string;
@@ -37,6 +39,7 @@ const LIMITS = [
 function draftOf(key?: VirtualKey): PolicyDraft {
   const cap = (n: number | undefined) => (n ? String(n) : "");
   return {
+    windows: limitDrafts(key?.limits),
     maxRequests: cap(key?.max_requests),
     maxTokens: cap(key?.max_tokens),
     rpm: cap(key?.rpm_limit),
@@ -53,6 +56,7 @@ function limitError(value: string): string {
 function policyOf(draft: PolicyDraft): KeyPolicy {
   const cap = (value: string) => (value === "" ? 0 : Number(value));
   return {
+    limits: validateLimits(draft.windows).limits,
     max_requests: cap(draft.maxRequests),
     max_tokens: cap(draft.maxTokens),
     rpm_limit: cap(draft.rpm),
@@ -62,7 +66,7 @@ function policyOf(draft: PolicyDraft): KeyPolicy {
 }
 
 function draftValid(draft: PolicyDraft): boolean {
-  return LIMITS.every(({ field }) => !limitError(draft[field]));
+  return LIMITS.every(({ field }) => !limitError(draft[field])) && !!validateLimits(draft.windows).limits;
 }
 
 // One sentence saying what the key will and will not allow, before it is saved.
@@ -84,14 +88,15 @@ function describePolicy(policy: KeyPolicy, team: Team | undefined, configured: M
   } else {
     models = `call all ${plural(callable.length, "callable model")} in ${team.name}`;
   }
-  const rate = policy.rpm_limit ? `up to ${plural(policy.rpm_limit, "request")} per minute` : "with no rate limit";
+  const rate = policy.rpm_limit ? `, up to ${plural(policy.rpm_limit, "request")} per minute` : "";
+  const windows = policy.limits?.length ? ` This key also has ${plural(policy.limits.length, "usage window")}.` : "";
   const caps = [
     policy.max_requests ? plural(policy.max_requests, "request") : "",
     policy.max_tokens ? plural(policy.max_tokens, "token") : "",
   ].filter(Boolean);
   const total = caps.length ? `It stops after ${caps.join(" or ")}` : "It has no total budget";
   const expiry = policy.expires_at ? `expires ${formatFull(policy.expires_at)}` : "never expires";
-  return `This key can ${models}, ${rate}. ${total} and ${expiry}.`;
+  return `This key can ${models}${rate}. ${total} and ${expiry}.${windows}`;
 }
 
 function PolicySummary({ policy, team }: { policy: KeyPolicy; team: Team | undefined }): JSX.Element {
@@ -110,14 +115,18 @@ function PolicyFields({
   draft,
   onChange,
   team,
+  customer,
   ceilings,
   disabled = false,
+  readOnly = false,
 }: {
   draft: PolicyDraft;
   onChange: (draft: PolicyDraft) => void;
   team: Team | undefined;
+  customer?: Team;
   ceilings?: Record<(typeof LIMITS)[number]["field"], number>;
   disabled?: boolean;
+  readOnly?: boolean;
 }): JSX.Element {
   const { isGlobalAdmin } = useAuth();
   const configuredQuery = useModels();
@@ -230,6 +239,9 @@ function PolicyFields({
           )}
         </Field>
       </div>
+      {!readOnly && <LimitEditor rows={draft.windows} onChange={windows => set({ windows })} disabled={disabled} />}
+      {team && <LimitUsage scope={team} title={`Shared team limits · ${team.name}`} />}
+      {customer && <LimitUsage scope={customer} title={`Shared customer limits · ${customer.name}`} />}
     </>
   );
 }
@@ -272,6 +284,7 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
   const [error, setError] = useState("");
   const teamId = picked || (teams.length === 1 ? String(teams[0].id) : "");
   const team = teams.find((item) => String(item.id) === teamId);
+  const customer = isGlobalAdmin() ? teams.find(item => item.id === team?.parent_team_id) : undefined;
 
   const member = team && memberPolicy(team, isGlobalAdmin(), user?.id) ? team : undefined;
   const disabled = member && !member.members_can_create_keys;
@@ -367,9 +380,10 @@ function CreateKeyForm({ onClose, onCreated }: { onClose: () => void; onCreated:
       <details className="group rounded-md border border-border">
         <summary className="cursor-pointer rounded-md px-3 py-1.5 text-table font-medium">Limits and models</summary>
         <div className="space-y-3 border-t border-border p-3">
-          <PolicyFields draft={draft} onChange={setDraft} team={team} ceilings={ceilings} disabled={disabled || full} />
+          <PolicyFields draft={draft} onChange={setDraft} team={team} customer={customer} ceilings={ceilings} disabled={disabled || full || createKey.isPending} />
         </div>
       </details>
+      {!effective.limits && <p role="status" className="text-table text-danger">Check the usage windows in Limits and models.</p>}
       {team && !blocked && draftValid(draft) ? (
         <div className="text-table text-muted">
           <PolicySummary policy={effective} team={team} />
@@ -402,18 +416,22 @@ function EditKeyForm({ apiKey, onClose }: { apiKey: VirtualKey; onClose: () => v
   const { user, isGlobalAdmin } = useAuth();
   const teams = useTeams().data;
   const updateKey = useUpdateKeyMutation();
-  const [initial] = useState(() => ({ name: apiKey.name, draft: draftOf(apiKey) }));
+  const keys = useKeys({ enabled: false });
+  const [initial] = useState(() => ({ name: apiKey.name, draft: draftOf(apiKey), limits: apiKey.limits }));
+  const [checking, setChecking] = useState(false);
   const [name, setName] = useState(initial.name);
   const [draft, setDraft] = useState(initial.draft);
   const [error, setError] = useState("");
   const team = teams?.find((item) => item.id === apiKey.team_id);
+  const customer = isGlobalAdmin() ? teams?.find(item => item.id === team?.parent_team_id) : undefined;
   const teamAdmin = team?.members.some((member) => member.user_id === user?.id && member.role === "admin") ?? false;
   const canEditPolicy = isGlobalAdmin() || teamAdmin;
 
   // Send only what changed, so an edit never overwrites a limit someone else just set.
   const before = policyOf(initial.draft);
   const after = policyOf(draft);
-  const patch: KeyPatch = {};
+  const windows = canEditPolicy && after.limits ? limitPatch(initial.limits, apiKey.limits, after.limits) : {};
+  const patch: KeyPatch = { ...windows };
   if (name.trim() !== initial.name) patch.name = name.trim();
   if (canEditPolicy) {
     if (after.max_requests !== before.max_requests) patch.max_requests = after.max_requests;
@@ -423,6 +441,8 @@ function EditKeyForm({ apiKey, onClose }: { apiKey: VirtualKey; onClose: () => v
     if (after.allowed_models.join("\n") !== before.allowed_models.join("\n")) patch.allowed_models = after.allowed_models;
   }
   const dirty = Object.keys(patch).length > 0;
+  const pending = checking || updateKey.isPending;
+  const canSave = dirty && !!name.trim() && (!canEditPolicy || draftValid(draft)) && windows !== null && !pending;
   const catalog = useModels().data ?? emptyCatalog;
   const teamModels = catalog.grants(team?.allowed_models ?? []);
   const outside = catalog.grants(after.allowed_models).filter((model) => team && !teamModels.includes(model));
@@ -430,29 +450,37 @@ function EditKeyForm({ apiKey, onClose }: { apiKey: VirtualKey; onClose: () => v
     (after.max_requests > 0 && apiKey.requests >= after.max_requests) ||
     (after.max_tokens > 0 && apiKey.total_tokens >= after.max_tokens);
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!dirty || !name.trim() || !draftValid(draft)) return;
+    if (!canSave) return;
+    const form = event.currentTarget;
     setError("");
     try {
+      if (patch.limits) {
+        setChecking(true);
+        const latest = (await keys.refetch({ throwOnError: true })).data?.find(key => key.id === apiKey.id);
+        if (!form.isConnected || !latest || !limitPatch(initial.limits, latest.limits, patch.limits)) return;
+      }
       await updateKey.mutateAsync({ id: apiKey.id, patch });
       toast("Virtual key updated", "success");
       onClose();
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setChecking(false);
     }
   };
 
   return (
-    <form className="space-y-4" onSubmit={(event) => void submit(event)}>
-      <FormError message={error} />
+    <form className="space-y-4" onSubmit={(event) => void submit(event)} aria-busy={pending}>
       <Field label="Name">
-        {(field) => <Input {...field} required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} />}
+        {(field) => <Input {...field} disabled={pending} required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} />}
       </Field>
       {canEditPolicy ? null : (
         <Alert tone="info">You can rename this key. Models, limits and expiry are set by a team or global administrator.</Alert>
       )}
-      <PolicyFields draft={draft} onChange={setDraft} team={team} disabled={!canEditPolicy} />
+      <LimitUsage scope={apiKey} title="Current key limits" />
+      <PolicyFields draft={draft} onChange={setDraft} team={team} customer={customer} disabled={pending || !canEditPolicy} readOnly={!canEditPolicy} />
       {draftValid(draft) ? (
         <div className="rounded-md border border-border bg-canvas p-3 text-table">
           <PolicySummary policy={after} team={team} />
@@ -477,10 +505,11 @@ function EditKeyForm({ apiKey, onClose }: { apiKey: VirtualKey; onClose: () => v
           { label: "Last used", value: formatAgo(apiKey.last_used_at, "Never") },
         ]}
       />
+      <FormError message={windows === null ? "Key limits changed. Reopen this key to review them." : error} />
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
-        <Button type="submit" variant="primary" disabled={!dirty || !name.trim() || !draftValid(draft) || updateKey.isPending}>
-          {updateKey.isPending ? "Saving…" : "Save changes"}
+        <Button type="submit" variant="primary" disabled={!canSave}>
+          {pending ? "Saving…" : "Save changes"}
         </Button>
       </DialogActions>
     </form>

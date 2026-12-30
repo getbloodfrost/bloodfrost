@@ -29,7 +29,30 @@ export interface TeamMember {
   role: UserRole;
 }
 
-export interface Team {
+export type CalendarPeriod = "day" | "week" | "month" | "quarter" | "year";
+
+export interface UsageLimit {
+  calendar?: CalendarPeriod;
+  window_seconds: number;
+  max_requests?: number;
+  max_tokens?: number;
+  max_cost_microusd?: number;
+}
+
+export interface LimitScope {
+  limits?: UsageLimit[];
+  limit_usage?: Array<{
+    calendar?: CalendarPeriod;
+    window_seconds: number;
+    requests: number;
+    total_tokens: number;
+    cost_microusd: number;
+    next_expiry_at: number;
+  }>;
+}
+
+export interface Team extends LimitScope {
+  parent_team_id?: number;
   members_can_create_keys: boolean;
   max_keys_per_member: number;
   default_key_max_requests: number;
@@ -41,7 +64,7 @@ export interface Team {
   members: TeamMember[];
 }
 
-export interface VirtualKey {
+export interface VirtualKey extends LimitScope {
   id: number;
   key_id: number;
   team_id: number;
@@ -66,6 +89,7 @@ export interface VirtualKey {
 }
 
 export interface KeyPolicy {
+  limits?: UsageLimit[];
   max_requests: number;
   max_tokens: number;
   rpm_limit: number;
@@ -296,13 +320,35 @@ export interface UpstreamInfo {
   provider: string;
   tls: boolean;
   auth_declared: boolean;
+  credential_count?: number;
   auth_configured: boolean;
+}
+
+interface RouteTarget {
+  upstream: string;
+  model: string;
+  weight?: number;
+}
+
+export interface RouteRule {
+  when: {
+    team_id?: number;
+    key_id?: number;
+    path?: string;
+    stream?: boolean | null;
+    min_body_bytes?: number;
+    max_body_bytes?: number;
+    header?: string;
+    equals?: string;
+  };
+  targets: RouteTarget[];
 }
 
 export interface RouteInfo {
   model: string;
   aliases?: string[];
-  targets: Array<{ upstream: string; model: string }>;
+  targets: RouteTarget[];
+  rules?: RouteRule[];
   input_cost_per_1m_usd?: number;
   output_cost_per_1m_usd?: number;
 }

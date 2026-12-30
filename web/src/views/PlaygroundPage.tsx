@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type JSX, type ReactNode } fr
 import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Code, Play, Square } from "lucide-react";
+import { PromptLibrary } from "@/components/PromptLibrary";
 import { SnippetTabs } from "@/components/Snippets";
 import { Badge, Mono } from "@/components/ui/badge";
 import { Button, buttonClass } from "@/components/ui/button";
@@ -22,6 +23,7 @@ interface Turn {
   prompt: string;
   model: string;
   keyId: number;
+  teamId: number;
   answer: string;
   reasoning: string;
   state: "running" | "done" | "stopped" | "failed";
@@ -92,8 +94,8 @@ export function PlaygroundPage(): JSX.Element {
   const [temperature, setTemperature] = useState("");
   const [maxTokens, setMaxTokens] = useState("");
   const [stream, setStream] = useState(true);
-  const [prompt, setPrompt] = useState("");
-  const [turns, setTurns] = useState<Turn[]>([]);
+  const [message, setMessage] = useState<{ text: string; teamId?: number }>({ text: "" });
+  const [allTurns, setTurns] = useState<Turn[]>([]);
   const [codeOpen, setCodeOpen] = useState(false);
   const run = useRef<AbortController | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
@@ -109,6 +111,10 @@ export function PlaygroundPage(): JSX.Element {
   const loadError = keysQuery.error ?? teamsQuery.error ?? modelsQuery.error;
   const apiKey = usable.find((key) => key.id === search.key_id) ?? usable[0];
   const team = teams.find((item) => item.id === apiKey?.team_id);
+  // A loaded team prompt must not follow a key switch into another team's request.
+  const prompt = message.teamId === undefined || message.teamId === apiKey?.team_id ? message.text : "";
+  const setPrompt = (text: string) => setMessage({ text, teamId: apiKey?.team_id });
+  const turns = allTurns.filter((turn) => turn.teamId === apiKey?.team_id);
   const models = apiKey && modelsQuery.data ? modelsQuery.data.callable(team?.allowed_models ?? [], apiKey.allowed_models) : [];
   const selected = search.model && modelsQuery.data?.canonical(search.model);
   const model = selected && models.includes(selected) ? selected : models[0];
@@ -173,7 +179,7 @@ export function PlaygroundPage(): JSX.Element {
       ...(cap === undefined ? {} : { max_tokens: cap }),
     };
     stick.current = true;
-    setTurns((prev) => [...prev, { id, prompt: text, model, keyId: apiKey.id, answer: "", reasoning: "", state: "running" }]);
+    setTurns((prev) => [...prev, { id, prompt: text, model, keyId: apiKey.id, teamId: apiKey.team_id, answer: "", reasoning: "", state: "running" }]);
     setPrompt("");
 
     const since = nowSecs() - 1;
@@ -297,6 +303,7 @@ export function PlaygroundPage(): JSX.Element {
             <span className="size-3.5 rounded-full bg-foreground" />
           </span>
         </label>
+        {team && <PromptLibrary key={team.id} team={team} message={prompt} onLoad={setPrompt} disabled={running} />}
         <Button className="w-full" onClick={() => setCodeOpen(true)}>
           <Code aria-hidden="true" />
           View code
@@ -369,7 +376,7 @@ export function PlaygroundPage(): JSX.Element {
           <div className="mt-1.5 flex items-center justify-between text-meta text-muted">
             <span>Enter to send, Shift+Enter for a new line</span>
             {turns.length ? (
-              <button type="button" disabled={running} onClick={() => setTurns([])} className="rounded-sm hover:text-foreground disabled:opacity-50">
+              <button type="button" disabled={running} onClick={() => setTurns((prev) => prev.filter((turn) => turn.teamId !== apiKey?.team_id))} className="rounded-sm hover:text-foreground disabled:opacity-50">
                 Clear conversation
               </button>
             ) : null}
