@@ -375,7 +375,7 @@ priv struct ProbeResult {
 }
 
 priv fn check_provider(u: UpstreamDef) -> ProbeResult
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let timer = std.time.Timer.start()
     let result = ProbeResult { name: u.name.clone(), checked_at: now_epoch_secs() }
     if resolve_upstream_endpoint(u) is .Some(ep) {
@@ -393,7 +393,7 @@ priv fn check_provider(u: UpstreamDef) -> ProbeResult
 }
 
 priv fn provider_health(cfg: FileGatewayConfig, body: str) -> str
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let bad = json_error("400 Bad Request", "invalid_upstream", "expected a configured upstream name or all")
     let doc = std.json.Doc.parse(body) ?? return bad
     let root = doc.root()

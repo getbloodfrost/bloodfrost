@@ -302,7 +302,7 @@ priv fn parse_latest_release_http(raw: str) -> Result<LatestReleaseDoc, str> {
 }
 
 priv fn read_update_response(move conn: UpstreamConn, timer: std.time.Timer) -> Result<str, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     defer upstream_close(move conn)
     let poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => return .Err("poll setup failed")
@@ -352,7 +352,7 @@ priv fn read_update_response(move conn: UpstreamConn, timer: std.time.Timer) -> 
 }
 
 priv fn fetch_latest_release(url: str, user_agent: str) -> Result<LatestReleaseDoc, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let .Some(ep) = parse_endpoint(url, false) else {
         return .Err("invalid update endpoint URL")
     }
@@ -471,7 +471,7 @@ priv fn apply_update_outcome(mut settings: UpdateSettings, outcome: Result<Lates
 }
 
 priv fn system_updates_check(dir: str, header_block: str, body: str, rt: UpdateRuntimeConfig) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let check_req = if body.trim().is_empty() {
         UpdateCheckRequest {}
@@ -516,7 +516,7 @@ priv fn system_updates_check(dir: str, header_block: str, body: str, rt: UpdateR
 }
 
 priv fn run_scheduled_update_check_if_due(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, rt: UpdateRuntimeConfig)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if rt.disabled_by_env { return }
     let state = load_state(dir) ?? return
     if !(state.update_settings.enabled || rt.cli_enabled) { return }
@@ -548,7 +548,7 @@ priv fn run_scheduled_update_check_if_due(dir: str, store: view std.sync.Shared<
 }
 
 priv fn update_check_loop(cfg: GatewayConfig, store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     defer std.sync.Shared.with_mutex(store, { mut hot => hot.workers -= 1 })
     let rt = update_runtime_from_gateway(cfg)
     if rt.disabled_by_env { return }
@@ -569,7 +569,7 @@ priv fn update_check_loop(cfg: GatewayConfig, store: view std.sync.Shared<std.sy
 }
 
 priv fn run_check_update_cli() -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if update_checks_disabled_by_env() {
         std.sys.Stdio.eprintln("bloodfrost: update check skipped because DO_NOT_TRACK is set")
         return 0u8
@@ -643,7 +643,7 @@ test "latest release HTTP parser decodes plain and chunked responses" {
 }
 
 test "fetch_latest_release sends minimal user-agent and parses mock server" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -683,7 +683,7 @@ test "fetch_latest_release sends minimal user-agent and parses mock server" {
 }
 
 test "system updates endpoints enforce admin RBAC and default off" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
         std.test.with_temp_dir("system_updates", { dir =>
             let future = now_epoch_secs() + 3600
             let state = GatewayState {

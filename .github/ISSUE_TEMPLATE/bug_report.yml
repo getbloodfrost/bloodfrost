@@ -15,8 +15,8 @@ body:
     id: blood_version
     attributes:
       label: Blood version
-      description: Paste the exact output of `TERM=dumb blood --version`. Bloodfrost currently targets Blood 0.0.26.
-      placeholder: "blood 0.0.26"
+      description: Paste the exact output of `TERM=dumb blood --version`. Bloodfrost currently targets Blood 0.0.28.
+      placeholder: "blood 0.0.28"
     validations:
       required: true
       min_length: 5

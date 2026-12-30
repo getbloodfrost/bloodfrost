@@ -254,7 +254,7 @@ test "console provider views hide topology and unresolved credentials" {
 }
 
 test "console health probes configured names only and detect a closed local port" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
         let cfg = FileGatewayConfig {}
         {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
