@@ -271,6 +271,8 @@ priv fn key_json(key: VirtualKey) -> str needs { std.sys.Clock } {
     body.push_u64(key.max_requests)
     body.push(",\"total_tokens\":")
     body.push_u64(key.total_tokens)
+    body.push(",\"cost_microusd\":")
+    body.push_u64(key.cost_microusd)
     body.push(",\"max_tokens\":")
     body.push_u64(key.max_tokens)
     body.push(",\"rpm_limit\":")
@@ -1443,6 +1445,9 @@ priv fn apply_usage(mut state: GatewayState, mut log: RequestLog, tokens: TokenU
         state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, tokens.prompt_tokens)
         state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, tokens.completion_tokens)
         state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, tokens.total_tokens)
+        if log.cost_microusd > 0 {
+            state.keys[at].cost_microusd = sat_add_u64(state.keys[at].cost_microusd, log.cost_microusd)
+        }
     }
 }
 
@@ -2108,7 +2113,13 @@ priv fn reject_known(state: GatewayState, request: AdmissionRequest, at: u64, st
         outcome: if status == 429 { "rate_limited" } else { "forbidden" },
         provider: if request.endpoint == "/mcp" { "mcp" } else { "" },
     }
-    Admission { status: status, error: code.clone(), rejection: .Some(log) }
+    Admission {
+        status: status,
+        key_id: state.keys[at].id,
+        team_id: state.keys[at].team_id,
+        error: code.clone(),
+        rejection: .Some(log),
+    }
 }
 
 priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -> Admission

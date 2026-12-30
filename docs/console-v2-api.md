@@ -78,6 +78,7 @@ A Key has this shape.
   "created_at":1700000000, "last_used_at":1700000010, "expires_at":0,
   "allowed_models":["chat"], "requests":3, "max_requests":100,
   "prompt_tokens":12, "completion_tokens":8, "total_tokens":20, "max_tokens":5000,
+  "cost_microusd":104,
   "rpm_limit":30, "rpm_used":3, "rpm_reset_at":1700000070
 }
 ```
@@ -152,9 +153,9 @@ The final page has `next_before_id: null` and `has_more: false`. Historical reco
 
 Outcomes are `ok`, `upstream_error`, `rate_limited`, `forbidden`, `cancelled`, `error` or empty for legacy records. A JSON-RPC error can have HTTP status 200. For aggregated MCP tool lists the first failed server determines the error and status. MCP model labels use recognized method names only. Team MCP grants retain the existing `mcp:*`, `mcp:<name>` and `mcp:<prefix>` rules. A nonempty key allowlist must also grant the server for calls and discovery. In a server's `allowed_teams`, write `id:7` or `name:platform` to match a team ID or name explicitly. A bare number matches only a team ID.
 
-## Time series
+## Time series & grouped analytics
 
-`GET /api/governance/timeseries` accepts `window` (default `24h`) and optional `team_id`, `key_id` and `model`. Buckets are consecutive, oldest first, ending at the current second. Empty buckets contain zeros.
+`GET /api/governance/timeseries` (and alias `GET /api/governance/analytics`) accepts `window` (default `24h`), optional single filters (`team_id`, `key_id`, `model`, `provider`, `upstream`, `cache_status`, `user_id`, `status`, `outcome`, `since`, `until`, `search`), multi-ID comparison filters (`team_ids=1,2`, `key_ids=4,7`, `models=a,b`), grouping (`group_by=team|key|model|provider|upstream|user|outcome|none`, default `team`), top-N series count (`top`, default `6`, clamped `1..12`), and sort metric (`metric=tokens|requests|errors|cost`, default `tokens`). Buckets are consecutive, oldest first, ending at the current second. Empty buckets contain zeros.
 
 | Window | Seconds per bucket | Buckets |
 | --- | ---: | ---: |
@@ -163,21 +164,21 @@ Outcomes are `ok`, `upstream_error`, `rate_limited`, `forbidden`, `cancelled`, `
 | 7d | 21600 | 28 |
 | 30d | 86400 | 30 |
 
-The example shows one bucket for brevity.
+For `24h`, `7d`, and `30d`, Bloodfrost transparently supplements retained raw logs with durable 90-day hourly rollups stored atomically in `analytics_rollups.json` under `--state DIR` (with zero double-counting via monotonic `last_log_id` and non-overlapping hour cutoffs). When older hourly rollups contribute to the window, `summary.rollup_backed` is `true` and latency percentiles blend exact samples with logarithmic rollup histograms.
 
-```json
-{
-  "window":"24h", "bucket_seconds":3600, "coverage_start":1700000010,
-  "retention_limit":5000, "partial":true,
-  "summary":{"requests":1,"errors":0,"error_rate":0,"prompt_tokens":4,"completion_tokens":6,
-    "total_tokens":10,"latency_avg_ms":250,"latency_p50_ms":250,"latency_p95_ms":250,"failovers":1},
-  "by_model":[{"model":"chat","requests":1,"errors":0,"total_tokens":10,"latency_avg_ms":250,"latency_samples":1}],
-  "buckets":[{"timestamp":1700000000,"requests":1,"errors":0,"prompt_tokens":4,
-    "completion_tokens":6,"total_tokens":10,"latency_avg_ms":250,"latency_samples":1}]
-}
-```
+Routes in config JSON may optionally declare `input_cost_per_1m_usd` and `output_cost_per_1m_usd` (finite numbers in `0..1000000`). Cache hits record `0` cost; non-cached responses record integer `cost_microusd` on `RequestLog` and `VirtualKey`, surfaced as `cost_microusd` and `cost_usd` across analytics summaries, buckets, dimensions, and `GET /metrics`.
 
-`coverage_start` is the earliest visible positive timestamp before filtering, or zero. `partial` means visible history starts after the requested window begins or has no dated records. Counts include rejected requests. Errors include HTTP status ≥400 and nonempty outcomes other than `ok`. Error rate is a fraction. Latency uses whole milliseconds and nearest-rank percentiles. Legacy rows and policy rejections lack timing samples.
+`GET /metrics` returns unauthenticated aggregate gateway totals and global latency histograms by default so team names and per-tenant spend are never exposed without consent. Pass a global-admin session (`Authorization: Bearer <token>` or `bf_session` cookie) or enable `"metrics_labeled": true` / `--metrics-labeled` to include dimensional series (`bloodfrost_requests_by_dimension_total`, `bloodfrost_tokens_by_dimension_total`, `bloodfrost_cost_microusd_by_dimension_total`).
+
+The response keeps every legacy field (`window`, `bucket_seconds`, `coverage_start`, `retention_limit`, `partial`, `summary`, `by_model`, `buckets`) and adds:
+
+- Enriched `summary`: `latency_p99_ms`, `cache_hits`, `cache_hit_rate`, `cost_microusd`, `cost_usd`, `active_teams`, `active_keys`, `active_models`, `rollup_backed`.
+- Enriched `buckets`: per-bucket `latency_p50_ms`, `latency_p95_ms`, `cache_hits`, `failovers`, `cost_microusd`.
+- Enriched `by_model`: `prompt_tokens`, `completion_tokens`, `error_rate`, `latency_p50_ms`, `latency_p95_ms`, `failovers`, `cache_hits`, `cost_microusd`, `cost_usd`.
+- Windowed dimensional breakdowns: `by_team`, `by_key`, `by_provider`, `by_upstream`, `by_user` (user emails resolved only for global admins or the caller's own account), `by_outcome`, and `by_cache_status`.
+- `group_by` and `grouped_series`: top-N series for the chosen dimension (folding remaining entities into a single `is_other: true` series), each with per-bucket `points` aligned 1:1 with `buckets`.
+
+`coverage_start` is the earliest visible positive timestamp across retained logs and rollups before filtering, or zero. `partial` means visible history starts after the requested window begins or has no dated records. Counts include rejected requests. Errors include HTTP status ≥400 and nonempty outcomes other than `ok`. Error rate is a fraction. Latency uses whole milliseconds and nearest-rank percentiles. Legacy rows and policy rejections lack timing samples.
 
 ## Providers
 

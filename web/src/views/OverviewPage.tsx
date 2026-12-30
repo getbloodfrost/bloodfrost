@@ -1,16 +1,18 @@
 import { useEffect, useState, type JSX, type ReactNode } from "react";
 import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
 import { Check, Mail, Plus, X } from "lucide-react";
+import { dimensionToDonutSlices, modelToDimension } from "@/components/AnalyticsCharts";
 import { CreateKeyDialog, SecretRevealDialog } from "@/components/KeyForms";
 import { MetricStrip, OutcomeChart, ScopeBadge } from "@/components/Metrics";
 import { Mono, OutcomeBadge } from "@/components/ui/badge";
 import { Button, buttonClass } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, SectionHeader } from "@/components/ui/card";
+import { DonutChart } from "@/components/ui/charts";
 import { DataTable } from "@/components/ui/data-table";
 import { EmptyState, ErrorState, Quota, Skeleton } from "@/components/ui/feedback";
 import { Segmented } from "@/components/ui/tabs";
 import { useAuth } from "@/lib/auth";
-import { bucketLogs, filterLogs, hasLatency, keyPressure, keyStatus, outcomeOf, summarize, WINDOWS, windowSpec } from "@/lib/metrics";
+import { hasLatency, keyPressure, keyStatus, outcomeOf, WINDOWS, windowSpec, type LogBucket, type Outcome } from "@/lib/metrics";
 import { useHealthMutation, useHealthResults, useKeys, useLogSnapshot, useProviders, useTeams, useTimeseries } from "@/lib/queries";
 import { cn, formatClock, formatCompact, formatFull, formatMs, formatNumber, formatPercent, plural, readLocal, writeLocal } from "@/lib/utils";
 import type { KeySecretResponse, WindowId } from "@/types";
@@ -138,15 +140,33 @@ function SetupChecklist({ onCreateKey }: { onCreateKey: () => void }): JSX.Eleme
   );
 }
 
+function mapGatewayOutcome(raw: string): Outcome {
+  switch (raw) {
+    case "ok":
+    case "":
+      return "served";
+    case "forbidden":
+    case "rate_limited":
+      return "blocked";
+    case "upstream_error":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    default:
+      return "error";
+  }
+}
+
 export function OverviewPage(): JSX.Element {
   const { isGlobalAdmin } = useAuth();
   const admin = isGlobalAdmin();
   const navigate = useNavigate();
   const window: WindowId = route.useSearch().window ?? "24h";
-  const seriesQuery = useTimeseries({ window });
+  const seriesQuery = useTimeseries({ window, group_by: "outcome", top: 12 });
   const logsQuery = useLogSnapshot();
   const keysQuery = useKeys({ live: true });
   const [createOpen, setCreateOpen] = useState(false);
+  const [tokenDimension, setTokenDimension] = useState<"models" | "teams" | "keys">("models");
   const [inviteOpen, setInviteOpen] = useState(false);
   const [secret, setSecret] = useState<KeySecretResponse | null>(null);
 
@@ -154,17 +174,48 @@ export function OverviewPage(): JSX.Element {
   const all = logsQuery.data ?? [];
   const keys = keysQuery.data ?? [];
   const keyName = new Map(keys.map((key) => [key.id, key.name]));
-  const { step, count, label } = windowSpec[window];
-  const start = series?.buckets[0]?.timestamp ?? 0;
-  const buckets = series ? bucketLogs(all, start, step, count) : [];
-  const stats = summarize(filterLogs(all, { since: start }));
+  const { label } = windowSpec[window];
+  const step = series?.bucket_seconds ?? windowSpec[window].step;
+  // Derive outcome counts and buckets directly from the rollup-backed timeseries so
+  // high-volume gateways never truncate Overview metrics at the 5,000-log retention cap.
+  const outcomeCounts: Record<Outcome, number> = { served: 0, blocked: 0, failed: 0, cancelled: 0, error: 0 };
+  for (const item of series?.by_outcome ?? []) {
+    outcomeCounts[mapGatewayOutcome(item.key || item.label)] += item.requests;
+  }
+  const attempted = outcomeCounts.served + outcomeCounts.failed;
+  const stats = {
+    counts: outcomeCounts,
+    reliability: attempted ? outcomeCounts.served / attempted : null,
+  };
+  const buckets: LogBucket[] = (series?.buckets ?? []).map((bucket, idx) => {
+    const counts: Record<Outcome, number> = { served: 0, blocked: 0, failed: 0, cancelled: 0, error: 0 };
+    for (const grp of series?.grouped_series ?? []) {
+      const pt = grp.points[idx];
+      if (pt) counts[mapGatewayOutcome(grp.key || grp.label)] += pt.requests;
+    }
+    return {
+      start: bucket.timestamp,
+      end: bucket.timestamp + step - 1,
+      total: bucket.requests,
+      counts,
+      tokens: bucket.total_tokens,
+      p50: bucket.latency_samples ? (bucket.latency_p50_ms ?? null) : null,
+      p95: bucket.latency_samples ? (bucket.latency_p95_ms ?? null) : null,
+      reliability: counts.served + counts.failed ? counts.served / (counts.served + counts.failed) : null,
+    };
+  });
   const summary = series?.summary;
   const sampled = series?.buckets.some((bucket) => bucket.latency_samples > 0);
-  const loading = seriesQuery.isPending || logsQuery.isPending;
+  const loading = seriesQuery.isPending;
   const show = (value: string) => (loading ? <Skeleton className="my-1.5 w-14" /> : value);
 
-  const byTokens = [...(series?.by_model ?? [])].sort((a, b) => b.total_tokens - a.total_tokens || b.requests - a.requests);
-  const topTokens = Math.max(1, ...byTokens.map((item) => item.total_tokens));
+  const tokenItems =
+    tokenDimension === "models"
+      ? (series?.by_model ?? []).map(modelToDimension)
+      : tokenDimension === "teams"
+        ? (series?.by_team ?? [])
+        : (series?.by_key ?? []);
+  const tokenSlices = dimensionToDonutSlices(tokenItems, "tokens", 5);
   const pressed = keys
     .filter((key) => keyStatus(key) === "active" && keyPressure(key) >= 0.75)
     .sort((a, b) => keyPressure(b) - keyPressure(a));
@@ -239,37 +290,46 @@ export function OverviewPage(): JSX.Element {
             </Card>
             <Card>
               <CardHeader
-                title="Tokens by model"
+                title={`Tokens by ${tokenDimension === "models" ? "model" : tokenDimension === "teams" ? "team" : "key"}`}
                 actions={
-                  <Link to="/analytics" search={{ window }} className="text-table text-frost hover:underline">
-                    Analytics
-                  </Link>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Segmented
+                      label="Token breakdown"
+                      value={tokenDimension}
+                      options={[
+                        { value: "models", label: "Models" },
+                        { value: "teams", label: "Teams" },
+                        { value: "keys", label: "Keys" },
+                      ]}
+                      onChange={setTokenDimension}
+                    />
+                    <Link to="/analytics" search={{ window }} className="text-table text-frost hover:underline">
+                      Analytics
+                    </Link>
+                  </div>
                 }
               />
-              {byTokens.length ? (
-                <ul className="space-y-2.5 p-4">
-                  {byTokens.slice(0, 6).map((item) => (
-                    <li key={item.model}>
-                      <Link to="/analytics" search={{ window, model: item.model }} className="group block rounded-sm">
-                        <span className="flex items-baseline justify-between gap-3">
-                          <Mono className="truncate group-hover:text-frost">{item.model || "(none)"}</Mono>
-                          <span className="shrink-0 text-meta tabular-nums text-muted">
-                            {formatCompact(item.total_tokens)} · {plural(item.requests, "request")}
-                          </span>
-                        </span>
-                        <span className="mt-1 block h-1.5 overflow-hidden rounded-full bg-hover" aria-hidden="true">
-                          <span
-                            className="block h-full rounded-full bg-[var(--chart-served)]"
-                            style={{ width: `${(item.total_tokens / topTokens) * 100}%` }}
-                          />
-                        </span>
-                      </Link>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <EmptyState title="No token usage" description="Models appear here after their first request in this window." />
-              )}
+              <CardContent className="p-3">
+                <DonutChart
+                  label={`Tokens by ${tokenDimension}`}
+                  slices={tokenSlices}
+                  format={formatCompact}
+                  size={132}
+                  maxLegend={6}
+                  empty="No token usage in this window"
+                  onSelect={(slice) => {
+                    const item = tokenItems.find((candidate) => (candidate.key || String(candidate.id) || candidate.label) === slice.id);
+                    if (!item || slice.isOther) return;
+                    if (tokenDimension === "models") {
+                      void navigate({ to: "/analytics", search: { window, tab: "overview", model: item.key || undefined } });
+                    } else if (tokenDimension === "teams") {
+                      void navigate({ to: "/analytics", search: { window, tab: "teams", team_id: item.id } });
+                    } else {
+                      void navigate({ to: "/analytics", search: { window, tab: "keys", key_id: item.id } });
+                    }
+                  }}
+                />
+              </CardContent>
             </Card>
           </div>
         </>

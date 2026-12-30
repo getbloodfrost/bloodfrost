@@ -291,14 +291,14 @@ priv fn serve_stateful(cfg: GatewayConfig)
                 share_directory(lease, cfg, store, history) ?? continue
                 shared = true
             }
-            let _ = flush_all(cfg.state_dir, history, store, cfg.max_logs)
+            let _ = flush_all(cfg.state_dir, history, store, cfg.max_logs, false)
         }
         std.sync.Shared.with_mutex(store, { mut hot => hot.stopping = true })
         // An idle client or a long stream can hold a worker indefinitely. Keep
         // publishing while draining, then leave before a supervisor sends SIGKILL.
         let timer = std.time.Timer.start()
         loop {
-            let _ = flush_all(cfg.state_dir, history, store, cfg.max_logs)
+            let _ = flush_all(cfg.state_dir, history, store, cfg.max_logs, false)
             if std.sync.Shared.with_mutex(store, { mut hot => hot.workers == 0 }) { break }
             let again = std.sys.Signals.wait(watcher, .Some(50000000)) catch {
                 std.sys.IoError { .. } => {
@@ -307,7 +307,7 @@ priv fn serve_stateful(cfg: GatewayConfig)
                 }
             }
             if again.is_some() || timer.elapsed_ms() >= DRAIN_MS {
-                let saved = flush_all(cfg.state_dir, history, store, cfg.max_logs)
+                let saved = flush_all(cfg.state_dir, history, store, cfg.max_logs, true)
                 std.sys.Process.exit(if saved { 0u8 } else { 1u8 })
             }
         }
@@ -315,6 +315,7 @@ priv fn serve_stateful(cfg: GatewayConfig)
     }
     let counters = try flush_usage(cfg.state_dir, store)
     flush_history(cfg.state_dir, history, store, cfg.max_logs)?
+    flush_rollups(cfg.state_dir, history, true)?
     if counters is .Err(err) { fail err }
 }
 
@@ -422,10 +423,52 @@ priv fn missing_usage_fallback(endpoint: str, body: str, outcome: ForwardOutcome
     })
 }
 
+priv fn is_cache_hit(cache: CacheStatus) -> bool {
+    match cache {
+        .Hit => true,
+        .Miss => false,
+        .Bypass => false,
+    }
+}
+
+priv fn metric_team_name(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, team_id: u64) -> str {
+    if team_id == 0 { return "_none" }
+    std.sync.Shared.with_mutex(store, { mut hot =>
+        if team_index(hot.state, team_id) is .Some(at) && !hot.state.teams[at].name.is_empty() {
+            return hot.state.teams[at].name.clone()
+        }
+        "team_${team_id}"
+    })
+}
+
+priv fn metrics_admin_authorized(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, header: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let token = session_credential(header)
+    if token.is_empty() { return false }
+    if shared_directory(store) {
+        let state = load_state(dir) ?? return false
+        if principal(state, token) is .Some(actor) { return is_admin(actor.role) }
+        return false
+    }
+    std.sync.Shared.with_mutex(store, { mut hot =>
+        refresh_store(dir, mut hot) ?? return false
+        if principal(hot.state, token) is .Some(actor) { return is_admin(actor.role) }
+        false
+    })
+}
+
+priv fn record_admission_metric(metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    team: str, model: str, status: u64) {
+    let outcome = if status == 429 { "rate_limited" } else if status == 403 { "forbidden" } else { "error" }
+    metrics_record_event(metrics, MetricEvent {
+        team: team.clone(), model: model.clone(), outcome: outcome, has_latency: false,
+    })
+}
+
 priv fn forward_admitted(
     client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
     endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
-    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, pricing: ModelPricing,
 ) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
     let timer = std.time.Timer.start()
     let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
@@ -446,16 +489,28 @@ priv fn forward_admitted(
         outcome: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
         error_code: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_http_error" } else { "" },
     }
-    if request.key_id == 0 {
-        if result.usage is .Some(tokens) {
-            entry.usage_known = true
-            entry.prompt_tokens = tokens.prompt_tokens
-            entry.completion_tokens = tokens.completion_tokens
-            entry.total_tokens = tokens.total_tokens
-        }
+    if result.usage is .Some(tokens) {
+        entry.cost_microusd = compute_cost_microusd(tokens.prompt_tokens, tokens.completion_tokens, pricing, is_cache_hit(result.cache))
+        entry.usage_known = true
+        entry.prompt_tokens = tokens.prompt_tokens
+        entry.completion_tokens = tokens.completion_tokens
+        entry.total_tokens = tokens.total_tokens
+    }
+    let ev = MetricEvent {
+        team: metric_team_name(store, entry.team_id),
+        model: entry.model.clone(),
+        provider: entry.provider.clone(),
+        outcome: normalized_log_outcome(entry),
+        prompt_tokens: entry.prompt_tokens,
+        completion_tokens: entry.completion_tokens,
+        cost_microusd: entry.cost_microusd,
+        latency_ms: elapsed,
+        has_latency: true,
+        cache_hit: is_cache_hit(result.cache),
     }
     let usage_for_key: Option<TokenUsage> = if request.key_id == 0 { .None } else { result.usage }
     hot_complete(store, dir, move entry, usage_for_key)
+    metrics_record_event(metrics, ev)
     result
 }
 
@@ -577,6 +632,7 @@ priv fn handle_v1_with_plugins(
             let access = hot_admit(store, cfg.state_dir, req.header_block, admission)
             if access.status != 200 {
                 if access.status == 429 { metrics_inc_rate_limited(metrics) }
+                record_admission_metric(metrics, metric_team_name(store, access.team_id), req.model, access.status)
                 send_client_deadline(client, admission_error(access))?
                 return
             }
@@ -643,7 +699,7 @@ priv fn handle_v1_with_plugins(
     let outcome = forward_admitted(client, store, cfg.state_dir, effective_targets, CacheForwardRequest {
         path: req.path.clone(), model: req.model.clone(), header_block: req.header_block.clone(),
         body: fwd.body, team_id: team_id, key_id: key_id, bypass: true,
-    }, admission.endpoint, cache, metrics)
+    }, admission.endpoint, cache, metrics, route_pricing(cfg.file_config, req.model))
     let _ = PluginHost.after_response(ResponseContext {
         path: req.path.clone(),
         upstream: routed.upstream.clone(),
@@ -681,7 +737,8 @@ priv fn handle_client_stateful(
         return
     }
     if request_line == "GET /metrics HTTP/1.1" {
-        send_client_deadline(client, metrics_response(metrics))?
+        let include_labeled = cfg.file_config.metrics_labeled || metrics_admin_authorized(store, cfg.state_dir, header)
+        send_client_deadline(client, metrics_response_with_options(metrics, include_labeled))?
         return
     }
     if method == "GET" && (path == "/v1/models" || path == "/openai/v1/models" || path == "/anthropic/v1/models") {
@@ -793,14 +850,16 @@ priv fn handle_client_stateful(
         let access = hot_admit(store, cfg.state_dir, header, admission)
         if access.status != 200 {
             if access.status == 429 { metrics_inc_rate_limited(metrics) }
+            record_admission_metric(metrics, metric_team_name(store, access.team_id), model, access.status)
             send_client_deadline(client, admission_error(access))?
             return
         }
         defer hot_release(store, access.key_id, access.reserved)
+        let pricing = route_pricing(cfg.file_config, model)
         let _ = forward_admitted(client, store, cfg.state_dir, targets, CacheForwardRequest {
             path: upstream_path, model: model, header_block: header, body: payload,
             team_id: access.team_id, key_id: access.key_id,
-        }, admission.endpoint, cache, metrics)
+        }, admission.endpoint, cache, metrics, pricing)
         return
     }
     if path.starts_with("/api/") {
@@ -860,7 +919,7 @@ priv fn handle_client(
         return
     }
     if request_line == "GET /metrics HTTP/1.1" {
-        send_client_deadline(client, metrics_response(metrics))?
+        send_client_deadline(client, metrics_response_with_options(metrics, cfg.file_config.metrics_labeled))?
         return
     }
     if method == "GET" && (path == "/v1/models" || path == "/openai/v1/models" || path == "/anthropic/v1/models") {
@@ -891,20 +950,44 @@ priv fn handle_client(
         return
     }
     metrics_inc_requests(metrics)
+    let pricing = route_pricing(cfg.file_config, model)
+    let timer = std.time.Timer.start()
     let outcome = forward_with_cache(
         client,
         targets,
         CacheForwardRequest {
             path: path,
-            model: model,
+            model: model.clone(),
             header_block: header,
             body: body,
         },
         cache,
         now_epoch_secs(),
     )
+    let elapsed = timer.elapsed_ms()
     metrics_inc_failovers(metrics, outcome.failovers)
     metrics_add_tokens(metrics, outcome.usage)
+    let status = if outcome.status > 0 { outcome.status } else if !outcome.forwarded { 499u64 } else { 502u64 }
+    let prompt_tokens = 0u64
+    let completion_tokens = 0u64
+    let cost_microusd = 0u64
+    if outcome.usage is .Some(tokens) {
+        prompt_tokens = tokens.prompt_tokens
+        completion_tokens = tokens.completion_tokens
+        cost_microusd = compute_cost_microusd(tokens.prompt_tokens, tokens.completion_tokens, pricing, is_cache_hit(outcome.cache))
+    }
+    metrics_record_event(metrics, MetricEvent {
+        team: "",
+        model: model.clone(),
+        provider: outcome.provider.clone(),
+        outcome: if !outcome.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
+        prompt_tokens: prompt_tokens,
+        completion_tokens: completion_tokens,
+        cost_microusd: cost_microusd,
+        latency_ms: elapsed,
+        has_latency: true,
+        cache_hit: is_cache_hit(outcome.cache),
+    })
     return
 }
 
@@ -1223,7 +1306,7 @@ test "plugin team forwarding records logs without key usage" {
             let _ = forward_admitted(client, store, dir, [], CacheForwardRequest {
                 path: "/v1/chat/completions", model: "chat", header_block: "", body: "{}",
                 team_id: 3, key_id: 0, bypass: true,
-            }, "/v1/chat/completions", cache, metrics)
+            }, "/v1/chat/completions", cache, metrics, ModelPricing {})
             let log: Option<RequestLog> = std.sync.Shared.with_mutex(store, { mut hot => hot.pending.pop_front() })
             let .Some(log) = log else {
                 assert false

@@ -26,6 +26,8 @@ pub struct RouteTarget {
 pub struct ModelRoute {
     pub model: str,
     pub targets: Vec<RouteTarget>,
+    pub input_cost_per_1m_usd: f64 = 0.0,
+    pub output_cost_per_1m_usd: f64 = 0.0,
 }
 
 @derive(std.Json)
@@ -50,6 +52,7 @@ pub struct FileGatewayConfig {
     pub cache_max_entries: u64 = 0,
     pub cache_ttl_secs: u64 = 300,
     pub cache_default_enabled: bool = false,
+    pub metrics_labeled: bool = false,
     pub mcp_servers: Vec<McpServerDef> = [],
 }
 

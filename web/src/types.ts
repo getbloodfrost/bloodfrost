@@ -1,5 +1,9 @@
 export type UserRole = "admin" | "member";
 
+export type GroupByDim = "team" | "key" | "model" | "provider" | "upstream" | "user" | "outcome" | "none";
+export type AnalyticsMetric = "tokens" | "requests" | "errors" | "cost";
+export type AnalyticsTab = "overview" | "teams" | "keys" | "models" | "providers" | "users";
+
 export interface User {
   impersonating?: boolean;
   impersonated_by?: Pick<User, "id" | "email">;
@@ -54,6 +58,7 @@ export interface VirtualKey {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  cost_microusd?: number;
   max_tokens: number;
   rpm_limit: number;
   rpm_used: number;
@@ -132,6 +137,7 @@ export interface RequestLog {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  cost_microusd?: number;
 }
 
 export interface LogPage {
@@ -171,6 +177,11 @@ export interface UsageBucket {
   total_tokens: number;
   latency_avg_ms: number;
   latency_samples: number;
+  latency_p50_ms?: number;
+  latency_p95_ms?: number;
+  cache_hits?: number;
+  failovers?: number;
+  cost_microusd?: number;
 }
 
 export interface ModelUsage {
@@ -180,6 +191,61 @@ export interface ModelUsage {
   total_tokens: number;
   latency_avg_ms: number;
   latency_samples: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  error_rate?: number;
+  latency_p50_ms?: number;
+  latency_p95_ms?: number;
+  failovers?: number;
+  cache_hits?: number;
+  cost_microusd?: number;
+  cost_usd?: number;
+}
+
+export interface DimensionStats {
+  key: string;
+  id: number;
+  label: string;
+  sublabel: string;
+  team_id: number;
+  requests: number;
+  errors: number;
+  error_rate: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost_microusd: number;
+  cost_usd: number;
+  latency_avg_ms: number;
+  latency_p50_ms: number;
+  latency_p95_ms: number;
+  latency_samples: number;
+  failovers: number;
+  cache_hits: number;
+}
+
+export interface GroupedPoint {
+  requests: number;
+  errors: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost_microusd: number;
+  latency_avg_ms: number;
+  latency_samples: number;
+}
+
+export interface GroupedSeries {
+  key: string;
+  id: number;
+  label: string;
+  sublabel: string;
+  is_other: boolean;
+  requests: number;
+  errors: number;
+  total_tokens: number;
+  cost_microusd: number;
+  points: GroupedPoint[];
 }
 
 export interface TimeSeries {
@@ -199,9 +265,27 @@ export interface TimeSeries {
     latency_p50_ms: number;
     latency_p95_ms: number;
     failovers: number;
+    latency_p99_ms?: number;
+    cache_hits?: number;
+    cache_hit_rate?: number;
+    cost_microusd?: number;
+    cost_usd?: number;
+    active_teams?: number;
+    active_keys?: number;
+    active_models?: number;
+    rollup_backed?: boolean;
   };
   by_model: ModelUsage[];
   buckets: UsageBucket[];
+  group_by?: GroupByDim;
+  by_team?: DimensionStats[];
+  by_key?: DimensionStats[];
+  by_provider?: DimensionStats[];
+  by_upstream?: DimensionStats[];
+  by_user?: DimensionStats[];
+  by_outcome?: DimensionStats[];
+  by_cache_status?: DimensionStats[];
+  grouped_series?: GroupedSeries[];
 }
 
 export interface UpstreamInfo {
@@ -216,6 +300,8 @@ export interface UpstreamInfo {
 export interface RouteInfo {
   model: string;
   targets: Array<{ upstream: string; model: string }>;
+  input_cost_per_1m_usd?: number;
+  output_cost_per_1m_usd?: number;
 }
 
 export interface McpServerInfo {

@@ -66,6 +66,21 @@ export function formatPercent(ratio: number): string {
   return `${value.toFixed(value === 0 || value === 100 ? 0 : 1)}%`;
 }
 
+export function formatUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd === 0) return "$0.00";
+  if (usd > 0 && usd < 0.01) {
+    const value = usd.toFixed(4);
+    return value === "0.0000" ? "<$0.01" : `$${value}`;
+  }
+  if (Math.abs(usd) < 1000) return `$${usd.toFixed(2)}`;
+  return `$${(usd / 1000).toFixed(1)}k`;
+}
+
+export function formatShare(part: number, total: number): string {
+  if (!Number.isFinite(part) || !Number.isFinite(total) || part <= 0 || total <= 0) return "0%";
+  return formatPercent(part / total);
+}
+
 export function plural(count: number, noun: string, many = `${noun}s`): string {
   return `${formatNumber(count)} ${count === 1 ? noun : many}`;
 }

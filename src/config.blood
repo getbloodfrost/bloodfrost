@@ -11,6 +11,7 @@ pub struct GatewayConfig {
     pub state_override: bool,
     pub zero_log: bool = false,
     pub allow_signup: bool = false,
+    pub metrics_labeled: bool = false,
     pub check_updates: bool = false,
     pub updates_disabled_by_env: bool = false,
     pub update_check_url: str = "",
@@ -54,6 +55,7 @@ Options:
   --state DIR                Persistent state directory
   --max-logs COUNT           Retain this many recent requests (default 5000)
   --allow-signup             Enable self-serve sign-up
+  --metrics-labeled          Expose per-team/model/provider labels on unauthenticated /metrics
   --check-updates            Opt in to daily release update checks (off by default)
   --config FILE              Load gateway JSON configuration
   --validate-config FILE     Validate JSON configuration without starting the server
@@ -111,6 +113,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     let state_override = false
     let zero_log = false
     let allow_signup = false
+    let metrics_labeled = false
     let check_updates = false
     let positional_port: Option<str> = .None
     let positional_models: Option<str> = .None
@@ -121,6 +124,8 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             zero_log = true
         } else if arg == "--allow-signup" {
             allow_signup = true
+        } else if arg == "--metrics-labeled" {
+            metrics_labeled = true
         } else if arg == "--check-updates" {
             check_updates = true
         } else if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--max-logs" || arg == "--state" || arg == "--config" {
@@ -172,6 +177,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             state_override: state_override,
             zero_log: zero_log,
             allow_signup: allow_signup,
+            metrics_labeled: metrics_labeled,
             check_updates: check_updates,
             file_config: empty_file_config(listen, state_dir, zero_log, allow_signup),
         })
@@ -208,6 +214,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         state_override: state_override,
         zero_log: zero_log,
         allow_signup: allow_signup,
+        metrics_labeled: metrics_labeled,
         check_updates: check_updates,
         file_config: empty_file_config(listen, state_dir, zero_log, allow_signup),
     })
@@ -246,6 +253,7 @@ pub fn validate_file_config(file: FileGatewayConfig) -> bool {
     for i in 0..file.routes.len() {
         let route = file.routes[i]
         if route.model.trim().is_empty() || route.targets.is_empty() { return false }
+        if !valid_price_per_1m(route.input_cost_per_1m_usd) || !valid_price_per_1m(route.output_cost_per_1m_usd) { return false }
         for j in 0..i {
             if file.routes[j].model == route.model { return false }
         }
@@ -416,7 +424,9 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     if cfg.config_path.is_empty() {
         let resolved = cfg.clone()
         if resolved.allow_signup { resolved.file_config.allow_signup = true }
+        if resolved.metrics_labeled { resolved.file_config.metrics_labeled = true }
         resolved.allow_signup = resolved.file_config.allow_signup
+        resolved.metrics_labeled = resolved.file_config.metrics_labeled
         resolved.bootstrap_token = bootstrap_token
         resolved.updates_disabled_by_env = dnt
         resolved.check_updates = !dnt && (resolved.check_updates || env_updates)
@@ -435,6 +445,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     if resolved.state_override { file.state_dir = resolved.state_dir.clone() }
     if resolved.zero_log { file.zero_log = true }
     if resolved.allow_signup { file.allow_signup = true }
+    if resolved.metrics_labeled { file.metrics_labeled = true }
     if !validate_file_config(file) { return .None }
     for i in 0..file.upstreams.len() {
         if file.upstreams[i].api_key.is_empty() && !file.upstreams[i].api_key_env.is_empty() {
@@ -447,6 +458,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     resolved.state_dir = file.state_dir.clone()
     resolved.zero_log = file.zero_log
     resolved.allow_signup = file.allow_signup
+    resolved.metrics_labeled = file.metrics_labeled
     resolved.models = config_model_list(file)
     resolved.file_config = file
     resolved.bootstrap_token = bootstrap_token
@@ -701,6 +713,22 @@ test "config validation loads JSON and rejects malformed or invalid config" {
         let dup_mcp = r#"{"listen":"localhost:8081","mcp_servers":[{"name":"one","addr":"http://localhost:9001","prefix":"shared"},{"name":"two","addr":"http://localhost:9002","prefix":"shared"}]}"#
         std.sys.Fs.write("/dup-mcp.json", std.bytes.of_str(dup_mcp))?
         assert read_valid_config("/dup-mcp.json").is_none()
+    }
+}
+
+test "config validation accepts valid pricing and rejects negative pricing" {
+    provide { std.sys.MemFs } {
+        let valid = r#"{"listen":"localhost:8081","upstreams":[{"name":"one","addr":"localhost:9000"}],"routes":[{"model":"public","targets":[{"upstream":"one","model":"org/one"}],"input_cost_per_1m_usd":3.0,"output_cost_per_1m_usd":15.0}]}"#
+        std.sys.Fs.write("/pricing-valid.json", std.bytes.of_str(valid))?
+        let cfg = load_gateway_config("/pricing-valid.json")?
+        assert cfg.routes[0].input_cost_per_1m_usd == 3.0
+        assert cfg.routes[0].output_cost_per_1m_usd == 15.0
+        assert validate_file_config(cfg)
+
+        let negative = r#"{"listen":"localhost:8081","upstreams":[{"name":"one","addr":"localhost:9000"}],"routes":[{"model":"public","targets":[{"upstream":"one","model":"org/one"}],"input_cost_per_1m_usd":-1.0}]}"#
+        std.sys.Fs.write("/pricing-negative.json", std.bytes.of_str(negative))?
+        let negative_cfg = load_gateway_config("/pricing-negative.json")?
+        assert !validate_file_config(negative_cfg)
     }
 }
 

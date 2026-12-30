@@ -1,0 +1,96 @@
+namespace mini_proxy
+
+priv fn valid_price_per_1m(rate: f64) -> bool {
+    rate >= 0.0 && rate <= 1000000.0
+}
+
+@derive(Copy)
+priv struct ModelPricing {
+    input_cost_per_1m_usd: f64 = 0.0,
+    output_cost_per_1m_usd: f64 = 0.0,
+}
+
+priv fn route_pricing(cfg: FileGatewayConfig, model: str) -> ModelPricing {
+    for i in 0..cfg.routes.len() {
+        let route = cfg.routes[i]
+        if route.model == model {
+            return ModelPricing {
+                input_cost_per_1m_usd: route.input_cost_per_1m_usd,
+                output_cost_per_1m_usd: route.output_cost_per_1m_usd,
+            }
+        }
+    }
+    ModelPricing {}
+}
+
+priv fn compute_cost_microusd(prompt_tokens: u64, completion_tokens: u64, pricing: ModelPricing, cache_hit: bool) -> u64 {
+    if cache_hit { return 0 }
+    if !valid_price_per_1m(pricing.input_cost_per_1m_usd) || !valid_price_per_1m(pricing.output_cost_per_1m_usd) { return 0 }
+    if pricing.input_cost_per_1m_usd == 0.0 && pricing.output_cost_per_1m_usd == 0.0 { return 0 }
+    let total = prompt_tokens.to_f64() * pricing.input_cost_per_1m_usd + completion_tokens.to_f64() * pricing.output_cost_per_1m_usd
+    if !(total > 0.0) { return 0 }
+    if total >= 18446744073709551615.0 { return std.u64.MAX }
+    (total + 0.5).to_u64()
+}
+
+priv fn microusd_to_usd(microusd: u64) -> f64 {
+    microusd.to_f64() / 1000000.0
+}
+
+test "zero model pricing produces zero cost" {
+    assert compute_cost_microusd(1000, 1000, ModelPricing {}, false) == 0
+    assert compute_cost_microusd(0, 0, ModelPricing { input_cost_per_1m_usd: 3.0 }, false) == 0
+}
+
+test "token pricing computes exact micro-USD and USD totals" {
+    let pricing = ModelPricing {
+        input_cost_per_1m_usd: 3.0,
+        output_cost_per_1m_usd: 15.0,
+    }
+    let cost = compute_cost_microusd(1000000, 1000000, pricing, false)
+    assert cost == 18000000
+    assert microusd_to_usd(cost) == 18.0
+}
+
+test "small fractional token requests round to micro-USD" {
+    let pricing = ModelPricing {
+        input_cost_per_1m_usd: 2.5,
+        output_cost_per_1m_usd: 10.0,
+    }
+    assert compute_cost_microusd(100, 50, pricing, false) == 750
+}
+
+test "cache hits and invalid model pricing produce zero cost" {
+    let pricing = ModelPricing {
+        input_cost_per_1m_usd: 2.5,
+        output_cost_per_1m_usd: 10.0,
+    }
+    assert compute_cost_microusd(100, 50, pricing, true) == 0
+    assert compute_cost_microusd(100, 50, ModelPricing { input_cost_per_1m_usd: -1.0 }, false) == 0
+    assert compute_cost_microusd(100, 50, ModelPricing { output_cost_per_1m_usd: -1.0 }, false) == 0
+    assert compute_cost_microusd(100, 50, ModelPricing { input_cost_per_1m_usd: 1000001.0 }, false) == 0
+    assert !valid_price_per_1m(-0.1)
+    assert !valid_price_per_1m(1000001.0)
+    assert valid_price_per_1m(0.0)
+    assert valid_price_per_1m(1000000.0)
+}
+
+test "route pricing finds the configured model and defaults missing routes" {
+    let cfg = FileGatewayConfig {
+        routes: [
+            ModelRoute {
+                model: "chat",
+                targets: [],
+                input_cost_per_1m_usd: 3.0,
+                output_cost_per_1m_usd: 15.0,
+            },
+            ModelRoute { model: "other", targets: [] },
+        ],
+    }
+    let found = route_pricing(cfg, "chat")
+    assert found.input_cost_per_1m_usd == 3.0
+    assert found.output_cost_per_1m_usd == 15.0
+    let missing = route_pricing(cfg, "missing")
+    assert missing.input_cost_per_1m_usd == 0.0
+    assert missing.output_cost_per_1m_usd == 0.0
+}
