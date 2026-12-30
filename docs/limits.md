@@ -92,6 +92,8 @@ Other durations use one positive integer with a suffix of `s`, `m`, `h`, `d` or 
 
 A customer ID with a supported policy creates a root team named `customer:<name>`. Its teams share that policy and customer-only keys attach directly to the root. A customer-only key with no explicit supported models is skipped to avoid inheriting another key's grants. Customer records with no supported policy are skipped. Existing team and key policies stay unchanged on re-import. Resolve reported name conflicts and missing links before using the imported keys. Each owner gets its own usage window. To pool a budget across teams, assign the budget to their common parent.
 
+Use `--dry-run` and review `skipped` before migrating. A malformed policy catalog or a non-string policy reference appears in the report and can leave an imported key without the intended cap.
+
 The report lists budgets and rate limits that no newly imported owner consumed. It also identifies ambiguous owners, unsupported provider and model policies, and extra windows beyond the eight-window limit. This includes provider-specific `rate_limit_id` references even when a key independently uses the same rate limit. Configure replacement policies before enabling affected keys. For SQLite migrations, regenerate the export with the current extractor so owner alignment, budget ownership, fiscal settings and provider references survive extraction.
 
 Configure route prices before using imported spend limits. Only requests admitted with a gateway key, including Playground calls, participate in key-based accounting. A plugin-only identity without a virtual key cannot charge a shared limit. It is denied access to a team with active team or parent limits. Use native key admission for those teams.

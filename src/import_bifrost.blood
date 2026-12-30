@@ -434,6 +434,17 @@ priv fn valid_owner_alignment(node: std.json.DocNode, name: str, kind: str, mut 
     false
 }
 
+priv fn import_policy_ref(node: std.json.DocNode, name: str, kind: str, mut report: ImportReport) -> str {
+    let field = "${kind}_id"
+    let .Some(value) = node.get(field) else { return "" }
+    if value.is_null() { return "" }
+    if value.as_str() is .Some(id) { return id }
+    push_skip(mut report, ImportSkipItem {
+        kind: kind.clone(), name: "$name/$field", reason: "expected a string policy ID",
+    })
+    ""
+}
+
 priv fn import_policy(node: std.json.DocNode, name: str, owner_field: str, mut catalog: ImportCatalog,
     mut report: ImportReport) -> ImportedPolicy {
     let policy = ImportedPolicy {}
@@ -442,7 +453,7 @@ priv fn import_policy(node: std.json.DocNode, name: str, owner_field: str, mut c
         aligned: bool_field(node, "calendar_aligned", false),
     }
     import_embedded_caps(node, name, "rate_limit", owner, mut policy, mut report)
-    let rate_id = str_field(node, "rate_limit_id")
+    let rate_id = import_policy_ref(node, name, "rate_limit", mut report)
     if !rate_id.is_empty() {
         let found = for i in 0..catalog.rates.len() {
             if catalog.rates[i].id != rate_id { continue }
@@ -458,7 +469,7 @@ priv fn import_policy(node: std.json.DocNode, name: str, owner_field: str, mut c
         }
     }
     import_embedded_caps(node, name, "budget", owner, mut policy, mut report)
-    let budget_id = str_field(node, "budget_id")
+    let budget_id = import_policy_ref(node, name, "budget", mut report)
     let resolved = budget_id.is_empty()
     for i in 0..catalog.budgets.len() {
         let budget = catalog.budgets[i]
@@ -823,6 +834,13 @@ priv fn import_governance(
 
     let catalog = ImportCatalog {}
     report_nested_limits(gov, "governance", mut report)
+    for field in ["budgets", "rate_limits"] {
+        let .Some(value) = gov.get(field) else { continue }
+        if value.is_null() || value.is_array() { continue }
+        push_skip(mut report, ImportSkipItem {
+            kind: "governance", name: "governance/$field", reason: "expected an array of policies",
+        })
+    }
     if gov.get("budgets") is .Some(budgets) && budgets.is_array() {
         let elems = budgets.elems()
         loop {

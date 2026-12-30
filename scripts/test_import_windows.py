@@ -65,6 +65,16 @@ def check(binary: Path, driver: str):
             ],
         }}))
         importer = [binary, "import-bifrost", "--storage", driver, "--input", bundle, "--state", td]
+        original = bundle.read_text()
+        bundle.write_text(json.dumps({"governance": {
+            "budgets": {}, "rate_limits": "invalid",
+            "teams": [{"id": "test", "name": "Trial", "allowed_models": ["chat"], "rate_limit_id": 45}],
+            "virtual_keys": [key("broken-ref", team_id="test", budget_id=12, rate_limit_id=False)],
+        }}))
+        preview = json.loads(subprocess.check_output([*importer, "--dry-run"]))
+        assert {"governance/budgets", "governance/rate_limits", "Trial/rate_limit_id",
+                "broken-ref/budget_id", "broken-ref/rate_limit_id"} <= {row["name"] for row in preview["skipped"]}, preview
+        bundle.write_text(original)
         for extra in (["--dry-run"], []):
             report = json.loads(subprocess.check_output([*importer, *extra]))
             skipped = report["skipped"]
