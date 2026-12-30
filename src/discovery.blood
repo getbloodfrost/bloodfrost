@@ -1,0 +1,104 @@
+namespace mini_proxy
+
+priv const DISCOVERY_TIMEOUT_MS: u64 = 3000
+priv const DISCOVERY_BODY_BYTES: u64 = 2097152
+priv const DISCOVERY_MAX_IDS: u64 = 1024
+
+@derive(std.Json)
+priv struct ProviderModels {
+    upstream: str,
+    models: Vec<str> = [],
+    has_more: bool = false,
+}
+
+// Return only model IDs. Metadata, cursors and upstream error bodies are private.
+priv fn catalog_models(body: str, name: str, api_key: str) -> Option<ProviderModels> {
+    let doc = std.json.Doc.parse(body) ?? return .None
+    let root = doc.root()
+    if root.get("error").is_some() { return .None }
+    let .Some(data) = root.get("data") else { return .None }
+    if !data.is_array() { return .None }
+    let catalog = ProviderModels {
+        upstream: name.clone(),
+        has_more: doc_bool(root, "has_more") || !doc_str(root, "next_page_token").is_empty(),
+    }
+    let items = data.elems()
+    let seen = Set.new<str>()
+    loop {
+        let .Some(item) = items.next(data) else { break }
+        if catalog.models.len() >= DISCOVERY_MAX_IDS {
+            catalog.has_more = true
+            break
+        }
+        let id = doc_str(item, "id")
+        if id.trim().is_empty() || id.len() > 512 || (!api_key.is_empty() && id.contains(api_key)) { return .None }
+        for i in 0..id.len() {
+            if id.byte(i) < 32 || id.byte(i) == 127 { return .None }
+        }
+        if seen.insert(id.clone()) { catalog.models.push(id) }
+    }
+    .Some(catalog)
+}
+
+priv fn fetch_provider_models(client: std.os.Fd, u: UpstreamDef, key: str) -> Option<ProviderModels>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
+    let .Some(ep) = resolve_upstream_endpoint(u) else { return .None }
+    let path = build_upstream_request_path(UpstreamPathSpec {
+        provider: u.provider.clone(), host: ep.host.clone(), base_path: ep.base_path.clone(),
+        client_path: "/v1/models", api_version: u.api_version.clone(),
+    })
+    if !path.starts_with("/") || path.contains("\r") || path.contains("\n") || path.contains(" ") { return .None }
+    let auth = provider_auth_headers(u.provider, key, u.anthropic_version)
+    let head = "GET $path HTTP/1.1\r\nHost: ${endpoint_host_header(ep)}\r\n${auth}Connection: close\r\n\r\n"
+    if head.len() > MAX_LINE { return .None }
+    let timer = std.time.Timer.start()
+    let .Some(conn) = dial_endpoint(ep, DISCOVERY_TIMEOUT_MS) else { return .None }
+    let (active, sent) = send_upstream_timed(move conn, head, "", timer, DISCOVERY_TIMEOUT_MS)
+    if !sent {
+        upstream_close(move active)
+        return .None
+    }
+    let .Some(reply) = read_buffered_reply(client, move active, timer, BufferedReplyLimits {
+        timeout_ms: DISCOVERY_TIMEOUT_MS, body_bytes: DISCOVERY_BODY_BYTES, reject_no_store: false,
+    }) else { return .None }
+    catalog_models(reply, u.name, key)
+}
+
+priv fn discover_models(client: std.os.Fd, cfg: FileGatewayConfig, body: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
+    let bad = json_error("400 Bad Request", "invalid_upstream", "Choose a configured upstream.")
+    if body.len() > MAX_LINE { return bad }
+    let doc = std.json.Doc.parse(body) ?? return bad
+    let root = doc.root()
+    if !root.is_object() || root.len() != 1 { return bad }
+    let name = doc_str(root, "upstream")
+    for u in cfg.upstreams {
+        if u.name != name { continue }
+        let key = sanitize_header_value(u.api_key)
+        if key.is_empty() && (!u.api_key.is_empty() || !u.api_key_env.is_empty()) {
+            return json_error("409 Conflict", "missing_credential", "The configured credential is missing. Check the upstream configuration.")
+        }
+        let .Some(catalog) = fetch_provider_models(client, u, key) else {
+            return json_error("502 Bad Gateway", "discovery_failed", "Could not read the upstream model list. Check the endpoint, credentials and model listing support.")
+        }
+        return private_json_response("200 OK", std.json.encode(catalog))
+    }
+    bad
+}
+
+test "model discovery accepts empty catalogs and strips metadata" {
+    let .Some(empty) = catalog_models(r#"{"data":[]}"#, "local", "") else {
+        assert false
+        return
+    }
+    assert empty.models.is_empty() && !empty.has_more
+    let .Some(page) = catalog_models(r#"{"data":[{"id":"a","owner":"secret"}],"next_page_token":"secret"}"#, "local", "secret") else {
+        assert false
+        return
+    }
+    assert page.has_more && page.models.len() == 1 && page.models[0] == "a"
+    assert !std.json.encode(page).contains("secret")
+    for invalid in [r#"{"data":[{"id":"a\n"}]}"#, r#"{"data":[{}]}"#, r#"{"data":[{"id":"secret"}]}"#, r#"{"data":[],"error":"denied"}"#] {
+        assert catalog_models(invalid, "local", "secret").is_none()
+    }
+}

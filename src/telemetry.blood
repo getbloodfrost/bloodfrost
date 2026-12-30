@@ -1,0 +1,226 @@
+namespace mini_proxy
+
+// Send only fixed-schema metadata. Endpoint paths belong to the operator,
+// never to the inference client. Prompts, credentials and headers stay local.
+@derive(std.Json)
+pub struct TelemetryConfig {
+    pub otlp_endpoint: str = "",
+    pub clickhouse_endpoint: str = "",
+    pub otlp_token_env: str = "",
+    pub clickhouse_token_env: str = "",
+}
+
+priv fn telemetry_enabled(cfg: TelemetryConfig) -> bool {
+    !cfg.otlp_endpoint.is_empty() || !cfg.clickhouse_endpoint.is_empty()
+}
+
+priv fn valid_telemetry(cfg: TelemetryConfig) -> bool {
+    for url in [cfg.otlp_endpoint.clone(), cfg.clickhouse_endpoint.clone()] {
+        if url.is_empty() { continue }
+        if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+        if url.contains("#") || url.contains("?") || url.contains("@") || parse_endpoint(url, false).is_none() {
+            return false
+        }
+        for i in 0..url.len() {
+            if url.byte(i) <= 32 || url.byte(i) >= 127 { return false }
+        }
+    }
+    (cfg.otlp_token_env.is_empty() || !cfg.otlp_endpoint.is_empty()) &&
+        (cfg.clickhouse_token_env.is_empty() || !cfg.clickhouse_endpoint.is_empty())
+}
+
+priv fn incoming_trace(cfg: TelemetryConfig, headers: str) -> Option<std.log.SpanContext> {
+    if cfg.otlp_endpoint.is_empty() { return .None }
+    let .Some(value) = strict_request_header(headers, "traceparent") else { return .None }
+    // A proxy can combine repeated fields. Never interpret a list as one parent.
+    if value.contains(",") { return .None }
+    std.log.SpanContext.parse_traceparent(value)
+}
+
+// Keep trace identity outside the ClickHouse row and metric dimensions.
+priv struct InferenceEvent {
+    row: InferenceRow,
+    parent: Option<std.log.SpanContext>,
+}
+
+@derive(std.Json)
+priv struct InferenceRow {
+    end_ns: u64,
+    model: str,
+    provider: str,
+    outcome: str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost_microusd: u64,
+    latency_ms: u64,
+    cache_hit: bool,
+}
+
+priv const EXPORT_TIMEOUT_MS: u64 = 1000
+
+priv fn telemetry_post(url: str, token: str, payload: str, clickhouse: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let .Some(ep) = parse_endpoint(url, false) else { return false }
+    let timer = std.time.Timer.start()
+    let .Some(conn) = dial_endpoint(ep, EXPORT_TIMEOUT_MS) else { return false }
+    let path = if ep.base_path.is_empty() { "/" } else { ep.base_path.clone() }
+    let host = endpoint_host_header(ep)
+    let auth = if token.is_empty() { "" } else { "Authorization: Bearer $token\r\n" }
+    let mime = if clickhouse { "text/plain" } else { "application/json" }
+    let len = payload.len()
+    let head = "POST $path HTTP/1.1\r\nHost: $host\r\nContent-Type: $mime\r\n${auth}Content-Length: $len\r\nConnection: close\r\n\r\n"
+    let (writer, sent) = send_upstream_timed(move conn, head, payload, timer, EXPORT_TIMEOUT_MS)
+    if !sent {
+        upstream_close(move writer)
+        return false
+    }
+    let .Ok(reply) = read_bounded_http_response(move writer, timer, EXPORT_TIMEOUT_MS) else { return false }
+    reply.starts_with("HTTP/1.1 2") || reply.starts_with("HTTP/1.0 2")
+}
+
+priv fn otlp_attribute(key: str, value: str) -> str {
+    let v = std.json.encode(value)
+    "{\"key\":\"$key\",\"value\":{\"stringValue\":$v}}"
+}
+
+priv fn otlp_spans(events: Vec<InferenceEvent>) -> str needs { std.sys.Random } {
+    let body = r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"bloodfrost"}}]},"scopeSpans":[{"scope":{"name":"mini_proxy"},"spans":["#
+    for i in 0..events.len() {
+        let ev = events[i].row
+        let trace = if events[i].parent is .Some(parent) {
+            parent.trace_id.to_hex()
+        } else {
+            random_hex(16) ?? return ""
+        }
+        let span = random_hex(8) ?? return ""
+        let end = ev.end_ns
+        let start = if ev.latency_ms < end / 1000000 { end - ev.latency_ms * 1000000 } else { 0u64 }
+        let code = if ev.outcome == "ok" { 1u64 } else { 2u64 }
+        if i > 0 { body.push(",") }
+        body.push("{\"traceId\":\"$trace\",\"spanId\":\"$span\",\"name\":\"inference\",\"kind\":2,")
+        if events[i].parent is .Some(parent) {
+            let parent_id = parent.span_id.to_hex()
+            let flags = parent.flags.to_u64()
+            body.push("\"parentSpanId\":\"$parent_id\",\"flags\":$flags,")
+        }
+        body.push("\"startTimeUnixNano\":\"$start\",\"endTimeUnixNano\":\"$end\",\"status\":{\"code\":$code},\"attributes\":[")
+        body.push(otel_event_attributes(ev))
+        let input = ev.prompt_tokens
+        let output = ev.completion_tokens
+        body.push(",{\"key\":\"gen_ai.usage.input_tokens\",\"value\":{\"intValue\":\"$input\"}}")
+        body.push(",{\"key\":\"gen_ai.usage.output_tokens\",\"value\":{\"intValue\":\"$output\"}}]}")
+    }
+    body.push("]}]}]}")
+    body
+}
+
+priv fn otel_event_attributes(ev: InferenceRow) -> str {
+    let attrs = otlp_attribute("gen_ai.request.model", ev.model)
+    attrs.push(",")
+    attrs.push(otlp_attribute("gen_ai.provider.name", ev.provider))
+    attrs.push(",")
+    attrs.push(otlp_attribute("bloodfrost.outcome", ev.outcome))
+    attrs
+}
+
+priv fn otlp_metrics(events: Vec<InferenceEvent>, start_ns: u64, end_ns: u64) -> str {
+    let input = 0u64
+    let output = 0u64
+    let cost = 0u64
+    for ev in events {
+        input = sat_add_u64(input, ev.row.prompt_tokens)
+        output = sat_add_u64(output, ev.row.completion_tokens)
+        cost = sat_add_u64(cost, ev.row.cost_microusd)
+    }
+    let body = r#"{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"bloodfrost"}}]},"scopeMetrics":[{"scope":{"name":"mini_proxy"},"metrics":["#
+    let names = ["requests", "input_tokens", "output_tokens", "cost_microusd"]
+    let totals = [events.len(), input, output, cost]
+    for i in 0..names.len() {
+        if i > 0 { body.push(",") }
+        let name = names[i]
+        let total = totals[i]
+        body.push("{\"name\":\"bloodfrost.$name\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[")
+        body.push("{\"startTimeUnixNano\":\"$start_ns\",\"timeUnixNano\":\"$end_ns\",\"asInt\":\"$total\"}]}}")
+    }
+    body.push("]}]}]}")
+    body
+}
+
+priv fn export_telemetry(cfg: GatewayConfig, events: Vec<InferenceEvent>, start_ns: u64, end_ns: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let errors = 0u64
+    let settings = cfg.file_config.telemetry.clone()
+    if !settings.otlp_endpoint.is_empty() {
+        let base = trim_trailing_slash(settings.otlp_endpoint)
+        let spans = otlp_spans(events)
+        if spans.is_empty() || !telemetry_post("$base/v1/traces", cfg.otlp_token, spans, false) { errors += 1 }
+        if !telemetry_post("$base/v1/metrics", cfg.otlp_token, otlp_metrics(events, start_ns, end_ns), false) {
+            errors += 1
+        }
+    }
+    if !settings.clickhouse_endpoint.is_empty() {
+        let body = "INSERT INTO bloodfrost_logs FORMAT JSONEachRow\n"
+        for ev in events {
+            body.push(std.json.encode(ev.row))
+            body.push("\n")
+        }
+        if !telemetry_post(settings.clickhouse_endpoint, cfg.clickhouse_token, body, true) { errors += 1 }
+    }
+    errors
+}
+
+priv fn telemetry_time() -> u64 needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    if now <= 0 { 0 } else { now.to_u64() }
+}
+
+priv fn drain_metrics(cfg: GatewayConfig, metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, previous: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let batch = std.sync.Shared.with_mutex(metrics, { mut snap =>
+        let taken: Vec<InferenceEvent> = []
+        std.mem.swap(mut taken, mut snap.pending)
+        taken
+    })
+    let now = telemetry_time()
+    if !batch.is_empty() {
+        let errors = export_telemetry(cfg, batch, previous, now)
+        if errors > 0 {
+            std.sync.Shared.with_mutex(metrics, { mut snap => snap.export_failures = sat_add_u64(snap.export_failures, errors) })
+        }
+    }
+    now
+}
+
+priv fn telemetry_loop(cfg: GatewayConfig, metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if !telemetry_enabled(cfg.file_config.telemetry) { return }
+    let since = telemetry_time()
+    loop {
+        std.sys.Clock.sleep(std.time.millis(250))
+        since = drain_metrics(cfg, metrics, since)
+        if std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(metrics, { mut snap => snap.export_stopping }) { return }
+    }
+}
+
+priv fn run_stateful_exporter(cfg: GatewayConfig, metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    provide { std.sys.Poll.Live } { telemetry_loop(cfg, metrics) }
+}
+
+test "OTLP accepts a single W3C parent only when tracing is enabled" {
+    let tracing = TelemetryConfig { otlp_endpoint: "http://localhost:4318" }
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let span = "00f067aa0ba902b7"
+    let value = "00-$trace-$span-01"
+    let headers = "TraceParent: $value\r\n"
+    assert incoming_trace(TelemetryConfig { clickhouse_endpoint: "http://localhost:8123" }, headers).is_none()
+    assert incoming_trace(tracing, "${headers}traceparent: $value").is_none()
+    for bad in ["$value-extra", "$value,$value", "01-$trace-$span-01-future,$value", "00-$trace-$span-gg"] {
+        assert incoming_trace(tracing, "traceparent: $bad").is_none()
+    }
+    let .Some(parent) = incoming_trace(tracing, "traceparent: 01-$trace-$span-01-extension") else {
+        assert false
+        return
+    }
+    assert parent.trace_id.to_hex() == trace && parent.span_id.to_hex() == span && parent.is_sampled()
+}

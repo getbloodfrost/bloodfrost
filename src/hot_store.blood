@@ -4,6 +4,7 @@ namespace mini_proxy
 // with the process, so an unfinished request can never lock a key for good.
 @derive(Copy)
 priv struct TokenReservation {
+    cost: u64 = 0,
     key_id: u64,
     amount: u64,
 }
@@ -117,6 +118,7 @@ priv fn merge_usage(mut state: GatewayState, local: GatewayState, base: Vec<Virt
             key_index(state, key.id) ?? continue
         }
         let prev = base_key_by_id(base, key.id, i) ?? VirtualKey { id: key.id, team_id: key.team_id, name: "", secret_hash: "", revoked: false }
+        merge_limit_usage(mut state.keys[at], key, prev)
         state.keys[at].requests = sat_add_u64(state.keys[at].requests, counter_delta(key.requests, prev.requests))
         state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, counter_delta(key.prompt_tokens, prev.prompt_tokens))
         state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, counter_delta(key.completion_tokens, prev.completion_tokens))
@@ -180,6 +182,7 @@ priv fn refresh_store_sql_locked(store: view std.sync.Shared<std.sync.Mutex<HotS
 priv fn apply_pending_usage_deltas(mut state: GatewayState, deltas: Vec<PendingUsageDelta>) {
     for d in deltas {
         if key_index(state, d.key_id) is .Some(at) {
+            record_limit_completion(mut state, at, d.last_used_at, d.total_tokens, d.cost_microusd)
             state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, d.prompt_tokens)
             state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, d.completion_tokens)
             state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, d.total_tokens)
@@ -426,17 +429,17 @@ priv fn enqueue(mut hot: HotStore, move log: RequestLog) needs { std.sys.Clock }
 priv const RESERVATION_GRACE_MS: u64 = 100
 
 priv fn hold_reservation(mut hot: HotStore, access: Admission) {
-    if access.reserved == 0 { return }
-    hot.reservations.push(TokenReservation { key_id: access.key_id, amount: access.reserved })
+    if access.reserved == 0 && access.reserved_cost == 0 { return }
+    hot.reservations.push(TokenReservation { key_id: access.key_id, amount: access.reserved, cost: access.reserved_cost })
 }
 
 // Every admission pairs with exactly one release, deferred by the caller so
 // that rejections, disconnects and I/O failures cannot leak budget.
-priv fn hot_release(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, key_id: u64, amount: u64) {
-    if amount == 0 { return }
+priv fn hot_release(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, key_id: u64, amount: u64, cost: u64) {
+    if amount == 0 && cost == 0 { return }
     std.sync.Shared.with_mutex(store, { mut hot =>
         for i in 0..hot.reservations.len() {
-            if hot.reservations[i].key_id == key_id && hot.reservations[i].amount == amount {
+            if hot.reservations[i].key_id == key_id && hot.reservations[i].amount == amount && hot.reservations[i].cost == cost {
                 let _ = hot.reservations.swap_remove(i) catch {
                     std.NotFound { .. } => return
                 }
@@ -630,6 +633,7 @@ priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
         let done = std.sync.Shared.with_mutex(store, { mut hot =>
             if hot.draining || hot.shared_files { return false }
             let entry = log.clone()
+            entry.timestamp = now_epoch_secs()
             if usage is .Some(tokens) {
                 let clamped = TokenUsage {
                     prompt_tokens: clamp_ingest_u64(tokens.prompt_tokens),
@@ -668,9 +672,17 @@ priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     let (path, query) = split_path_query(raw)
     let header = request.header_block
     let error = json_error("500 Internal Server Error", "state_error", "state unavailable")
-    if method == "GET" && (path == "/api/virtual-keys" || path.starts_with("/api/governance/")) {
+    if method == "GET" && (path == "/api/teams" || path == "/api/virtual-keys" || path.starts_with("/api/governance/")) {
         if Storage.is_sql() {
             refresh_store_sql(store) ?? return .Some(error)
+        }
+        if path == "/api/governance/virtual-keys/quota" {
+            return .Some(std.sync.Shared.with_mutex(store, { mut hot =>
+                if !Storage.is_sql() {
+                    refresh_store(dir, mut hot) ?? return error.clone()
+                }
+                key_quota(hot.state, header, hot.reservations)
+            }))
         }
         let snapshot: Option<GatewayState> = std.sync.Shared.with_mutex(store, { mut hot =>
             if !Storage.is_sql() {
@@ -679,6 +691,7 @@ priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
             .Some(hot.state.clone())
         })
         let .Some(state) = snapshot else { return .Some(error) }
+        if path == "/api/teams" { return .Some(list_teams(state, header)) }
         if path == "/api/virtual-keys" || path == "/api/governance/usage" {
             return .Some(key_list(state, header, path == "/api/governance/usage"))
         }
@@ -808,7 +821,7 @@ priv fn reservation_fixture(dir: str, limit: u64) -> HotStore
 priv fn finish_fixture(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, access: Admission, usage: Option<TokenUsage>)
     needs { Storage, std.sys.Fs, std.sys.Clock } {
     hot_complete(store, dir, RequestLog { id: 0, key_id: 4, team_id: 3, model: "chat", status: 200 }, usage)
-    hot_release(store, access.key_id, access.reserved)
+    hot_release(store, access.key_id, access.reserved, access.reserved_cost)
 }
 
 test "capped keys cannot overspend while requests are in flight" {
@@ -861,7 +874,7 @@ test "generous caps admit concurrent requests and releases pair with admissions"
                 held.push(access)
             }
             // Releasing one request must not free a neighbour's reservation.
-            hot_release(store, held[0].key_id, held[0].reserved)
+            hot_release(store, held[0].key_id, held[0].reserved, held[0].reserved_cost)
             assert std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.len() }) == 15
             let large = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat", tokens: 2000000 }
             assert hot_admit(store, dir, header, large).status == 200

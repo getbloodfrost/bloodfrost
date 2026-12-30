@@ -1,0 +1,224 @@
+namespace mini_proxy
+
+// The prompt library shares the gateway state transaction. Bound both the
+// number of rows and their total text to keep state snapshots manageable.
+priv const PROMPT_TEXT_BYTES: u64 = 65536
+priv const PROMPT_VERSIONS: u64 = 64
+priv const PROMPTS_PER_TEAM: u64 = 64
+priv const PROMPTS_PER_GATEWAY: u64 = 256
+priv const PROMPT_TEAM_BYTES: u64 = 1048576
+priv const PROMPT_GATEWAY_BYTES: u64 = 4194304
+
+@derive(std.Json)
+pub struct PromptVersion {
+    pub version: u64,
+    pub content: str,
+    pub created_at: u64,
+}
+
+@derive(std.Json)
+pub struct TeamPrompt {
+    pub id: u64,
+    pub team_id: u64,
+    pub name: str,
+    pub versions: Vec<PromptVersion>,
+    pub deployed_version: u64 = 0,
+    pub deployment_revision: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct PromptCreate {
+    team_id: u64,
+    name: str,
+    content: str,
+}
+
+@derive(std.Json)
+priv struct PromptAppend {
+    base_version: u64,
+    content: str,
+}
+
+priv fn prompt_missing() -> str {
+    json_error("404 Not Found", "not_found", "Prompt not found.")
+}
+
+priv fn prompt_capacity_error() -> str {
+    json_error("409 Conflict", "prompt_capacity", "Prompt library limit reached. Delete an unused prompt before adding more.")
+}
+
+priv fn prompt_access(state: GatewayState, team_id: u64, actor: User, write: bool) -> bool {
+    let .Some(at) = team_index(state, team_id) else { return false }
+    if is_admin(actor.role) { return true }
+    let .Some(role) = team_member_role(state.teams[at], actor.id) else { return false }
+    !write || role == "admin"
+}
+
+priv fn visible_prompt_index(state: GatewayState, id: u64, actor: User) -> Option<u64> {
+    for i in 0..state.prompts.len() {
+        let prompt = state.prompts[i]
+        if prompt.id == id && prompt_access(state, prompt.team_id, actor, false) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn list_prompts(state: GatewayState, headers: str) -> str needs { std.sys.Clock } {
+    let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
+    let visible: Vec<TeamPrompt> = []
+    for prompt in state.prompts {
+        if prompt_access(state, prompt.team_id, actor, false) {
+            visible.push(prompt.clone())
+        }
+    }
+    let encoded = std.json.encode(visible)
+    private_json_response("200 OK", "{\"prompts\":$encoded}")
+}
+
+priv fn valid_prompt_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 || name.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn check_prompt_capacity(state: GatewayState, team_id: u64, content: str, creating: bool) -> Option<str> {
+    if content.len() > PROMPT_TEXT_BYTES || content.trim().is_empty() {
+        return .Some(json_error("400 Bad Request", "invalid_prompt", "Content must be nonblank and at most 65536 UTF-8 bytes."))
+    }
+    let team_count = 0u64
+    let team_bytes = content.len()
+    let gateway_bytes = content.len()
+    for prompt in state.prompts {
+        if prompt.team_id == team_id { team_count += 1 }
+        for revision in prompt.versions {
+            gateway_bytes = sat_add_u64(gateway_bytes, revision.content.len())
+            if prompt.team_id == team_id { team_bytes = sat_add_u64(team_bytes, revision.content.len()) }
+        }
+    }
+    if creating && (team_count >= PROMPTS_PER_TEAM || state.prompts.len() >= PROMPTS_PER_GATEWAY) {
+        return .Some(prompt_capacity_error())
+    }
+    if team_bytes > PROMPT_TEAM_BYTES || gateway_bytes > PROMPT_GATEWAY_BYTES {
+        return .Some(prompt_capacity_error())
+    }
+    .None
+}
+
+// Only identifiers and version numbers belong in the audit stream.
+priv fn prompt_audit(mut state: GatewayState, actor: User, token: str, action: str, at: u64) needs { std.sys.Clock } {
+    let id = state.prompts[at].id
+    let team = state.prompts[at].team_id
+    let version = state.prompts[at].versions.len()
+    let impersonator = impersonated_by_for_session(state, token)
+    add_audit(mut state, AuditDetails {
+        actor: actor.email.clone(), action: action.clone(), target: decimal(id),
+        detail: "team=$team version=$version", impersonated_by: impersonator,
+    })
+}
+
+priv fn create_prompt(dir: str, headers: str, body: str) -> str
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let request: PromptCreate = std.json.decode(body)?
+    let token = session_credential(headers)
+    storage_transact(dir, { mut state =>
+        let .Some(actor) = principal(state, token) else { return unauthorized() }
+        if !prompt_access(state, request.team_id, actor, true) { return forbidden() }
+        let name = request.name.trim()
+        if !valid_prompt_name(name) {
+            return json_error("400 Bad Request", "invalid_prompt_name", "Choose a single-line name of 1 to 128 UTF-8 bytes.")
+        }
+        for prompt in state.prompts {
+            if prompt.team_id == request.team_id && std.text.eq_ignore_ascii_case(prompt.name, name) {
+                return json_error("409 Conflict", "prompt_exists", "This team already has a prompt with that name.")
+            }
+        }
+        if check_prompt_capacity(state, request.team_id, request.content, true) is .Some(error) { return error }
+        let id = allocate_id(mut state)
+        let at = state.prompts.len()
+        state.prompts.push(TeamPrompt {
+            id: id, team_id: request.team_id, name: name.clone(),
+            versions: [PromptVersion { version: 1, content: request.content.clone(), created_at: now_epoch_secs() }],
+        })
+        prompt_audit(mut state, actor, token, "prompt.create", at)
+        private_json_response("201 Created", std.json.encode(state.prompts[at]))
+    })?
+}
+
+priv fn append_prompt_version(dir: str, headers: str, id: u64, body: str) -> str
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let request: PromptAppend = std.json.decode(body)?
+    let token = session_credential(headers)
+    storage_transact(dir, { mut state =>
+        let .Some(actor) = principal(state, token) else { return unauthorized() }
+        let .Some(at) = visible_prompt_index(state, id, actor) else { return prompt_missing() }
+        let team = state.prompts[at].team_id
+        if !prompt_access(state, team, actor, true) { return forbidden() }
+        let current = state.prompts[at].versions.len()
+        if current != request.base_version {
+            return json_error("409 Conflict", "version_conflict", "This prompt changed. Reload the latest version before saving.")
+        }
+        if current >= PROMPT_VERSIONS {
+            return json_error("409 Conflict", "version_limit", "This prompt has 64 versions. Create a new prompt to continue.")
+        }
+        if check_prompt_capacity(state, team, request.content, false) is .Some(error) { return error }
+        state.prompts[at].versions.push(PromptVersion {
+            version: current + 1, content: request.content.clone(), created_at: now_epoch_secs(),
+        })
+        prompt_audit(mut state, actor, token, "prompt.version", at)
+        private_json_response("201 Created", std.json.encode(state.prompts[at]))
+    })?
+}
+
+priv fn delete_prompt(dir: str, headers: str, id: u64) -> str
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let token = session_credential(headers)
+    storage_transact(dir, { mut state =>
+        let .Some(actor) = principal(state, token) else { return unauthorized() }
+        let .Some(at) = visible_prompt_index(state, id, actor) else { return prompt_missing() }
+        if !prompt_access(state, state.prompts[at].team_id, actor, true) { return forbidden() }
+        if state.prompts[at].deployed_version > 0 {
+            return json_error("409 Conflict", "prompt_deployed", "Stop the deployment before deleting this prompt.")
+        }
+        prompt_audit(mut state, actor, token, "prompt.delete", at)
+        state.prompts.retain({ prompt => prompt.id != id })
+        json_response("200 OK", "{\"ok\":true}")
+    })?
+}
+
+test "prompt library content capacity includes history and separates teams" {
+    let state = empty_state()
+    let content = "x"
+    for _ in 0..16 {
+        let copy = content.clone()
+        content.push(copy)
+    }
+    assert content.len() == PROMPT_TEXT_BYTES
+    let history: Vec<PromptVersion> = []
+    for i in 0..16 {
+        history.push(PromptVersion { version: i + 1, content: content.clone(), created_at: 1 })
+    }
+    for i in 0..4 {
+        assert check_prompt_capacity(state, i + 1, content, true).is_none()
+        state.prompts.push(TeamPrompt { id: i + 1, team_id: i + 1, name: "test", versions: history.clone() })
+        assert check_prompt_capacity(state, i + 1, "x", false).is_some()
+    }
+    assert check_prompt_capacity(state, 5, "x", true).is_some()
+    state.prompts.retain({ prompt => prompt.team_id != 4 })
+    assert check_prompt_capacity(state, 5, "x", true).is_none()
+}
+
+test "prompt library count limits do not block adding a revision" {
+    let state = empty_state()
+    for i in 0..PROMPTS_PER_GATEWAY {
+        let team_id = i / PROMPTS_PER_TEAM + 1
+        assert check_prompt_capacity(state, team_id, "body", true).is_none()
+        state.prompts.push(TeamPrompt {
+            id: i + 1, team_id: team_id, name: decimal(i),
+            versions: [PromptVersion { version: 1, content: "body", created_at: 1 }],
+        })
+        if i + 1 == PROMPTS_PER_TEAM { assert check_prompt_capacity(state, 1, "next", true).is_some() }
+    }
+    assert check_prompt_capacity(state, 5, "next", true).is_some()
+    assert check_prompt_capacity(state, 1, "next", false).is_none()
+}

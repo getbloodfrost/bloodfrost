@@ -1,6 +1,8 @@
 namespace mini_proxy
 
 pub struct GatewayConfig {
+    pub otlp_token: str = "",
+    pub clickhouse_token: str = "",
     pub max_logs: u64 = LOG_RETENTION,
     pub listen: str,
     pub upstream: str,
@@ -88,14 +90,20 @@ Environment:
   DO_NOT_TRACK                Set to 1 to disable all release update checks globally
 
 Config JSON:
-  listen, state_dir, storage, upstreams, routes, cache_max_entries,
-  cache_ttl_secs, cache_default_enabled, mcp_servers, allow_signup,
+  listen, state_dir, storage, upstreams, routes, required_headers, cache_max_entries,
+  cache_ttl_secs, cache_default_enabled, semantic_cache, telemetry, mcp_servers, allow_signup,
   default_signup_team_ids, default_signup_team
 
   storage: {"driver":"sqlite|postgres|file","path":"","dsn_env":"BLOODFROST_DATABASE_URL","log_retention_days":365,"rollup_retention_days":365,"pool_max_size":16,"sqlite_readers":4}
 
-  upstreams: [{"name":"name","addr":"host:port"}]
+  upstreams: [{"name":"name","addr":"host:port","rpm_limit":0}]
+  Optional rpm_limit caps upstream attempts per minute per process. Zero is unlimited.
+  Providers: openai_compat, openai, anthropic, gemini, azure_openai, openrouter,
+             groq, together, mistral, deepseek, xai, cerebras, fireworks, perplexity, ollama
   routes: [{"model":"public","aliases":["legacy"],"targets":[{"upstream":"name","model":"org/model"}]}]
+  Optional routes[].targets[].weight selects a primary. routes[].rules are first match.
+  telemetry: {"otlp_endpoint":"http://127.0.0.1:4318","clickhouse_endpoint":"http://127.0.0.1:8123"}
+  required_headers: ["X-Trace-Id"] for inference and MCP requests
   mcp_servers: [{"name":"name","addr":"host:port","prefix":"","path":"/mcp","allowed_teams":[]}]
 
 Legacy form: bloodfrost <port> <models>
@@ -322,12 +330,17 @@ priv fn valid_alias_name(name: str) -> bool {
 }
 
 pub fn validate_file_config(file: FileGatewayConfig) -> bool {
+    if !valid_telemetry(file.telemetry) { return false }
+    if !valid_required_headers(file.required_headers) { return false }
+    if !valid_semantic_cache(file) { return false }
     if !valid_endpoint(file.listen, true) { return false }
     for i in 0..file.upstreams.len() {
         if file.upstreams[i].name.trim().is_empty() { return false }
         for j in 0..i {
             if file.upstreams[j].name == file.upstreams[i].name { return false }
         }
+        if !valid_credential_pool(file.upstreams[i]) { return false }
+        if !file.upstreams[i].credentials.is_empty() && file.semantic_cache.upstream == file.upstreams[i].name { return false }
         if !valid_provider_kind(file.upstreams[i].provider) { return false }
         if resolve_upstream_endpoint(file.upstreams[i]).is_none() { return false }
     }
@@ -341,13 +354,9 @@ pub fn validate_file_config(file: FileGatewayConfig) -> bool {
             if !valid_alias_name(alias) || names.contains(alias) { return false }
             let _ = names.insert(alias.clone())
         }
-        for target in route.targets {
-            if target.model.trim().is_empty() { return false }
-            let found = false
-            for upstream in file.upstreams {
-                if upstream.name == target.upstream { found = true }
-            }
-            if !found { return false }
+        if !valid_target_list(file.upstreams, route.targets) { return false }
+        for rule in route.rules {
+            if !valid_route_match(rule.when) || !valid_target_list(file.upstreams, rule.targets) { return false }
         }
     }
     for i in 0..file.mcp_servers.len() {
@@ -602,6 +611,30 @@ priv fn resolve_storage_settings(mut resolved: GatewayConfig) -> bool
     true
 }
 
+// A mounted secret may end in newlines. Interior whitespace must not be
+// stripped or joined. Diagnostics refer only to configuration and env names.
+priv fn configured_token(name: str, label: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    if name.is_empty() { return .Some("") }
+    let variable = std.json.encode(name)
+    let .Some(raw) = std.sys.Env.var(name) else {
+        std.sys.Stdio.eprintln("bloodfrost: $label requires environment variable $variable")
+        return .None
+    }
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == 10 || raw.byte(end - 1) == 13) { end -= 1 }
+    if end == 0 || end > 8192 {
+        std.sys.Stdio.eprintln("bloodfrost: $label requires 1 to 8192 bytes in $variable")
+        return .None
+    }
+    for pos in 0..end {
+        if raw.byte(pos) <= 32 || raw.byte(pos) >= 127 {
+            std.sys.Stdio.eprintln("bloodfrost: $label requires a printable ASCII token without whitespace in $variable")
+            return .None
+        }
+    }
+    .Some(raw[0..end].clone())
+}
+
 pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let .Some(bootstrap_token) = bootstrap_token_from_env() else { return .None }
@@ -638,6 +671,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     if resolved.metrics_labeled { file.metrics_labeled = true }
     if !validate_file_config(file) { return .None }
     for i in 0..file.upstreams.len() {
+        if !resolve_credential_pool(mut file.upstreams[i]) { return .None }
         if file.upstreams[i].api_key.is_empty() && !file.upstreams[i].api_key_env.is_empty() {
             if std.sys.Env.var(file.upstreams[i].api_key_env) is .Some(val) {
                 file.upstreams[i].api_key = sanitize_header_value(val)
@@ -651,6 +685,8 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     resolved.metrics_labeled = file.metrics_labeled
     resolved.models = config_model_list(file)
     resolved.model_aliases = analytics_aliases(file.routes)
+    resolved.otlp_token = configured_token(file.telemetry.otlp_token_env, "telemetry.otlp_token_env") ?? return .None
+    resolved.clickhouse_token = configured_token(file.telemetry.clickhouse_token_env, "telemetry.clickhouse_token_env") ?? return .None
     resolved.file_config = file
     resolved.bootstrap_token = bootstrap_token
     resolved.updates_disabled_by_env = dnt

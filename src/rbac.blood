@@ -68,7 +68,9 @@ pub fn extract_bearer(header_block: str) -> Option<str> {
 pub fn extract_api_key_header(header_block: str) -> Option<str> {
     for line in header_block.split("\n") {
         let .Ok(header) = try line.split_once(":") else { continue }
-        if !std.text.eq_ignore_ascii_case(header.before.trim(), "x-api-key") { continue }
+        let name = header.before.trim()
+        if !std.text.eq_ignore_ascii_case(name, "x-api-key") && !std.text.eq_ignore_ascii_case(name, "api-key")
+            && !std.text.eq_ignore_ascii_case(name, "x-goog-api-key") { continue }
         let value = header.after.trim()
         if !value.is_empty() { return .Some(value) }
     }
@@ -94,6 +96,7 @@ priv fn is_sensitive_header(name: str) -> bool {
         || std.text.eq_ignore_ascii_case(trimmed, "x-api-key")
         || std.text.eq_ignore_ascii_case(trimmed, "x-bf-vk")
         || std.text.eq_ignore_ascii_case(trimmed, "api-key")
+        || std.text.eq_ignore_ascii_case(trimmed, "x-goog-api-key")
         || std.text.eq_ignore_ascii_case(trimmed, "cookie")
         || std.text.eq_ignore_ascii_case(trimmed, "set-cookie")
         || std.text.eq_ignore_ascii_case(trimmed, "proxy-authorization")
@@ -497,9 +500,19 @@ priv fn delete_team(dir: str, headers: str, id: u64) -> str
         let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
         if !is_admin(actor.role) { return forbidden() }
         let .Some(at) = team_index(state, id) else { return json_error("404 Not Found", "not_found", "team not found") }
+        for team in state.teams {
+            if team.parent_team_id == id {
+                return json_error("409 Conflict", "team_has_children", "Detach all child teams before deleting this team.")
+            }
+        }
         for key in state.keys {
             if key.team_id == id && !key.revoked {
                 return json_error("409 Conflict", "team_has_active_keys", "Revoke all active keys before deleting this team.")
+            }
+        }
+        for prompt in state.prompts {
+            if prompt.team_id == id {
+                return json_error("409 Conflict", "team_has_prompts", "Delete this team's prompts before deleting the team.")
             }
         }
         let name = state.teams[at].name.clone()

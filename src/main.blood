@@ -29,10 +29,10 @@ priv fn request_body_limit(request_line: str) -> u64 {
     let .Some((_, path)) = request_method_and_path(request_line) else {
         return MAX_HEADER_BYTES
     }
-    if path == "/api/playground/chat" || path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages" || path == "/mcp" {
+    if path == "/api/playground/chat" || inference_path(sdk_path(path)) || path == "/mcp" {
         return MAX_V1_BODY_BYTES
     }
-    if path.starts_with("/api/") { return MAX_API_BODY_BYTES }
+    if path.starts_with("/api/") || path.starts_with("/v1/prompts/") { return MAX_API_BODY_BYTES }
     MAX_HEADER_BYTES
 }
 
@@ -210,11 +210,14 @@ priv fn serve(cfg: GatewayConfig)
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
     defer std.sync.Shared.release_mutex(move cache)
-    let metrics = new_gateway_metrics()
+    let metrics = std.sync.Shared.new_mutex(MetricsSnapshot {
+        exporting: telemetry_enabled(cfg.file_config.telemetry),
+    })
     defer std.sync.Shared.release_mutex(move metrics)
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("$port\n")?
     let _ = all {
+        telemetry_loop(cfg, metrics),
         accept_loop(listener, cfg, cache, metrics),
         accept_loop(listener, cfg, cache, metrics),
         accept_loop(listener, cfg, cache, metrics),
@@ -305,7 +308,9 @@ priv fn serve_stateful_loop(
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
     defer std.sync.Shared.release_mutex(move cache)
-    let metrics = new_gateway_metrics()
+    let metrics = std.sync.Shared.new_mutex(MetricsSnapshot {
+        exporting: telemetry_enabled(cfg.file_config.telemetry),
+    })
     defer std.sync.Shared.release_mutex(move metrics)
     let window = std.sync.Shared.new_mutex(LoginWindow {})
     defer std.sync.Shared.release_mutex(move window)
@@ -340,6 +345,7 @@ priv fn serve_stateful_loop(
                 accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
                 accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
                 update_check_loop(cfg, store),
+                run_stateful_exporter(cfg, metrics),
             }
         }
         loop {
@@ -371,6 +377,7 @@ priv fn serve_stateful_loop(
                 std.sys.Process.exit(if saved { 0u8 } else { 1u8 })
             }
         }
+        std.sync.Shared.with_mutex(metrics, { mut snap => snap.export_stopping = true })
         std.tasks.Task.join_ok(move workers)
     }
     if Storage.is_sql() {
@@ -477,10 +484,12 @@ priv fn playground_body(body: str) -> Option<(u64, str)> {
 priv fn missing_usage_fallback(endpoint: str, body: str, outcome: ForwardOutcome) -> Option<TokenUsage> {
     if !outcome.forwarded || outcome.status >= 400 { return .None }
     if outcome.cache is .Hit || outcome.usage.is_some() { return .None }
+    if media_endpoint(endpoint) || count_only_endpoint(endpoint) { return .Some(TokenUsage {}) }
     let estimate = estimate_request_tokens(endpoint, body)
     // Vectors are not generated tokens. Stream framing inflates the byte count,
     // so the caller's own output cap bounds it.
-    let completion_tokens = if endpoint == "/v1/embeddings" { 0u64 } else { outcome.response_bytes / 4 }
+    let completion_tokens = if endpoint == "/v1/embeddings" || endpoint == "/v1/moderations" ||
+        endpoint == "/v1/rerank" || endpoint == "/v1/decisions" { 0u64 } else { outcome.response_bytes / 4 }
     if estimate.output_limit > 0 && completion_tokens > estimate.output_limit { completion_tokens = estimate.output_limit }
     .Some(TokenUsage {
         prompt_tokens: estimate.prompt,
@@ -543,7 +552,7 @@ priv fn record_admission_metric(metrics: view std.sync.Shared<std.sync.Mutex<Met
 priv fn forward_admitted(
     client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
     endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
-    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, pricing: ModelPricing,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, pricing: ModelPricing, telemetry: TelemetryConfig,
 ) -> ForwardOutcome needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
     let timer = std.time.Timer.start()
     let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
@@ -554,6 +563,7 @@ priv fn forward_admitted(
     metrics_inc_failovers(metrics, result.failovers)
     metrics_add_tokens(metrics, result.usage)
     let status = if result.status > 0 { result.status } else if !result.forwarded { 499u64 } else { 502u64 }
+    let upstream_limited = status == 429 && result.attempts == 0
     let entry = RequestLog {
         id: 0, key_id: request.key_id, team_id: request.team_id,
         model: request.model.clone(), canonical_model: request.canonical_model.clone(), endpoint: endpoint.clone(), status: status,
@@ -561,8 +571,8 @@ priv fn forward_admitted(
         attempts: result.attempts, failovers: result.failovers,
         upstream: result.upstream.clone(), upstream_model: result.upstream_model.clone(), provider: result.provider.clone(),
         cache_status: match result.cache { .Hit => "hit", .Miss => "miss", .Bypass => "bypass" },
-        outcome: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
-        error_code: if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_http_error" } else { "" },
+        outcome: if upstream_limited { "upstream_rate_limited" } else if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
+        error_code: if upstream_limited { "upstream_rate_limited" } else if !result.forwarded { "cancelled" } else if status >= 400 { "upstream_http_error" } else { "" },
     }
     if result.usage is .Some(tokens) {
         entry.cost_microusd = compute_cost_microusd(tokens.prompt_tokens, tokens.completion_tokens, pricing, is_cache_hit(result.cache))
@@ -572,6 +582,7 @@ priv fn forward_admitted(
         entry.total_tokens = tokens.total_tokens
     }
     let ev = MetricEvent {
+        trace_parent: incoming_trace(telemetry, request.header_block),
         team: metric_team_name(store, entry.team_id),
         model: entry.canonical_model.clone(),
         provider: entry.provider.clone(),
@@ -580,6 +591,7 @@ priv fn forward_admitted(
         completion_tokens: entry.completion_tokens,
         cost_microusd: entry.cost_microusd,
         latency_ms: elapsed,
+        end_ns: telemetry_time(),
         has_latency: true,
         cache_hit: is_cache_hit(result.cache),
     }
@@ -601,8 +613,10 @@ priv fn plugin_route_target(cfg: FileGatewayConfig, upstream: str, model: str) -
                 addr: effective_upstream_addr(u),
                 model: model.clone(),
                 provider: normalize_provider_kind(u.provider),
+                credentials: u.credentials.clone(),
                 api_key: u.api_key.clone(),
                 api_key_env: u.api_key_env.clone(),
+                rpm_limit: u.rpm_limit,
                 tls: u.tls,
                 base_path: u.base_path.clone(),
                 anthropic_version: u.anthropic_version.clone(),
@@ -627,6 +641,14 @@ priv fn plugin_route_target(cfg: FileGatewayConfig, upstream: str, model: str) -
 priv fn plugin_team_model_allowed(state: GatewayState, team_id: u64, model: str, aliases: Vec<str>) -> bool {
     for i in 0..state.teams.len() {
         if state.teams[i].id == team_id {
+            // Plugin-only identities have no key on which to persist window charges.
+            // A team with a shared cap needs native key admission.
+            if !state.teams[i].limits.is_empty() { return false }
+            let parent = state.teams[i].parent_team_id
+            if parent > 0 {
+                let .Some(at) = team_index(state, parent) else { return false }
+                if !state.teams[at].limits.is_empty() { return false }
+            }
             return grants_route(state.teams[i].allowed_models, model, aliases)
         }
     }
@@ -690,7 +712,8 @@ priv fn handle_v1_with_plugins(
     let team_id = 0u64
     let reserved = 0u64
     // Plugin hooks can reject after admission, so every return must release.
-    defer hot_release(store, key_id, reserved)
+    let reserved_cost = 0u64
+    defer hot_release(store, key_id, reserved, reserved_cost)
     let auth = if admission.playground_key > 0 { AuthDecision.Pass } else { PluginHost.before_auth(req) }
     match auth {
         .Reject(rej) => {
@@ -698,6 +721,10 @@ priv fn handle_v1_with_plugins(
             return
         },
         .Authenticate(principal) => {
+            if admission.deployment.is_some() {
+                send_client_deadline(client, forbidden())?
+                return
+            }
             principal_subject = principal.subject.clone()
             principal_role = principal.role.clone()
             team_id = principal.team_id
@@ -723,8 +750,12 @@ priv fn handle_v1_with_plugins(
             key_id = access.key_id
             team_id = access.team_id
             reserved = access.reserved
+            reserved_cost = access.reserved_cost
         },
     }
+    targets = select_route_targets(cfg.file_config, admission.model, req.header_block, RouteFacts {
+        team_id: team_id, key_id: key_id, stream: admission.stream, path: req.path.clone(), body_bytes: req.body.len(),
+    }, move targets)?
     let primary_upstream = targets[0].addr.clone()
     let primary_model = targets[0].model.clone()
     let routed = PluginHost.before_route(RouteContext {
@@ -783,7 +814,7 @@ priv fn handle_v1_with_plugins(
     let outcome = forward_admitted(client, store, cfg.state_dir, effective_targets, CacheForwardRequest {
         path: req.path.clone(), model: req.model.clone(), canonical_model: admission.model.clone(), header_block: req.header_block.clone(),
         body: fwd.body, team_id: team_id, key_id: key_id, bypass: true,
-    }, admission.endpoint, cache, metrics, route_pricing(cfg.file_config, admission.model))
+    }, admission.endpoint, cache, metrics, route_pricing(cfg.file_config, admission.model), cfg.file_config.telemetry)
     let _ = PluginHost.after_response(ResponseContext {
         path: req.path.clone(),
         upstream: routed.upstream.clone(),
@@ -812,6 +843,14 @@ priv fn handle_client_stateful(
         reply(client, "404 Not Found")?
         return
     }
+    path = sdk_path(path)
+    let deployment_id = id_with_suffix(path, "/v1/prompts/", "/chat/completions")
+    if method == "POST" && (inference_path(path) || deployment_id.is_some() || path == "/mcp" || path == "/api/playground/chat") {
+        if required_headers_error(cfg.file_config, header) is .Some(error) {
+            send_client_deadline(client, error)?
+            return
+        }
+    }
     if is_ui_route(method, path) {
         send_client_deadline(client, admin_html_response())?
         return
@@ -825,11 +864,12 @@ priv fn handle_client_stateful(
         send_client_deadline(client, metrics_response_with_options(metrics, include_labeled))?
         return
     }
-    if method == "GET" && (path == "/v1/models" || path == "/openai/v1/models" || path == "/anthropic/v1/models") {
+    if method == "GET" && path == "/v1/models" {
         send_client_deadline(client, models_response(configured_model_aliases(cfg)))?
         return
     }
     if (path == "/api/providers/health"
+        || path == "/api/providers/models"
         || path == "/api/playground/chat"
         || path == "/api/system/updates"
         || path == "/api/system/updates/check") && !csrf_allowed(method, header) {
@@ -897,7 +937,8 @@ priv fn handle_client_stateful(
         send_client_deadline(client, reply_text)?
         return
     }
-    if (method == "GET" && path == "/api/providers") || (method == "POST" && path == "/api/providers/health") {
+    if (method == "GET" && path == "/api/providers")
+        || (method == "POST" && (path == "/api/providers/health" || path == "/api/providers/models")) {
         if Storage.is_sql() && !Storage.try_acquire_db_slot() {
             send_client_deadline(client, json_error("503 Service Unavailable", "storage_busy", "storage backend busy"))?
             return
@@ -913,12 +954,29 @@ priv fn handle_client_stateful(
             send_client_deadline(client, json_response("200 OK", std.json.encode(provider_document(file, is_admin(actor.role)))))?
         } else if !is_admin(actor.role) {
             send_client_deadline(client, forbidden())?
+        } else if path == "/api/providers/models" {
+            send_client_deadline(client, discover_models(client, file, body))?
         } else {
             send_client_deadline(client, provider_health(file, body))?
         }
         return
     }
-    if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages" || path == "/api/playground/chat") {
+    if method == "POST" && (inference_path(path) || deployment_id.is_some() || path == "/api/playground/chat") {
+        let binding: Option<DeploymentBinding> = .None
+        if deployment_id is .Some(id) {
+            let call = resolve_deployment(store, cfg.state_dir, header, id)
+            if !call.error.is_empty() {
+                send_client_deadline(client, call.error)?
+                return
+            }
+            let .Some(rendered) = prompt_chat_body(call.content, body) else {
+                send_client_deadline(client, json_error("400 Bad Request", "invalid_prompt_input", "Check model and variables. Supported options are temperature, top_p, stream, max_tokens or max_completion_tokens, reasoning_effort, response_format, stop and user."))?
+                return
+            }
+            binding = .Some(call.binding)
+            body = rendered
+            path = "/v1/chat/completions"
+        }
         let playground = path == "/api/playground/chat"
         let (key, payload) = if playground {
             let valid = if Storage.is_sql() {
@@ -960,8 +1018,10 @@ priv fn handle_client_stateful(
         let estimate = estimate_request_tokens(path, payload)
         let admission = AdmissionRequest {
             endpoint: path.clone(), model: identity.canonical.clone(), requested_model: model.clone(), aliases: identity.aliases,
-            stream: request_wants_stream(payload), playground_key: key,
+            stream: request_wants_stream(payload), playground_key: key, deployment: binding,
             tokens: estimate.reserved, required_tokens: estimate.required,
+            pricing: route_pricing(cfg.file_config, identity.canonical), prompt_tokens: estimate.prompt,
+            output_limit: estimate.output_limit,
         }
         let upstream_path = if playground { "/v1/chat/completions" } else { path }
         if PluginHost.is_active() {
@@ -984,12 +1044,16 @@ priv fn handle_client_stateful(
             send_client_deadline(client, admission_error(access))?
             return
         }
-        defer hot_release(store, access.key_id, access.reserved)
-        let pricing = route_pricing(cfg.file_config, identity.canonical)
+        defer hot_release(store, access.key_id, access.reserved, access.reserved_cost)
+        targets = select_route_targets(cfg.file_config, identity.canonical, header, RouteFacts {
+            team_id: access.team_id, key_id: access.key_id, stream: admission.stream,
+            path: upstream_path.clone(), body_bytes: payload.len(),
+        }, move targets)?
+        let pricing = admission.pricing
         let _ = forward_admitted(client, store, cfg.state_dir, targets, CacheForwardRequest {
             path: upstream_path, model: model, canonical_model: identity.canonical, header_block: header, body: payload,
             team_id: access.team_id, key_id: access.key_id,
-        }, admission.endpoint, cache, metrics, pricing)
+        }, admission.endpoint, cache, metrics, pricing, cfg.file_config.telemetry)
         return
     }
     if path.starts_with("/api/") {
@@ -1041,6 +1105,13 @@ priv fn handle_client(
         reply(client, "404 Not Found")?
         return
     }
+    path = sdk_path(path)
+    if method == "POST" && (inference_path(path) || path == "/mcp" || path == "/api/playground/chat") {
+        if required_headers_error(cfg.file_config, header) is .Some(error) {
+            send_client_deadline(client, error)?
+            return
+        }
+    }
     if is_ui_route(method, path) {
         send_client_deadline(client, admin_html_response())?
         return
@@ -1053,7 +1124,7 @@ priv fn handle_client(
         send_client_deadline(client, metrics_response_with_options(metrics, cfg.file_config.metrics_labeled))?
         return
     }
-    if method == "GET" && (path == "/v1/models" || path == "/openai/v1/models" || path == "/anthropic/v1/models") {
+    if method == "GET" && path == "/v1/models" {
         send_client_deadline(client, models_response(configured_model_aliases(cfg)))?
         return
     }
@@ -1082,7 +1153,11 @@ priv fn handle_client(
         return
     }
     metrics_inc_requests(metrics)
+    targets = select_route_targets(cfg.file_config, identity.canonical, header, RouteFacts {
+        stream: request_wants_stream(body), path: path.clone(), body_bytes: body.len(),
+    }, move targets)?
     let pricing = route_pricing(cfg.file_config, identity.canonical)
+    let trace_parent = incoming_trace(cfg.file_config.telemetry, header)
     let timer = std.time.Timer.start()
     let outcome = forward_with_cache(
         client,
@@ -1110,14 +1185,16 @@ priv fn handle_client(
         cost_microusd = compute_cost_microusd(tokens.prompt_tokens, tokens.completion_tokens, pricing, is_cache_hit(outcome.cache))
     }
     metrics_record_event(metrics, MetricEvent {
+        trace_parent: trace_parent,
         team: "",
         model: identity.canonical,
         provider: outcome.provider.clone(),
-        outcome: if !outcome.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
+        outcome: if status == 429 && outcome.attempts == 0 { "upstream_rate_limited" } else if !outcome.forwarded { "cancelled" } else if status >= 400 { "upstream_error" } else { "ok" },
         prompt_tokens: prompt_tokens,
         completion_tokens: completion_tokens,
         cost_microusd: cost_microusd,
         latency_ms: elapsed,
+        end_ns: telemetry_time(),
         has_latency: true,
         cache_hit: is_cache_hit(outcome.cache),
     })
@@ -1541,6 +1618,10 @@ test "plugin authentication enforces team model allowlists" {
     assert plugin_team_model_allowed(state, 7, "canonical", ["chat"])
     assert !plugin_team_model_allowed(state, 7, "other", [])
     assert !plugin_team_model_allowed(state, 8, "chat", [])
+    state.teams[0].limits = [UsageLimit { window_seconds: 60, max_requests: 1 }]
+    assert !plugin_team_model_allowed(state, 7, "chat", [])
+    state.teams.push(Team { id: 8, name: "child", parent_team_id: 7, allowed_models: ["chat"], members: [] })
+    assert !plugin_team_model_allowed(state, 8, "chat", [])
 }
 
 test "plugin team forwarding records logs without key usage" {
@@ -1564,7 +1645,7 @@ test "plugin team forwarding records logs without key usage" {
             let _ = forward_admitted(client, store, dir, [], CacheForwardRequest {
                 path: "/v1/chat/completions", model: "chat", header_block: "", body: "{}",
                 team_id: 3, key_id: 0, bypass: true,
-            }, "/v1/chat/completions", cache, metrics, ModelPricing {})
+            }, "/v1/chat/completions", cache, metrics, ModelPricing {}, TelemetryConfig {})
             let log: Option<RequestLog> = std.sync.Shared.with_mutex(store, { mut hot => hot.pending.pop_front() })
             let .Some(log) = log else {
                 assert false
@@ -1646,5 +1727,16 @@ test "management mutations reach on_audit exactly once" {
             let (reopened, _) = prepare_journal(dir, 10)?
             assert reopened.audit_seen == seen[0].id
         })?
+    }
+}
+
+test "binary and media responses do not turn media bytes into completion tokens" {
+    let result = ForwardOutcome { status: 200, forwarded: true, failovers: 0, usage: .None, response_bytes: 4000000 }
+    for path in ["/v1/audio/speech", "/v1/images/generations", "/v1/videos", "/v1/responses/input_tokens"] {
+        let .Some(usage) = missing_usage_fallback(path, "{}", result) else {
+            assert false
+            return
+        }
+        assert usage.completion_tokens == 0
     }
 }

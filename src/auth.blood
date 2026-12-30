@@ -93,6 +93,8 @@ pub struct UserStatusRequest {
 
 @derive(std.Json)
 pub struct TeamRequest {
+    pub parent_team_id: u64 = 0,
+    pub limits: Vec<UsageLimit> = [],
     pub members_can_create_keys: bool = true,
     pub max_keys_per_member: u64 = 0,
     pub default_key_max_requests: u64 = 0,
@@ -104,6 +106,8 @@ pub struct TeamRequest {
 
 @derive(std.Json)
 pub struct TeamUpdateRequest {
+    pub parent_team_id: Option<u64> = .None,
+    pub limits: Option<Vec<UsageLimit>> = .None,
     pub name: Option<str> = .None,
     pub allowed_models: Option<Vec<str>> = .None,
     pub members_can_create_keys: Option<bool> = .None,
@@ -121,6 +125,7 @@ pub struct MemberRequest {
 
 @derive(std.Json)
 pub struct VirtualKeyRequest {
+    pub limits: Vec<UsageLimit> = [],
     pub team_id: u64,
     pub name: str,
     pub max_requests: u64 = 0,
@@ -222,9 +227,17 @@ priv fn team_members_json(members: Vec<TeamMember>, include_all: bool, viewer_id
     body
 }
 
-priv fn team_json(team: Team, include_all_members: bool, viewer_id: u64) -> str {
+priv fn team_json(state: GatewayState, team: Team, include_all_members: bool, viewer_id: u64, global_admin: bool) -> str needs { std.sys.Clock } {
     let body = "{\"id\":"
     body.push_u64(team.id)
+    if global_admin {
+        body.push(",\"parent_team_id\":")
+        body.push_u64(team.parent_team_id)
+        body.push(",\"limit_usage\":")
+        body.push(team_limits_json(state, team))
+    }
+    body.push(",\"limits\":")
+    body.push(std.json.encode(team.limits))
     body.push(",\"name\":")
     body.push(std.json.encode(team.name.clone()))
     body.push(",\"allowed_models\":")
@@ -257,6 +270,8 @@ priv fn member_json(member: TeamMember) -> str {
 priv fn key_json(key: VirtualKey) -> str needs { std.sys.Clock } {
     let body = "{\"id\":"
     body.push_u64(key.id)
+    body.push(",\"limits\":")
+    body.push(std.json.encode(key.limits))
     body.push(",\"team_id\":")
     body.push_u64(key.team_id)
     body.push(",\"owner_user_id\":")
@@ -294,6 +309,8 @@ priv fn key_json(key: VirtualKey) -> str needs { std.sys.Clock } {
     body.push(",\"allowed_models\":")
     body.push(allowed_models_json(key.allowed_models))
     let now = now_epoch_secs()
+    body.push(",\"limit_usage\":")
+    body.push(key_limits_json(key, now))
     let active = key.rpm_limit > 0 && key.window_start <= now && now - key.window_start < 60
     body.push(",\"rpm_used\":")
     body.push_u64(if active { key.window_count } else { 0 })
@@ -1049,8 +1066,12 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
                 if team_name_exists(state, name, 0) {
                     return json_error("409 Conflict", "team_exists", "a team with this name already exists")
                 }
+                if !valid_limits(request.limits) { return invalid_limits() }
+                if !valid_parent_team(state, 0, request.parent_team_id) { return invalid_parent_team() }
                 let id = allocate_id(mut state)
                 let team = Team {
+                    parent_team_id: request.parent_team_id,
+                    limits: request.limits.clone(),
                     id: id,
                     name: name.clone(),
                     allowed_models: request.allowed_models.clone(),
@@ -1061,7 +1082,7 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
                     default_key_max_tokens: request.default_key_max_tokens,
                     default_key_rpm_limit: request.default_key_rpm_limit,
                 }
-                let response = team_json(team, true, actor.id)
+                let response = team_json(state, team, true, actor.id, true)
                 state.teams.push(team)
                 add_audit(mut state, AuditDetails {
                     actor: actor.email.clone(),
@@ -1086,6 +1107,10 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
             if !is_admin(actor.role) {
                 forbidden()
             } else if team_index(state, team_id) is .Some(team_at) {
+                if request.limits is .Some(limits) && !valid_limits(limits) { return invalid_limits() }
+                if request.parent_team_id is .Some(parent) && !valid_parent_team(state, team_id, parent) {
+                    return invalid_parent_team()
+                }
                 // The console always sends the name. Teams that predate these
                 // rules must stay editable until someone renames them.
                 if request.name is .Some(raw_name) && raw_name.trim() != state.teams[team_at].name.trim() {
@@ -1095,13 +1120,15 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
                     }
                     state.teams[team_at].name = name
                 }
+                if request.parent_team_id is .Some(parent) { state.teams[team_at].parent_team_id = parent }
+                if request.limits is .Some(limits) { state.teams[team_at].limits = limits.clone() }
                 if request.allowed_models is .Some(models) { state.teams[team_at].allowed_models = models.clone() }
                 if request.members_can_create_keys is .Some(value) { state.teams[team_at].members_can_create_keys = value }
                 if request.max_keys_per_member is .Some(value) { state.teams[team_at].max_keys_per_member = value }
                 if request.default_key_max_requests is .Some(value) { state.teams[team_at].default_key_max_requests = value }
                 if request.default_key_max_tokens is .Some(value) { state.teams[team_at].default_key_max_tokens = value }
                 if request.default_key_rpm_limit is .Some(value) { state.teams[team_at].default_key_rpm_limit = value }
-                let response = team_json(state.teams[team_at], true, actor.id)
+                let response = team_json(state, state.teams[team_at], true, actor.id, true)
                 add_audit(mut state, AuditDetails {
                     actor: actor.email.clone(),
                     action: "team.update",
@@ -1118,9 +1145,7 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
     })?
 }
 
-priv fn list_teams(dir: str, header_block: str) -> str
-    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = storage_load_state(dir)?
+priv fn list_teams(state: GatewayState, header_block: str) -> str needs { std.sys.Clock } {
     let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         let admin = is_admin(actor.role)
@@ -1131,7 +1156,7 @@ priv fn list_teams(dir: str, header_block: str) -> str
             if admin || member_role.is_some() {
                 if !first { body.push(",") }
                 let show_all = admin || member_role == .Some("admin")
-                body.push(team_json(state.teams[i], show_all, actor.id))
+                body.push(team_json(state, state.teams[i], show_all, actor.id, admin))
                 first = false
             }
         }
@@ -1257,6 +1282,7 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
             if team_index(state, request.team_id) is .Some(team_at) {
                 let role = team_member_role(state.teams[team_at], actor.id)
                 if can_create_team_key(actor.role, role) {
+                    if !valid_limits(request.limits) { return invalid_limits() }
                     let limits = request.clone()
                     let governed = !is_admin(actor.role) && role != .Some("admin")
                     if governed {
@@ -1265,6 +1291,7 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
                     }
                     let id = allocate_id(mut state)
                     let key = make_virtual_key(id, request.team_id, request.name, secret)
+                    key.limits = request.limits.clone()
                     key.owner_user_id = actor.id
                     key.key_prefix = secret[0..13].clone()
                     key.created_at = now_epoch_secs()
@@ -1309,6 +1336,7 @@ priv fn create_key(dir: str, header_block: str, body: str) -> str
 
 @derive(std.Json)
 priv struct KeyPatch {
+    limits: Option<Vec<UsageLimit>> = .None,
     name: Option<str> = .None,
     max_requests: Option<u64> = .None,
     max_tokens: Option<u64> = .None,
@@ -1321,17 +1349,19 @@ priv fn apply_patch_key(mut state: GatewayState, actor: User, id: u64, patch: Ke
     needs { std.sys.Clock } {
     let .Some(at) = key_index(state, id) else { return json_error("404 Not Found", "not_found", "key not found") }
     if !can_access_key(actor, state, state.keys[at]) { return forbidden() }
-    let policy = patch.max_requests.is_some() || patch.max_tokens.is_some() || patch.rpm_limit.is_some()
+    let policy = patch.limits.is_some() || patch.max_requests.is_some() || patch.max_tokens.is_some() || patch.rpm_limit.is_some()
         || patch.expires_at.is_some() || patch.allowed_models.is_some()
     if policy && !is_admin(actor.role) {
         let .Some(team) = team_index(state, state.keys[at].team_id) else { return forbidden() }
         if team_member_role(state.teams[team], actor.id) != .Some("admin") { return forbidden() }
     }
+    if patch.limits is .Some(limits) && !valid_limits(limits) { return invalid_limits() }
     if !policy && patch.name.is_none() { return json_error("400 Bad Request", "invalid_patch", "no editable fields") }
     if patch.name is .Some(name) {
         if name.trim().is_empty() { return json_error("400 Bad Request", "invalid_name", "name is required") }
         state.keys[at].name = name.trim()
     }
+    if patch.limits is .Some(limits) { state.keys[at].limits = limits.clone() }
     if patch.max_requests is .Some(n) { state.keys[at].max_requests = n }
     if patch.max_tokens is .Some(n) { state.keys[at].max_tokens = n }
     if patch.rpm_limit is .Some(n) { state.keys[at].rpm_limit = n }
@@ -1442,6 +1472,7 @@ priv fn apply_usage(mut state: GatewayState, mut log: RequestLog, tokens: TokenU
     log.completion_tokens = tokens.completion_tokens
     log.total_tokens = tokens.total_tokens
     if key_index(state, log.key_id) is .Some(at) {
+        record_limit_completion(mut state, at, log.timestamp, tokens.total_tokens, log.cost_microusd)
         state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, tokens.prompt_tokens)
         state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, tokens.completion_tokens)
         state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, tokens.total_tokens)
@@ -1456,6 +1487,7 @@ priv fn persist_log(dir: str, entry: RequestLog, usage: Option<TokenUsage>) -> b
     needs { std.sys.Fs, std.sys.Clock } {
     try {
         let log = entry.clone()
+        log.timestamp = now_epoch_secs()
         if usage is .Some(tokens) {
             update_state(dir, { mut state =>
                 apply_usage(mut state, mut log, tokens)
@@ -1915,10 +1947,27 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             } else {
                 .Some(json_error("404 Not Found", "not_found", "user not found"))
             }
+        } else if method == "GET" && path == "/api/prompt-repo/prompts" {
+            .Some(list_prompts(storage_load_state(dir)?, header_block))
+        } else if method == "GET" && path.starts_with("/api/prompt-repo/prompts/") {
+            let base = "/api/prompt-repo/prompts/"
+            let history = path.ends_with("/versions")
+            let id = if history { id_with_suffix(path, base, "/versions") } else { id_after(path, base) }
+            .Some(get_prompt(storage_load_state(dir)?, header_block, id ?? 0, history))
+        } else if method == "PUT" && path.starts_with("/api/prompt-repo/prompts/") && path.ends_with("/deployment") {
+            let id = id_with_suffix(path, "/api/prompt-repo/prompts/", "/deployment") ?? 0
+            .Some(set_prompt_deployment(dir, header_block, id, body)?)
+        } else if method == "POST" && path == "/api/prompt-repo/prompts" {
+            .Some(create_prompt(dir, header_block, body)?)
+        } else if method == "POST" && path.starts_with("/api/prompt-repo/prompts/") && path.ends_with("/versions") {
+            let id = id_with_suffix(path, "/api/prompt-repo/prompts/", "/versions") ?? 0
+            .Some(append_prompt_version(dir, header_block, id, body)?)
+        } else if method == "DELETE" && path.starts_with("/api/prompt-repo/prompts/") {
+            .Some(delete_prompt(dir, header_block, id_after(path, "/api/prompt-repo/prompts/") ?? 0)?)
         } else if method == "POST" && path == "/api/teams" {
             .Some(create_team(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/teams" {
-            .Some(list_teams(dir, header_block)?)
+            .Some(list_teams(storage_load_state(dir)?, header_block))
         } else if (method == "PUT" || method == "PATCH") && path.starts_with("/api/teams/") {
             if id_after(path, "/api/teams/") is .Some(team_id) {
                 .Some(update_team(dir, header_block, body, team_id)?)
@@ -1963,6 +2012,8 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
             }
         } else if method == "GET" && path == "/api/system/info" {
             .Some(system_info(dir, header_block)?)
+        } else if method == "GET" && path == "/api/governance/virtual-keys/quota" {
+            .Some(key_quota(storage_load_state(dir)?, header_block, []))
         } else if method == "GET" && path == "/api/governance/usage" {
             .Some(list_usage(dir, header_block)?)
         } else if method == "GET" && path.starts_with("/api/governance/") {
@@ -1991,6 +2042,10 @@ priv fn management_actor(dir: str, header: str) -> Option<User>
 }
 
 priv struct AdmissionRequest {
+    deployment: Option<DeploymentBinding> = .None,
+    pricing: ModelPricing = ModelPricing {},
+    prompt_tokens: u64 = 0,
+    output_limit: u64 = 0,
     endpoint: str,
     model: str,
     requested_model: str = "",
@@ -2022,6 +2077,7 @@ priv struct TokenEstimate {
 }
 
 priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
+    if media_endpoint(endpoint) || count_only_endpoint(endpoint) { return TokenEstimate { required: 0, reserved: 0 } }
     let raw = body.len() / 4 + 1
     let has_inline_image = endpoint != "/v1/embeddings" && body.contains("data:image/")
     let prompt = if has_inline_image && raw > MAX_PROMPT_ESTIMATE {
@@ -2043,7 +2099,7 @@ priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
         prompt: prompt,
     }
     let explicit_output = 0u64
-    for name in ["max_tokens", "max_completion_tokens"] {
+    for name in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
         let limit = doc_u64(doc.root(), name)
         if limit > explicit_output { explicit_output = limit }
     }
@@ -2088,6 +2144,7 @@ priv struct Admission {
     team_id: u64 = 0,
     context: McpTeamContext = McpTeamContext {},
     reserved: u64 = 0,
+    reserved_cost: u64 = 0,
     // Refused only because of requests still in flight.
     contended: bool = false,
 }
@@ -2137,6 +2194,9 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
     let .Some(team_at) = team_index(state, key.team_id) else { return Admission {} }
     let team = state.teams[team_at]
     if !owner_active(state, team, key.owner_user_id) { return Admission {} }
+    if request.deployment is .Some(binding) && !deployment_current(state, binding, team.id) {
+        return Admission { status: 403, error: "deployment_changed" }
+    }
     let ctx = McpTeamContext {
         team_id: team.id, team_name: team.name.clone(), allowed_models: team.allowed_models.clone(),
         key_models: key.allowed_models.clone(), restricted: true,
@@ -2169,14 +2229,20 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
             return refused
         }
     }
+    let access = Admission {
+        status: 200, error: "", key_id: key.id, team_id: key.team_id, context: ctx,
+        reserved: if reserving { request.tokens } else { 0 },
+    }
+    let rules = applicable_limits(state, at, team_at)
+    if !rules.is_empty() {
+        if check_window_limits(state, at, rules, now, request, mut access) is .Some(denied) { return denied }
+        record_limit_usage(mut state.keys[at], rules, now, 1, 0, 0)
+    }
     state.keys[at].requests = sat_add_u64(state.keys[at].requests, 1)
     state.keys[at].last_used_at = now
     state.keys[at].window_start = start
     state.keys[at].window_count = count
-    Admission {
-        status: 200, error: "", key_id: key.id, team_id: key.team_id, context: ctx,
-        reserved: if reserving { request.tokens } else { 0 },
-    }
+    access
 }
 
 priv fn authenticate_request(mut state: GatewayState, header: str, request: AdmissionRequest) -> Admission
@@ -2189,19 +2255,24 @@ priv fn authenticate_request(mut state: GatewayState, header: str, request: Admi
         if owner != actor.id && !(owner == 0 && is_admin(actor.role)) { return denied }
         return admit_key(mut state, request, at)
     }
-    let .Some(token) = extract_gateway_key(header) else { return Admission {} }
+    let .Some(at) = authenticated_key_index(state, header) else { return Admission {} }
+    admit_key(mut state, request, at)
+}
+
+priv fn authenticated_key_index(state: GatewayState, header: str) -> Option<u64> {
+    let .Some(token) = extract_gateway_key(header) else { return .None }
     // Fail closed if any revoked record or duplicate active record shares this secret.
     let matched_at: Option<u64> = .None
     for i in 0..state.keys.len() {
         if secret_matches_hash(state.keys[i], token) {
-            if state.keys[i].revoked || matched_at.is_some() { return Admission {} }
+            if state.keys[i].revoked || matched_at.is_some() { return .None }
             matched_at = .Some(i)
         }
     }
     if matched_at is .Some(at) && verify_secret(state.keys[at], token) {
-        return admit_key(mut state, request, at)
+        return .Some(at)
     }
-    Admission {}
+    .None
 }
 
 priv fn admit_request(dir: str, header: str, request: AdmissionRequest) -> Admission
@@ -2935,6 +3006,7 @@ test "teams with legacy names stay editable" {
 
 test "admission estimates follow the requested output" {
     let path = "/v1/chat/completions"
+    assert estimate_request_tokens("/v1/responses", "{\"max_output_tokens\":22}").output_limit == 22
     assert estimate_tokens(path, "{}") == 1 + DEFAULT_OUTPUT_TOKENS
     assert estimate_tokens(path, "{\"max_tokens\":100}") == 5 + 100
     assert estimate_tokens(path, "{\"max_completion_tokens\":100,\"n\":3}") == 9 + 300

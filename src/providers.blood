@@ -5,6 +5,7 @@ priv const DEFAULT_AZURE_API_VERSION: str = "2024-10-21"
 
 @derive(std.Json)
 pub struct UpstreamDef {
+    pub credentials: Vec<ProviderCredential> = [],
     pub name: str,
     pub addr: str = "",
     pub provider: str = "openai_compat",
@@ -14,12 +15,14 @@ pub struct UpstreamDef {
     pub base_path: str = "",
     pub anthropic_version: str = "",
     pub api_version: str = "",
+    pub rpm_limit: u64 = 0,
 }
 
 @derive(std.Json, Eq)
 pub struct RouteTarget {
     pub upstream: str,
     pub model: str,
+    pub weight: u64 = 0,
 }
 
 @derive(std.Json)
@@ -27,6 +30,7 @@ pub struct ModelRoute {
     pub model: str,
     pub aliases: Vec<str> = [],
     pub targets: Vec<RouteTarget>,
+    pub rules: Vec<RoutingRule> = [],
     pub input_cost_per_1m_usd: f64 = 0.0,
     pub output_cost_per_1m_usd: f64 = 0.0,
 }
@@ -53,6 +57,7 @@ pub struct StorageConfig {
 
 @derive(std.Json)
 pub struct FileGatewayConfig {
+    pub telemetry: TelemetryConfig = TelemetryConfig {},
     pub listen: str = "127.0.0.1:0",
     pub state_dir: str = "",
     pub zero_log: bool = false,
@@ -61,6 +66,8 @@ pub struct FileGatewayConfig {
     pub default_signup_team: str = "",
     pub upstreams: Vec<UpstreamDef> = [],
     pub routes: Vec<ModelRoute> = [],
+    pub required_headers: Vec<str> = [],
+    pub semantic_cache: SemanticCacheConfig = SemanticCacheConfig {},
     pub cache_max_entries: u64 = 0,
     pub cache_ttl_secs: u64 = 300,
     pub cache_default_enabled: bool = false,
@@ -70,6 +77,7 @@ pub struct FileGatewayConfig {
 }
 
 pub struct ResolvedTarget {
+    pub credentials: Vec<ProviderCredential> = [],
     pub name: str,
     pub addr: str,
     pub model: str,
@@ -80,6 +88,7 @@ pub struct ResolvedTarget {
     pub base_path: str,
     pub anthropic_version: str,
     pub api_version: str,
+    pub rpm_limit: u64 = 0,
 }
 
 priv fn normalize_provider_kind(provider: str) -> str {
@@ -94,10 +103,13 @@ priv fn normalize_provider_kind(provider: str) -> str {
         "gemini"
     } else if std.text.eq_ignore_ascii_case(trimmed, "openrouter") {
         "openrouter"
-    } else if std.text.eq_ignore_ascii_case(trimmed, "azure_openai") {
-        "azure_openai"
     } else {
-        ""
+        for name in [
+            "azure_openai", "groq", "together", "mistral", "deepseek", "xai",
+            "cerebras", "fireworks", "perplexity", "ollama",
+        ] {
+            if std.text.eq_ignore_ascii_case(trimmed, name) { break name.clone() }
+        } else { "" }
     }
 }
 
@@ -123,6 +135,24 @@ priv fn default_provider_addr(provider: str) -> str {
         "https://generativelanguage.googleapis.com"
     } else if kind == "openrouter" {
         "https://openrouter.ai"
+    } else if kind == "groq" {
+        "https://api.groq.com"
+    } else if kind == "together" {
+        "https://api.together.ai"
+    } else if kind == "mistral" {
+        "https://api.mistral.ai"
+    } else if kind == "deepseek" {
+        "https://api.deepseek.com"
+    } else if kind == "xai" {
+        "https://api.grok.com"
+    } else if kind == "cerebras" {
+        "https://api.cerebras.ai"
+    } else if kind == "fireworks" {
+        "https://api.fireworks.ai"
+    } else if kind == "perplexity" {
+        "https://api.perplexity.ai"
+    } else if kind == "ollama" {
+        "http://127.0.0.1:11434"
     } else {
         ""
     }
@@ -146,6 +176,10 @@ priv fn resolve_upstream_endpoint(u: UpstreamDef) -> Option<ParsedEndpoint> {
             ep.base_path = "/v1beta/openai"
         } else if kind == "openrouter" && std.text.eq_ignore_ascii_case(ep.host, "openrouter.ai") {
             ep.base_path = "/api"
+        } else if kind == "groq" && std.text.eq_ignore_ascii_case(ep.host, "api.groq.com") {
+            ep.base_path = "/openai"
+        } else if kind == "fireworks" && std.text.eq_ignore_ascii_case(ep.host, "api.fireworks.ai") {
+            ep.base_path = "/inference"
         }
     }
     .Some(ep)
@@ -166,14 +200,7 @@ priv fn resolve_target_endpoint(target: ResolvedTarget) -> Option<ParsedEndpoint
 }
 
 priv fn sanitize_header_value(raw: str) -> str {
-    let out = ""
-    for i in 0..raw.len() {
-        let c = raw.byte(i)
-        if c != '\r' && c != '\n' {
-            out.push(raw[i..i + 1])
-        }
-    }
-    out.trim()
+    raw.replace("\r", "").replace("\n", "").trim()
 }
 
 priv fn resolve_target_api_key(target: ResolvedTarget) -> str {
@@ -214,6 +241,7 @@ priv fn provider_auth_headers(provider: str, api_key: str, anthropic_version: st
 }
 
 priv struct UpstreamPathSpec {
+    host: str = "",
     provider: str,
     base_path: str,
     client_path: str,
@@ -224,7 +252,12 @@ priv fn build_upstream_request_path(spec: UpstreamPathSpec) -> str {
     let kind = normalize_provider_kind(spec.provider)
     let base = trim_trailing_slash(spec.base_path.trim())
     let path = spec.client_path.clone()
-    let joined = if base.is_empty() {
+    let chat = path == "/v1/chat/completions"
+    let joined = if base.is_empty() && kind == "mistral" && chat && std.text.eq_ignore_ascii_case(spec.host, "api.mistral.ai") {
+        "/openai$path"
+    } else if base.is_empty() && (kind == "deepseek" || (kind == "perplexity" && chat)) && path.starts_with("/v1/") {
+        path[3..].clone()
+    } else if base.is_empty() {
         path
     } else if kind == "azure_openai" && path.starts_with("/v1/") {
         let out = base.clone()
@@ -261,7 +294,15 @@ priv fn build_upstream_request_path(spec: UpstreamPathSpec) -> str {
 pub fn load_gateway_config(path: str) -> FileGatewayConfig
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
-    std.json.decode(text)?
+    let file: FileGatewayConfig = std.json.decode(text)?
+    let parsed = std.json.Doc.parse(text)?
+    if !valid_credential_fields(parsed.root()) { fail std.sys.io(.Invalid, "upstreams.credentials") }
+    for route in file.routes {
+        if route.rules.is_empty() { continue }
+        if !valid_rule_fields(parsed.root()) { fail std.sys.io(.Invalid, "routes.rules") }
+        break
+    }
+    file
 }
 
 priv struct ModelIdentity {
@@ -298,30 +339,32 @@ priv fn resolve_route_targets(cfg: FileGatewayConfig, public_model: str) -> Vec<
 }
 
 priv fn resolve_route_targets_full(cfg: FileGatewayConfig, public_model: str) -> Vec<ResolvedTarget> {
+    for route in cfg.routes {
+        if route.model == public_model { return resolve_target_list(cfg.upstreams, route.targets) }
+    }
+    []
+}
+
+priv fn resolve_target_list(upstreams: Vec<UpstreamDef>, targets: Vec<RouteTarget>) -> Vec<ResolvedTarget> {
     let resolved: Vec<ResolvedTarget> = []
-    for route_index in 0..cfg.routes.len() {
-        if cfg.routes[route_index].model != public_model { continue }
-        let route = cfg.routes[route_index].clone()
-        for target_index in 0..route.targets.len() {
-            let target = route.targets[target_index].clone()
-            for upstream_index in 0..cfg.upstreams.len() {
-                if cfg.upstreams[upstream_index].name == target.upstream {
-                    let u = cfg.upstreams[upstream_index]
-                    resolved.push(ResolvedTarget {
-                        name: u.name.clone(),
-                        addr: effective_upstream_addr(u),
-                        model: target.model.clone(),
-                        provider: normalize_provider_kind(u.provider),
-                        api_key: u.api_key.clone(),
-                        api_key_env: u.api_key_env.clone(),
-                        tls: u.tls,
-                        base_path: u.base_path.clone(),
-                        anthropic_version: u.anthropic_version.clone(),
-                        api_version: u.api_version.clone(),
-                    })
-                    break
-                }
-            }
+    for target in targets {
+        for u in upstreams {
+            if u.name != target.upstream { continue }
+            resolved.push(ResolvedTarget {
+                name: u.name.clone(),
+                addr: effective_upstream_addr(u),
+                model: target.model.clone(),
+                provider: normalize_provider_kind(u.provider),
+                credentials: u.credentials.clone(),
+                api_key: u.api_key.clone(),
+                api_key_env: u.api_key_env.clone(),
+                tls: u.tls,
+                base_path: u.base_path.clone(),
+                anthropic_version: u.anthropic_version.clone(),
+                api_version: u.api_version.clone(),
+                rpm_limit: u.rpm_limit,
+            })
+            break
         }
     }
     resolved
@@ -342,6 +385,8 @@ priv struct ProviderInfo {
     addr: str,
     provider: str,
     tls: bool,
+    @std.Json(omit_empty)
+    credential_count: Option<u64> = .None,
     auth_declared: bool,
     auth_configured: bool,
 }
@@ -366,6 +411,10 @@ priv struct ProviderDocument {
 // contain credentials, even when there is no separate API key.
 priv fn provider_document(cfg: FileGatewayConfig, admin: bool) -> ProviderDocument {
     let doc = ProviderDocument { routes: cfg.routes.clone(), zero_log: cfg.zero_log }
+    // Rules can identify particular teams, keys and private header values.
+    if !admin {
+        for i in 0..doc.routes.len() { doc.routes[i].rules = [] }
+    }
     for u in cfg.upstreams {
         let .Some(ep) = resolve_upstream_endpoint(u) else { continue }
         let addr = ""
@@ -375,6 +424,7 @@ priv fn provider_document(cfg: FileGatewayConfig, admin: bool) -> ProviderDocume
         }
         doc.upstreams.push(ProviderInfo {
             name: u.name.clone(), addr: addr, provider: normalize_provider_kind(u.provider), tls: ep.tls,
+            credential_count: if admin && !u.credentials.is_empty() { .Some(u.credentials.len()) } else { .None },
             auth_declared: !u.api_key.is_empty() || !u.api_key_env.is_empty(),
             auth_configured: !sanitize_header_value(u.api_key).is_empty(),
         })
@@ -569,4 +619,52 @@ test "top-6 provider profiles configure endpoints, paths, and auth headers witho
     assert !doc.contains("sk-ant-super-secret")
     assert doc.contains("\"auth_configured\":true")
     assert doc.contains("\"zero_log\":true")
+}
+
+test "compatible provider presets default to documented origins, paths and bearer auth" {
+    let presets = [
+        ("groq", "api.groq.com", "/openai/v1/chat/completions"),
+        ("together", "api.together.ai", "/v1/chat/completions"),
+        ("mistral", "api.mistral.ai", "/openai/v1/chat/completions"),
+        ("deepseek", "api.deepseek.com", "/chat/completions"),
+        ("xai", "api.grok.com", "/v1/chat/completions"),
+        ("cerebras", "api.cerebras.ai", "/v1/chat/completions"),
+        ("fireworks", "api.fireworks.ai", "/inference/v1/chat/completions"),
+        ("perplexity", "api.perplexity.ai", "/chat/completions"),
+        ("ollama", "127.0.0.1", "/v1/chat/completions"),
+    ]
+    for (name, host, path) in presets {
+        assert valid_provider_kind(name)
+        let upstream = UpstreamDef { name: "test", provider: name.clone() }
+        let .Some(ep) = resolve_upstream_endpoint(upstream) else {
+            assert false
+            return
+        }
+        assert ep.host == host
+        assert ep.tls == (name != "ollama")
+        assert ep.port == if name == "ollama" { 11434u16 } else { 443u16 }
+        assert build_upstream_request_path(UpstreamPathSpec {
+            provider: name.clone(), host: ep.host.clone(), base_path: ep.base_path, client_path: "/v1/chat/completions", api_version: "",
+        }) == path
+        assert provider_auth_headers(name, "sample", "") == "Authorization: Bearer sample\r\n"
+    }
+    assert normalize_provider_kind(" GroQ ") == "groq"
+}
+
+test "Mistral and Perplexity keep native versioned paths outside Chat Completions" {
+    for name in ["mistral", "perplexity"] {
+        let .Some(ep) = resolve_upstream_endpoint(UpstreamDef { name: "test", provider: name.clone() }) else {
+            assert false
+            return
+        }
+        for path in ["/v1/ocr", "/v1/embeddings", "/v1/moderations", "/v1/responses", "/v1/decisions"] {
+            assert build_upstream_request_path(UpstreamPathSpec {
+                provider: name.clone(), host: ep.host.clone(), base_path: ep.base_path.clone(), client_path: path.clone(), api_version: "",
+            }) == path
+        }
+    }
+}
+
+test "credential header cleanup preserves whole UTF-8 characters" {
+    assert sanitize_header_value(" \r\nα-β\r\n ") == "α-β"
 }

@@ -50,6 +50,8 @@ pub struct TeamMember {
 
 @derive(std.Json)
 pub struct Team {
+    pub parent_team_id: u64 = 0,
+    pub limits: Vec<UsageLimit> = [],
     pub members_can_create_keys: bool = true,
     pub max_keys_per_member: u64 = 0,
     pub default_key_max_requests: u64 = 0,
@@ -63,6 +65,8 @@ pub struct Team {
 
 @derive(std.Json)
 pub struct VirtualKey {
+    pub limits: Vec<UsageLimit> = [],
+    pub limit_usage: Vec<LimitBucket> = [],
     pub id: u64,
     pub team_id: u64,
     pub owner_user_id: u64 = 0,
@@ -169,6 +173,7 @@ pub struct UpdateSettings {
 
 @derive(std.Json)
 pub struct GatewayState {
+    pub prompts: Vec<TeamPrompt> = [],
     pub passkeys: Vec<PasskeyCredential> = [],
     pub webauthn_challenges: Vec<WebAuthnChallenge> = [],
     pub update_settings: UpdateSettings = UpdateSettings {},
@@ -651,6 +656,7 @@ test "invitation JSON round trip verifies tokens and legacy state defaults" {
 
     let legacy = "{\"users\":[],\"sessions\":[],\"teams\":[],\"keys\":[],\"audit_logs\":[]}"
     let state: GatewayState = std.json.decode(legacy)?
+    assert state.prompts.is_empty()
     assert state.invitations.is_empty()
     assert state.passkeys.is_empty()
     assert state.webauthn_challenges.is_empty()

@@ -1,0 +1,76 @@
+namespace mini_proxy
+
+// Bind only within an admitted identity and a canonical route. This is a
+// scheduling hint. It cannot grant access or add an upstream to a rule.
+priv struct SessionHint {
+    digest: str,
+    ttl: u64,
+}
+
+priv struct SessionBinding {
+    digest: str,
+    expires_at: u64,
+    upstream: str,
+    model: str,
+}
+
+priv fn session_hint(req: CacheForwardRequest) -> Option<SessionHint> {
+    if req.bypass || req.targets.len() < 2 { return .None }
+    let .Some(id) = strict_request_header(req.header_block, "x-bf-session-id") else { return .None }
+    if id.len() > 255 { return .None }
+    let mode = request_header(req.header_block, "x-bf-session-affinity")
+    if !mode.is_empty() && mode != "1" && !std.text.eq_ignore_ascii_case(mode, "true")
+        && !std.text.eq_ignore_ascii_case(mode, "on") { return .None }
+    let raw = request_header(req.header_block, "x-bf-session-ttl")
+    let ttl = if raw.is_empty() { 3600u64 } else { std.num.parse_u64(raw) ?? fixed_window_seconds(raw) }
+    if ttl == 0 || ttl > 31536000 { return .None }
+    let model = if req.canonical_model.is_empty() { req.model.clone() } else { req.canonical_model.clone() }
+    let frame = "${req.team_id}:${req.key_id}:${model.len()}:$model:${req.path}:$id"
+    .Some(SessionHint { digest: std.enc.hex_32(std.hash.blake3(std.bytes.of_str(frame))), ttl: ttl })
+}
+
+priv fn session_primary(bindings: Vec<SessionBinding>, hint: SessionHint, targets: Vec<ResolvedTarget>, now: u64) -> u64 {
+    for entry in bindings {
+        if entry.digest != hint.digest || entry.expires_at <= now { continue }
+        for i in 0..targets.len() {
+            if targets[i].name == entry.upstream && targets[i].model == entry.model { return i }
+        }
+        break
+    }
+    0
+}
+
+priv fn bind_session(mut bindings: Vec<SessionBinding>, hint: SessionHint, result: ForwardOutcome, now: u64) {
+    let binding = SessionBinding {
+        digest: hint.digest.clone(), expires_at: sat_add_u64(now, hint.ttl),
+        upstream: result.upstream.clone(), model: result.upstream_model.clone(),
+    }
+    let first_expiry = 0u64
+    for i in 0..bindings.len() {
+        if bindings[i].digest == hint.digest {
+            bindings[i] = binding
+            return
+        }
+        if bindings[i].expires_at < bindings[first_expiry].expires_at { first_expiry = i }
+    }
+    if bindings.len() >= 4096 { bindings[first_expiry] = binding } else { bindings.push(binding) }
+}
+
+test "session bindings expire and respect the currently selected route" {
+    let hint = SessionHint { digest: "a", ttl: 7 }
+    let bindings: Vec<SessionBinding> = []
+    let target = ResolvedTarget {
+        name: "primary", addr: "localhost:9000", model: "model", provider: "openai_compat",
+        api_key: "", api_key_env: "", tls: false, base_path: "", anthropic_version: "", api_version: "",
+    }
+    let other = target.clone()
+    other.name = "backup"
+    let served = ForwardOutcome {
+        forwarded: true, status: 200, usage: .None, failovers: 1, upstream: "backup", upstream_model: "model",
+    }
+    bind_session(mut bindings, hint, served, 100)
+    assert session_primary(bindings, hint, [target.clone(), other.clone()], 106) == 1
+    assert session_primary(bindings, hint, [target.clone(), other.clone()], 107) == 0
+    other.model = "different"
+    assert session_primary(bindings, hint, [target, other], 105) == 0
+}

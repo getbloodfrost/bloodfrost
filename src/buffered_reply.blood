@@ -1,0 +1,66 @@
+namespace mini_proxy
+
+@derive(Copy)
+priv struct BufferedReplyLimits {
+    timeout_ms: u64,
+    body_bytes: u64,
+    reject_no_store: bool,
+}
+
+// Fixed deadlines include the upstream dial and send. Never reset on progress.
+priv fn read_buffered_reply(client: std.os.Fd, move conn: UpstreamConn, timer: std.time.Timer, limits: BufferedReplyLimits) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    defer upstream_close(move conn)
+    let poller = std.sys.Poll.open() ?? return .None
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, interest) ?? return .None
+    upstream_poll_register(conn, mut poller, std.sys.Token { raw: 1 }, interest) ?? return .None
+    defer upstream_poll_deregister(conn, mut poller)
+    let window = ReadWindow { first_ms: limits.timeout_ms, timer: timer }
+    let events = Vec.new<std.sys.PollEvent>()
+    let incoming = std.bytes.Bytes.new()
+    let response = new_response_framer()
+    let line = std.bytes.Bytes.new()
+    let decoded = std.bytes.Bytes.new()
+    let received = 0u64
+    let header = std.bytes.Bytes.new()
+    loop {
+        if timer.elapsed_ms() >= limits.timeout_ms { return .None }
+        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+            .Waiting => continue,
+            .ClientGone | .TimedOut => return .None,
+            .Ready => {}
+        }
+        let (next_conn, status) = upstream_recv(move conn, mut incoming)
+        conn = next_conn
+        match status {
+            .Blocked => continue,
+            .Error => return .None,
+            .Eof => {
+                if response.state != UNFRAMED { return .None }
+                break
+            }
+            .Data { count } => received += count,
+        }
+        let reading_headers = response.state == HEADERS
+        if reading_headers { header.push_bytes(incoming.view_of()) }
+        let done = consume_decoded_body(mut response, mut line, mut decoded, incoming.view_of())
+        incoming.clear()
+        if !valid_buffered_framing(response) || decoded.len() > limits.body_bytes ||
+            response.length > limits.body_bytes || received > limits.body_bytes + MAX_LINE { return .None }
+        if response.state == HEADERS {
+            if received > MAX_LINE { return .None }
+            continue
+        }
+        if reading_headers {
+            let end = std.bytes.find(header.view_of(), 0, header.len(), "\r\n\r\n")
+            if end == header.len() || end > MAX_LINE { return .None }
+            let headers = std.text.from_utf8_slice(header.view_range(0, end)) ?? return .None
+            if limits.reject_no_store && header_has_no_store(headers) { return .None }
+        }
+        if response.status != 200 || response.is_sse { return .None }
+        if done { break }
+    }
+    .Some(std.text.from_utf8_slice(decoded.view_of()) ?? return .None)
+}

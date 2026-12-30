@@ -4,17 +4,51 @@ pub fn accepts_model(model: str, aliases: str) -> bool {
     aliases.split(",").contains(model)
 }
 
+priv fn inference_path(path: str) -> bool {
+    path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages"
+        || path == "/v1/responses" || path == "/v1/completions" || path == "/v1/images/generations"
+        || path == "/v1/audio/speech" || path == "/v1/moderations" || path == "/v1/rerank"
+        || path == "/v1/responses/input_tokens" || path == "/v1/responses/compact"
+        || path == "/v1/ocr" || path == "/v1/decisions" || path == "/v1/videos"
+}
+
+// These APIs can report explicit token counts, but a payload size is not
+// a token count and a token price cannot represent a media invoice.
+priv fn media_endpoint(path: str) -> bool {
+    path == "/v1/audio/speech" || path == "/v1/images/generations" || path == "/v1/videos" || path == "/v1/ocr"
+}
+
+priv fn count_only_endpoint(path: str) -> bool {
+    path == "/v1/responses/input_tokens"
+}
+
+// Only normalize data-plane paths. An SDK prefix never exposes management routes.
+priv fn sdk_path(raw: str) -> str {
+    let path = strip_query(raw)
+    if path.len() != raw.len() {
+        let clean = sdk_path(path)
+        if inference_path(clean) || clean == "/v1/models" { return clean }
+        return raw.clone()
+    }
+    if path.starts_with("/v1/") { return path.clone() }
+    for prefix in ["/openai/", "/anthropic/", "/litellm/", "/langchain/", "/pydanticai/", "/cursor/", "/typesafe/"] {
+        if !path.starts_with(prefix) { continue }
+        let suffix = path[prefix.len()..]
+        let dest = if suffix.starts_with("v1/") { "/$suffix" } else { "/v1/$suffix" }
+        if dest == "/v1/models" || inference_path(dest) { return dest }
+        break
+    }
+    path.clone()
+}
+
 pub fn accepts_path(request_line: str, model: str, aliases: str) -> Option<str> {
     if !accepts_model(model, aliases) { return .None }
-    if request_line == "POST /v1/chat/completions HTTP/1.1" {
-        .Some("/v1/chat/completions")
-    } else if request_line == "POST /v1/embeddings HTTP/1.1" {
-        .Some("/v1/embeddings")
-    } else if request_line == "POST /v1/messages HTTP/1.1" {
-        .Some("/v1/messages")
-    } else {
-        .None
+    let .Some((method, path)) = request_method_and_path(request_line) else { return .None }
+    let dest = sdk_path(path)
+    if method == "POST" && inference_path(dest) && request_line == "POST $path HTTP/1.1" {
+        return .Some(dest)
     }
+    .None
 }
 
 pub fn accepts(request_line: str, model: str, alias: str) -> bool {
