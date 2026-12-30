@@ -8,7 +8,7 @@ import {
   type QueryKey,
 } from "@tanstack/react-query";
 import { api, captureSession, isCurrentSession, sessionSignal, type SessionMutationContext } from "./api";
-import { logRange, matchesClass, type LogFilters } from "./metrics";
+import { logRange, type LogFilters } from "./metrics";
 import type {
   AnalyticsMetric,
   GroupByDim,
@@ -122,14 +122,23 @@ export function useInvitations(enabled: boolean) {
   });
 }
 
-// Fetch the visible retention window for exact outcome breakdowns and percentiles.
-export function useLogSnapshot(enabled = true) {
+export function useRecentLogs(
+  params: { limit?: number; search?: string; outcome?: string; status?: string },
+  enabled = true,
+) {
   return useQuery({
-    queryKey: [...queryKeys.logs, "snapshot"],
-    queryFn: async ({ signal }) => {
-      const { logs } = await api<{ logs: RequestLog[] }>("/api/governance/logs", { signal });
-      return logs.sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
-    },
+    queryKey: [...queryKeys.logs, "recent", params],
+    queryFn: ({ signal }) =>
+      api<LogPage>(
+        `/api/governance/logs?${queryString({
+          limit: params.limit ?? 8,
+          search: params.search || undefined,
+          outcome: params.outcome || undefined,
+          status: params.status || undefined,
+        })}`,
+        { signal },
+      ),
+    placeholderData: keepPreviousData,
     enabled,
   });
 }
@@ -140,6 +149,8 @@ function logPage(filters: LogFilters, limit: number, cursor: number | null, sign
     limit,
     before_id: cursor ?? undefined,
     search: filters.search,
+    outcome: filters.outcome,
+    status: filters.status,
     model: filters.model,
     key_id: filters.key_id,
     team_id: filters.team_id,
@@ -151,17 +162,15 @@ function logPage(filters: LogFilters, limit: number, cursor: number | null, sign
 
 const PAGE_ROWS = 50;
 
-// Walks server pages until a screenful of rows passes the class filters.
 async function logRows(filters: LogFilters, cursor: number | null, signal: AbortSignal) {
-  const rows: RequestLog[] = [];
-  const classed = Boolean(filters.outcome || filters.status);
-  let next = cursor;
-  for (;;) {
-    const page = await logPage(filters, classed ? 100 : PAGE_ROWS, next, signal);
-    rows.push(...page.logs.filter((log) => matchesClass(log, filters)));
-    next = page.next_before_id;
-    if (next === null || rows.length >= PAGE_ROWS) return { rows, next, retained: page.total_retained, matched: page.total_matched, limit: page.retention_limit };
-  }
+  const page = await logPage(filters, PAGE_ROWS, cursor, signal);
+  return {
+    rows: page.logs,
+    next: page.next_before_id,
+    retained: page.total_retained,
+    matched: page.total_matched,
+    limit: page.retention_limit,
+  };
 }
 
 export function useLogTable(filters: LogFilters, refetchInterval: number | false) {
@@ -212,6 +221,8 @@ export interface SeriesFilters {
   team_id?: number;
   key_id?: number;
   model?: string;
+  outcome?: string;
+  status?: string;
   provider?: string;
   upstream?: string;
   team_ids?: string;
@@ -234,6 +245,8 @@ export function useTimeseries(filters: SeriesFilters, enabled = true) {
           team_id: filters.team_id,
           key_id: filters.key_id,
           model: filters.model,
+          outcome: filters.outcome,
+          status: filters.status,
           provider: filters.provider,
           upstream: filters.upstream,
           team_ids: filters.team_ids,

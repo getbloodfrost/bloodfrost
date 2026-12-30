@@ -8,6 +8,7 @@ priv struct LogQuery {
     key_id: u64 = 0,
     model: str = "",
     status: u64 = 0,
+    status_class: u64 = 0,
     outcome: str = "",
     since: u64 = 0,
     until: u64 = std.u64.MAX,
@@ -85,7 +86,9 @@ priv fn log_query(query: str) -> Option<LogQuery> {
             let .Some(models) = parse_string_list(value) else { return .None }
             q.models = models
         } else if key == "page_format" && value == "envelope" { continue }
-        else {
+        else if key == "status" && (value == "2xx" || value == "4xx" || value == "5xx") {
+            q.status_class = if value == "2xx" { 2u64 } else if value == "4xx" { 4u64 } else { 5u64 }
+        } else {
             let parsed: Option<u64> = try std.num.parse_u64(value)
             let .Some(n) = parsed else { return .None }
             if key == "user_id" { q.user_id = n; q.has_user_id = true }
@@ -141,10 +144,24 @@ priv fn matches_user_filter(state: GatewayState, key_id: u64, q: LogQuery) -> bo
     key_owner_id(state, key_id) == q.user_id
 }
 
+priv fn matches_status_filter(q: LogQuery, status: u64) -> bool {
+    if q.status > 0 && q.status != status { return false }
+    if q.status_class > 0 && (status / 100) != q.status_class { return false }
+    true
+}
+
+priv fn matches_outcome_filter(filter: str, normalized: str) -> bool {
+    if filter.is_empty() { return true }
+    if filter == "served" { return normalized == "ok" }
+    if filter == "blocked" { return normalized == "forbidden" || normalized == "rate_limited" }
+    if filter == "failed" { return normalized == "upstream_error" }
+    filter == normalized
+}
+
 priv fn matches_log(state: GatewayState, q: LogQuery, log: RequestLog) -> bool {
     (q.team_id == 0 || q.team_id == log.team_id) && (q.key_id == 0 || q.key_id == log.key_id)
-        && (q.model.is_empty() || q.model == log.model) && (q.status == 0 || q.status == log.status)
-        && (q.outcome.is_empty() || q.outcome == normalized_log_outcome(log))
+        && (q.model.is_empty() || q.model == log.model) && matches_status_filter(q, log.status)
+        && matches_outcome_filter(q.outcome, normalized_log_outcome(log))
         && (q.provider.is_empty() || q.provider == normalized_provider(log.provider))
         && (q.upstream.is_empty() || q.upstream == normalized_upstream(log.upstream))
         && (q.cache_status.is_empty() || q.cache_status == normalized_cache_status(log.cache_status))
@@ -158,10 +175,10 @@ priv fn matches_log(state: GatewayState, q: LogQuery, log: RequestLog) -> bool {
 
 priv fn matches_rollup(state: GatewayState, q: LogQuery, entry: RollupEntry) -> bool {
     let outcome = if entry.outcome.is_empty() { "ok" } else { entry.outcome.clone() }
-    q.status == 0
+    q.status == 0 && q.status_class == 0
         && (q.team_id == 0 || q.team_id == entry.team_id) && (q.key_id == 0 || q.key_id == entry.key_id)
         && (q.model.is_empty() || q.model == entry.model)
-        && (q.outcome.is_empty() || q.outcome == outcome)
+        && matches_outcome_filter(q.outcome, outcome)
         && (q.provider.is_empty() || q.provider == normalized_provider(entry.provider))
         && (q.upstream.is_empty() || q.upstream == normalized_upstream(entry.upstream))
         && (q.cache_status.is_empty() || q.cache_status == normalized_cache_status(entry.cache_status))
@@ -809,7 +826,7 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
     let grouped: Vec<GroupedAccumulator> = []
     let used_any_rollup = false
 
-    let can_use_rollups = q.window != "1h" && q.status == 0 && q.search.is_empty() && !rollups.entries.is_empty()
+    let can_use_rollups = q.window != "1h" && q.status == 0 && q.status_class == 0 && q.search.is_empty() && !rollups.entries.is_empty()
     let min_retained_id = 0u64
     let max_retained_id = 0u64
     for log in logs {

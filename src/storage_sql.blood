@@ -873,11 +873,18 @@ priv fn sql_filter_clauses(spec: SqlLogQuerySpec) -> Vec<sql.Query> {
         let v = u64_to_sql_i64(q.status)
         parts.push(sql"status = $v")
     }
+    if q.status_class > 0 {
+        let lo = u64_to_sql_i64(q.status_class * 100)
+        let hi = u64_to_sql_i64(q.status_class * 100 + 100)
+        parts.push(sql"(status >= $lo AND status < $hi)")
+    }
     if !q.outcome.is_empty() {
-        if q.outcome == "ok" {
+        if q.outcome == "ok" || q.outcome == "served" {
             parts.push(sql"(outcome = 'ok' OR (outcome = '' AND status < 400))")
-        } else if q.outcome == "upstream_error" {
+        } else if q.outcome == "upstream_error" || q.outcome == "failed" {
             parts.push(sql"(outcome = 'upstream_error' OR (outcome = '' AND status >= 500))")
+        } else if q.outcome == "blocked" {
+            parts.push(sql"(outcome = 'forbidden' OR outcome = 'rate_limited' OR (outcome = '' AND (status = 403 OR status = 429)))")
         } else if q.outcome == "forbidden" {
             parts.push(sql"(outcome = 'forbidden' OR (outcome = '' AND status = 403))")
         } else if q.outcome == "rate_limited" {
@@ -1338,6 +1345,23 @@ test "sql hardening: oversized counters, rbac cursor/oldest, utf8/nul search, le
                 query: LogQuery { status: 403 },
             }, 80000, 101000, 5)?
             assert !status_trunc && status_rows.len() == 1 && status_rows[0].status == 403
+
+            // Status class (4xx/2xx) and grouped outcome aliases (blocked/served) work directly in SQL.
+            let blocked_page = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: SqlRbacScope { admin_all: true },
+                query: LogQuery { limit: 10, outcome: "blocked" },
+            })?
+            assert blocked_page.total_matched == 1 && blocked_page.logs[0].status == 403
+            let four_xx = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: SqlRbacScope { admin_all: true },
+                query: LogQuery { limit: 10, status_class: 4 },
+            })?
+            assert four_xx.total_matched == 1 && four_xx.logs[0].status == 403
+            let served_page = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: SqlRbacScope { admin_all: true },
+                query: LogQuery { limit: 50, outcome: "served" },
+            })?
+            assert served_page.total_matched == 11
 
             // Log-less atomic import (teams/keys/audits only) must commit durably without resetting next_log_id.
             let prev_next = sql_meta_i64("next_log_id")?
