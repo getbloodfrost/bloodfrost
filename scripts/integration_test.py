@@ -11,10 +11,12 @@ import json
 import os
 import select
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +32,48 @@ SSE_CHUNK_2 = b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata:
 def expect(cond: bool, msg: str) -> None:
     if not cond:
         raise AssertionError(msg)
+
+
+def read_persisted_state_text(state_dir: str | Path) -> str:
+    root = Path(state_dir)
+    db_path = root / "bloodfrost.db"
+    if db_path.exists():
+        with sqlite3.connect(str(db_path)) as conn:
+            row = conn.execute("SELECT state_json FROM gateway_control_state WHERE id = 1").fetchone()
+            expect(row is not None, f"missing gateway_control_state row in {db_path}")
+            return str(row[0])
+    return (root / "state.json").read_text(encoding="utf-8")
+
+
+def write_persisted_state_text(state_dir: str | Path, payload: str) -> None:
+    root = Path(state_dir)
+    db_path = root / "bloodfrost.db"
+    if db_path.exists():
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "UPDATE gateway_control_state SET state_json = ?, version = version + 1 WHERE id = 1",
+                (payload,),
+            )
+            conn.commit()
+        return
+    (root / "state.json").write_text(payload, encoding="utf-8")
+
+
+def read_persisted_logs_text(state_dir: str | Path) -> str:
+    root = Path(state_dir)
+    db_path = root / "bloodfrost.db"
+    if db_path.exists():
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM request_logs ORDER BY id ASC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["stream"] = bool(d["stream"])
+                d["usage_known"] = bool(d["usage_known"])
+                out.append(json.dumps(d))
+            return "\n".join(out)
+    return (root / "request_logs.jsonl").read_text(encoding="utf-8")
 
 
 def recv_until(sock: socket.socket, marker: bytes, max_bytes: int = 262144) -> bytes:
@@ -387,8 +431,8 @@ def test_auth_rbac_keys_budgets_rewrite_and_admin(binary: Path) -> None:
                 expect(cl == 200 and isinstance(login, dict) and login.get("token"), f"login failed: {cl}")
                 ah = {"Authorization": f"Bearer {login['token']}"}
 
-                state_raw = (Path(state_dir) / "state.json").read_text(encoding="utf-8")
-                expect("correct-horse-battery" not in state_raw, "plaintext password written to state.json")
+                state_raw = read_persisted_state_text(state_dir)
+                expect("correct-horse-battery" not in state_raw, "plaintext password written to persisted state")
                 state = json.loads(state_raw)
                 expect(state["users"][0]["password_hash"].startswith("argon2id$"), "missing argon2id$ prefix")
                 expect(int(state["sessions"][0]["expires_at"]) > 0, "session missing expires_at TTL")
@@ -606,8 +650,8 @@ def test_invitations_and_signup_flow(binary: Path) -> None:
                 expect(inv.get("invite_path") == f"/?invite={inv['token']}", f"unexpected invite_path: {inv!r}")
 
                 # Raw invite token must never be persisted on disk or returned by GET /api/invitations
-                state_text = (Path(state_dir) / "state.json").read_text(encoding="utf-8")
-                expect(inv["token"] not in state_text, "raw invite token leaked to state.json")
+                state_text = read_persisted_state_text(state_dir)
+                expect(inv["token"] not in state_text, "raw invite token leaked to persisted state")
                 cl_inv, _, listed = http_json(port, "GET", "/api/invitations", headers=ah)
                 expect(cl_inv == 200 and len(listed.get("invitations", [])) == 1, f"invite list failed: {cl_inv} {listed!r}")
                 expect("token" not in listed["invitations"][0] and "token_hash" not in listed["invitations"][0], "invite list exposed token/hash")
@@ -859,8 +903,8 @@ def test_console_v2(binary: Path) -> None:
             api("POST", "/mcp", rpc, kh, 401)
             api("DELETE", patch, headers=ah)
             api("POST", patch + "/rotate", {}, ah, 409)
-        state = (Path(td) / "state.json").read_text()
-        journal = (Path(td) / "request_logs.jsonl").read_text()
+        state = read_persisted_state_text(td)
+        journal = read_persisted_logs_text(td)
         for secret in ("private-prompt", "private-reply", "private-error", key["key"]):
             expect(secret not in state and secret not in journal, "sensitive data in storage")
         stored = [json.loads(line) for line in journal.splitlines()]
@@ -1014,7 +1058,7 @@ def test_hardening(binary: Path) -> None:
         call("POST", "/api/invitations", {"email": "invite@test", "role": "member", "team_ids": [team["id"]]}, ah, 201)
         call("DELETE", path, headers=ah)
         assert not call("GET", "/api/teams", headers=ah)["teams"]
-        state = json.loads((Path(td) / "state.json").read_text())
+        state = json.loads(read_persisted_state_text(td))
         assert state["invitations"][0]["team_ids"] == []
         audit = {row["action"]: row for row in state["audit_logs"]}
         assert "team.delete" in audit
@@ -1035,7 +1079,7 @@ def test_hardening(binary: Path) -> None:
             call("POST", "/api/auth/login", dict(bad, email=email.upper()), status=429, error="rate_limited")
         call("POST", "/api/auth/login", member, status=429)
         assert login(dict(admin, password="updated-password"))
-        rows = json.loads((Path(td) / "state.json").read_text())["audit_logs"]
+        rows = json.loads(read_persisted_state_text(td))["audit_logs"]
         assert sum(row["action"] == "auth.login_rate_limited" for row in rows) == 2
 
 
@@ -1099,7 +1143,7 @@ def test_sessions_and_member_quotas(binary: Path) -> None:
             uid = call("POST", "/api/users", dict(member, role="member"), admin, 201)["id"]
             own = call("POST", "/api/auth/login", member)["token"]
             # The state file must not hold anything that signs in.
-            text = path.read_text()
+            text = read_persisted_state_text(td)
             stored = [row["token"] for row in json.loads(text)["sessions"]]
             assert admin not in text and own not in text and len(stored) >= 2 and all(stored)
             for token in stored:
@@ -1155,13 +1199,13 @@ def test_sessions_and_member_quotas(binary: Path) -> None:
             assert next(row for row in logs if row["action"] == "team.create")["impersonated_by"] == ""
 
         # State written by an earlier release: raw tokens, no attribution field.
-        state = json.loads(path.read_text())
+        state = json.loads(read_persisted_state_text(td))
         issued = {row["user_id"]: row for row in state["sessions"]}
         issued[1]["token"], issued[uid]["token"] = "legacy-admin", "legacy-member"
         state["sessions"] = list(issued.values())
         for row in state["audit_logs"]:
             row.pop("impersonated_by", None)
-        path.write_text(json.dumps(state))
+        write_persisted_state_text(td, json.dumps(state))
         with start_gateway(binary, args) as (port, _):
             assert call("GET", "/api/auth/me", token="legacy-admin")["id"] == 1
             assert call("GET", "/api/auth/me", token="legacy-member")["id"] == uid
@@ -1275,7 +1319,7 @@ def test_token_reservations(binary: Path) -> None:
 
 def test_hot_store(binary: Path) -> None:
     with tempfile.TemporaryDirectory() as td:
-        args = ["--upstream", "127.0.0.1:1", "--models", "chat", "--state", td]
+        args = ["--upstream", "127.0.0.1:1", "--models", "chat", "--state", td, "--storage", "file"]
         state = Path(td) / "state.json"
         journal = Path(td) / "request_logs.jsonl"
         with start_gateway(binary, args) as (port, _):
@@ -1344,7 +1388,7 @@ def test_hot_store(binary: Path) -> None:
 
 def test_drain_and_recovery(binary: Path) -> None:
     with tempfile.TemporaryDirectory() as td:
-        args = ["--upstream", "127.0.0.1:1", "--models", "chat", "--state", td]
+        args = ["--upstream", "127.0.0.1:1", "--models", "chat", "--state", td, "--storage", "file"]
         state = Path(td) / "state.json"
         journal = Path(td) / "request_logs.jsonl"
 
@@ -1398,7 +1442,7 @@ def wait_for(predicate):
 
 def test_retention(binary: Path) -> None:
     with tempfile.TemporaryDirectory() as td:
-        args = ["--upstream", "127.0.0.1:1", "--models", "chat,blocked", "--state", td]
+        args = ["--upstream", "127.0.0.1:1", "--models", "chat,blocked", "--state", td, "--storage", "file"]
         state = Path(td) / "state.json"
         journal = Path(td) / "request_logs.jsonl"
         logs = "/api/governance/logs"
@@ -1595,6 +1639,292 @@ def test_mcp_address(binary: Path, host: str, truncated=False) -> None:
             expect(result.get("result") == {"content": []}, f"bad MCP response: {result}")
 
 
+def test_sqlite_persistence_and_migration(binary: Path) -> None:
+    # 1) Default --state uses SQLite (0600), ignores 5,000-row cap, serves /api/system/storage + 90d/365d analytics.
+    with tempfile.TemporaryDirectory() as td:
+        args = ["--upstream", "127.0.0.1:1", "--models", "chat,blocked", "--state", td, "--max-logs", "5"]
+        db_path = Path(td) / "bloodfrost.db"
+        with start_gateway(binary, args) as (port, _):
+            expect(db_path.is_file(), "default --state did not create bloodfrost.db")
+            expect((db_path.stat().st_mode & 0o777) == 0o600, f"expected 0600 db perms, got {oct(db_path.stat().st_mode)}")
+            creds = {"email": "admin@sqlite.test", "password": "sqlite-password-123"}
+            expect(http_json(port, "POST", "/api/auth/bootstrap", creds)[0] == 201, "bootstrap failed")
+            admin_tok = http_json(port, "POST", "/api/auth/login", creds)[2]["token"]
+            ah = {"Authorization": f"Bearer {admin_tok}"}
+            member = {"email": "member@sqlite.test", "password": "member-password-123", "role": "member"}
+            expect(http_json(port, "POST", "/api/users", member, ah)[0] == 201, "create member failed")
+            member_tok = http_json(port, "POST", "/api/auth/login", {"email": member["email"], "password": member["password"]})[2]["token"]
+            mh = {"Authorization": f"Bearer {member_tok}"}
+
+            # /api/system/storage requires global admin.
+            expect(http_json(port, "GET", "/api/system/storage")[0] == 401, "unauth storage must 401")
+            expect(http_json(port, "GET", "/api/system/storage", headers=mh)[0] == 403, "member storage must 403")
+            sc, _, sinfo = http_json(port, "GET", "/api/system/storage", headers=ah)
+            expect(sc == 200 and sinfo["driver"] == "sqlite" and sinfo["log_retention_days"] == 365 and sinfo["max_logs"] == 0, f"bad storage info: {sc} {sinfo}")
+
+            team = http_json(port, "POST", "/api/teams", {"name": "sql-team", "allowed_models": ["chat"]}, ah)[2]
+            key = http_json(port, "POST", "/api/virtual-keys", {"name": "sql-key", "team_id": team["id"]}, ah)[2]
+            kh = {"Authorization": f"Bearer {key['key']}"}
+
+            # Send 12 requests even though --max-logs 5 was passed: SQLite retains all 12.
+            for _ in range(12):
+                expect(http_json(port, "POST", "/v1/chat/completions", {"model": "blocked"}, kh)[0] == 403, "expected 403")
+
+            page1 = http_json(port, "GET", "/api/governance/logs?limit=5", headers=ah)[2]
+            expect(page1["retention_limit"] == 0 and page1["total_retained"] == 12 and page1["total_matched"] == 12, f"unexpected page1: {page1}")
+            expect(len(page1["logs"]) == 5 and page1["has_more"] and page1["next_before_id"] is not None, f"bad cursor page1: {page1}")
+            page2 = http_json(port, "GET", f"/api/governance/logs?limit=5&before_id={page1['next_before_id']}", headers=ah)[2]
+            expect(len(page2["logs"]) == 5 and page2["has_more"], f"bad page2: {page2}")
+            page3 = http_json(port, "GET", f"/api/governance/logs?limit=5&before_id={page2['next_before_id']}", headers=ah)[2]
+            expect(len(page3["logs"]) == 2 and not page3["has_more"], f"bad page3: {page3}")
+
+            detail = http_json(port, "GET", f"/api/governance/logs/{page1['logs'][0]['id']}", headers=ah)
+            expect(detail[0] == 200 and detail[2]["id"] == page1["logs"][0]["id"], f"detail failed: {detail}")
+
+            for win in ("90d", "365d"):
+                ac, _, an = http_json(port, "GET", f"/api/governance/analytics?window={win}&group_by=team", headers=ah)
+                expect(ac == 200 and an["summary"]["requests"] == 12 and an["retention_limit"] == 0, f"analytics {win} failed: {ac} {an}")
+
+            sinfo_after = http_json(port, "GET", "/api/system/storage", headers=ah)[2]
+            expect(sinfo_after["total_logs"] == 12 and sinfo_after["total_rollups"] >= 1, f"storage counts mismatch: {sinfo_after}")
+
+        # Verify standard C sqlite3 reads bloodfrost.db cleanly after shutdown.
+        with sqlite3.connect(str(db_path)) as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM request_logs").fetchone()[0]
+            expect(cnt == 12, f"sqlite3 saw {cnt} rows, expected 12")
+
+        # Restart and confirm all 12 logs & rollups survive.
+        with start_gateway(binary, args) as (port, _):
+            ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+            page = http_json(port, "GET", "/api/governance/logs?limit=2", headers=ah)[2]
+            expect(page["total_retained"] == 12, f"post-restart retained mismatch: {page}")
+
+    # 2) Automatic zero-data-loss migration from legacy --storage file directory -> default sqlite.
+    with tempfile.TemporaryDirectory() as td:
+        file_args = ["--upstream", "127.0.0.1:1", "--models", "chat,blocked", "--state", td, "--storage", "file"]
+        creds = {"email": "mig@sqlite.test", "password": "migrate-password-123"}
+        with start_gateway(binary, file_args) as (port, _):
+            expect(http_json(port, "POST", "/api/auth/bootstrap", creds)[0] == 201, "legacy bootstrap failed")
+            ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+            team = http_json(port, "POST", "/api/teams", {"name": "legacy-team", "allowed_models": ["chat"]}, ah)[2]
+            key = http_json(port, "POST", "/api/virtual-keys", {"name": "legacy-key", "team_id": team["id"]}, ah)[2]
+            kh = {"Authorization": f"Bearer {key['key']}"}
+            for _ in range(4):
+                expect(http_json(port, "POST", "/v1/chat/completions", {"model": "blocked"}, kh)[0] == 403, "expected 403")
+        expect((Path(td) / "state.json").is_file() and (Path(td) / "request_logs.jsonl").is_file(), "legacy files missing")
+
+        # Start with default (sqlite) against the same directory.
+        sql_args = ["--upstream", "127.0.0.1:1", "--models", "chat,blocked", "--state", td]
+        with start_gateway(binary, sql_args) as (port, _):
+            ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+            sinfo = http_json(port, "GET", "/api/system/storage", headers=ah)[2]
+            expect(sinfo["driver"] == "sqlite" and sinfo["migrated_from_file"] is True and sinfo["total_logs"] == 4, f"migration info mismatch: {sinfo}")
+            expect((Path(td) / "state.json.pre-sqlite.bak").is_file(), "missing state.json backup")
+            expect((Path(td) / "request_logs.jsonl.pre-sqlite.bak").is_file(), "missing request_logs backup")
+            # Send 2 more requests post-migration and confirm monotonic IDs + analytics totals = 6.
+            kh = {"Authorization": f"Bearer {key['key']}"}
+            for _ in range(2):
+                expect(http_json(port, "POST", "/v1/chat/completions", {"model": "blocked"}, kh)[0] == 403, "expected 403")
+            an = http_json(port, "GET", "/api/governance/analytics?window=24h", headers=ah)[2]
+            expect(an["summary"]["requests"] == 6, f"post-migration analytics mismatch: {an}")
+
+        # 3) Rolling back to --storage file after migration must fail cleanly (no open bootstrap).
+        rollback = subprocess.run(
+            [str(binary), "--upstream", "127.0.0.1:1", "--models", "chat", "--state", td, "--storage", "file"],
+            capture_output=True, text=True, timeout=5,
+        )
+        expect(rollback.returncode != 0 and "bloodfrost.db" in rollback.stderr, f"expected rollback refusal, got rc={rollback.returncode} stderr={rollback.stderr!r}")
+
+    # 4) import-bifrost --dry-run must never create bloodfrost.db on disk.
+    with tempfile.TemporaryDirectory() as td:
+        inp = Path(td) / "bifrost.json"
+        inp.write_text(json.dumps({"teams": [{"name": "dry", "allowed_models": ["chat"]}]}), encoding="utf-8")
+        out_dir = Path(td) / "state"
+        out_dir.mkdir()
+        dry = subprocess.run(
+            [str(binary), "import-bifrost", "--input", str(inp), "--state", str(out_dir), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        expect(dry.returncode == 0, f"dry-run failed: {dry.stderr}")
+        expect(not (out_dir / "bloodfrost.db").exists(), "dry-run must not create bloodfrost.db")
+
+
+def test_sqlite_concurrency_and_shared_budgets(binary: Path) -> None:
+    # 1) Concurrent inference + key creation/revocation stress: 0 crashes, exact usage, immediate revocation & acceptance.
+    def upstream_reply(body: bytes) -> bytes:
+        req = json.loads(body)
+        if req.get("model") == "huge":
+            payload = {
+                "id": "cmpl-huge",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9223372036854775807, "completion_tokens": 10, "total_tokens": 9223372036854775807},
+            }
+        else:
+            payload = {
+                "id": "cmpl-ok",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+            }
+        raw = json.dumps(payload).encode()
+        return f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode() + raw
+
+    def serve_mock(sock: socket.socket, stop: threading.Event) -> None:
+        sock.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                head, _, rest = data.partition(b"\r\n\r\n")
+                cl = 0
+                for line in head.decode("utf-8", "replace").split("\r\n")[1:]:
+                    if line.lower().startswith("content-length:"):
+                        cl = int(line.split(":", 1)[1].strip())
+                while len(rest) < cl:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    rest += chunk
+                conn.sendall(upstream_reply(rest[:cl]))
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(64)
+        up_port = srv.getsockname()[1]
+        stop_up = threading.Event()
+        up_thread = threading.Thread(target=serve_mock, args=(srv, stop_up), daemon=True)
+        up_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                args = ["--upstream", f"127.0.0.1:{up_port}", "--models", "chat,huge", "--state", td]
+                with start_gateway(binary, args) as (port, proc):
+                    creds = {"email": "stress@sqlite.test", "password": "stress-password-123"}
+                    expect(http_json(port, "POST", "/api/auth/bootstrap", creds)[0] == 201, "bootstrap failed")
+                    ah = {"Authorization": "Bearer " + http_json(port, "POST", "/api/auth/login", creds)[2]["token"]}
+                    team = http_json(port, "POST", "/api/teams", {"name": "stress-team", "allowed_models": ["chat", "huge"]}, ah)[2]
+                    steady = http_json(port, "POST", "/api/virtual-keys", {"name": "steady-key", "team_id": team["id"]}, ah)[2]
+                    sh = {"Authorization": f"Bearer {steady['key']}"}
+
+                    errors: list[str] = []
+                    served = [0]
+                    lock = threading.Lock()
+                    deadline = time.monotonic() + 2.5
+
+                    def inf_worker() -> None:
+                        local = 0
+                        while time.monotonic() < deadline:
+                            try:
+                                code, _, _ = http_json(port, "POST", "/v1/chat/completions", {"model": "chat", "messages": [{"role": "user", "content": "hi"}]}, sh)
+                                if code == 200:
+                                    local += 1
+                                else:
+                                    with lock:
+                                        errors.append(f"unexpected inf status {code}")
+                            except Exception as exc:
+                                with lock:
+                                    errors.append(f"inf exc: {exc}")
+                                break
+                        with lock:
+                            served[0] += local
+
+                    def key_churn_worker(idx: int) -> None:
+                        n = 0
+                        while time.monotonic() < deadline:
+                            n += 1
+                            try:
+                                c1, _, created = http_json(port, "POST", "/api/virtual-keys", {"name": f"churn-{idx}-{n}", "team_id": team["id"]}, ah)
+                                if c1 != 201:
+                                    with lock:
+                                        errors.append(f"create key status {c1}")
+                                    continue
+                                kh = {"Authorization": f"Bearer {created['key']}"}
+                                c_ok, _, _ = http_json(port, "POST", "/v1/chat/completions", {"model": "chat", "messages": [{"role": "user", "content": "hi"}]}, kh)
+                                if c_ok != 200:
+                                    with lock:
+                                        errors.append(f"brand new key rejected: {c_ok}")
+                                c_del, _, _ = http_json(port, "DELETE", f"/api/virtual-keys/{created['id']}", headers=ah)
+                                if c_del != 200:
+                                    with lock:
+                                        errors.append(f"revoke status {c_del}")
+                                    continue
+                                c_rev, _, _ = http_json(port, "POST", "/v1/chat/completions", {"model": "chat", "messages": [{"role": "user", "content": "hi"}]}, kh)
+                                if c_rev != 401:
+                                    with lock:
+                                        errors.append(f"revoked key accepted immediately: {c_rev}")
+                            except Exception as exc:
+                                with lock:
+                                    errors.append(f"churn exc: {exc}")
+                                break
+
+                    workers = [threading.Thread(target=inf_worker) for _ in range(4)] + [
+                        threading.Thread(target=key_churn_worker, args=(i,)) for i in range(2)
+                    ]
+                    for w in workers:
+                        w.start()
+                    for w in workers:
+                        w.join()
+                    expect(proc.poll() is None, f"gateway crashed during concurrency stress (rc={proc.returncode})")
+                    expect(not errors, f"concurrency stress errors: {errors[:5]}")
+                    expect(served[0] >= 20, f"too few stress requests served: {served[0]}")
+
+                    # Send an oversized-token response and confirm logs + analytics stay healthy.
+                    c_huge, _, _ = http_json(port, "POST", "/v1/chat/completions", {"model": "huge", "messages": [{"role": "user", "content": "hi"}]}, sh)
+                    expect(c_huge == 200, f"huge token response failed: {c_huge}")
+                    served[0] += 1
+
+                    # Flush & verify exact key.requests == served[0] (no double counting).
+                    time.sleep(0.4)
+                    keys_body = http_json(port, "GET", "/api/virtual-keys", headers=ah)[2]["keys"]
+                    steady_rec = [k for k in keys_body if k["id"] == steady["id"]][0]
+                    expect(steady_rec["requests"] == served[0], f"usage drift: key.requests={steady_rec['requests']} vs served={served[0]}")
+                    an_code, _, an_body = http_json(port, "GET", "/api/governance/analytics?window=24h", headers=ah)
+                    expect(an_code == 200 and an_body["summary"]["requests"] >= served[0], f"analytics unhealthy after huge tokens: {an_code} {an_body}")
+
+            # 2) Shared SQLite directory enforces strict max_requests=10 across two gateways.
+            with tempfile.TemporaryDirectory() as td:
+                args = ["--upstream", f"127.0.0.1:{up_port}", "--models", "chat", "--state", td]
+                with start_gateway(binary, args) as (p1, _):
+                    creds = {"email": "shared@sqlite.test", "password": "shared-password-123"}
+                    expect(http_json(p1, "POST", "/api/auth/bootstrap", creds)[0] == 201, "bootstrap failed")
+                    ah = {"Authorization": "Bearer " + http_json(p1, "POST", "/api/auth/login", creds)[2]["token"]}
+                    team = http_json(p1, "POST", "/api/teams", {"name": "shared-team", "allowed_models": ["chat"]}, ah)[2]
+                    capped = http_json(p1, "POST", "/api/virtual-keys", {"name": "capped-10", "team_id": team["id"], "max_requests": 10}, ah)[2]
+                    kh = {"Authorization": f"Bearer {capped['key']}"}
+                    with start_gateway(binary, args) as (p2, _):
+                        results: list[int] = []
+                        rlock = threading.Lock()
+                        def fire(target_port: int) -> None:
+                            for _ in range(10):
+                                code, _, _ = http_json(target_port, "POST", "/v1/chat/completions", {"model": "chat", "messages": [{"role": "user", "content": "hi"}]}, kh)
+                                with rlock:
+                                    results.append(code)
+                        t1 = threading.Thread(target=fire, args=(p1,))
+                        t2 = threading.Thread(target=fire, args=(p2,))
+                        t1.start(); t2.start(); t1.join(); t2.join()
+                        ok_count = sum(1 for c in results if c == 200)
+                        rl_count = sum(1 for c in results if c == 429)
+                        expect(ok_count == 10 and rl_count == 10, f"shared sqlite budget overshoot: ok={ok_count} 429={rl_count} results={results}")
+        finally:
+            stop_up.set()
+            up_thread.join(timeout=2)
+
+
 TESTS = (
     ("cache_large", test_cache_large),
     ("cache_short", lambda b: test_cache_incomplete(b, b'Content-Length: 1000\r\n\r\n{"ok":true}')),
@@ -1615,6 +1945,8 @@ TESTS = (
     ("hot_store", test_hot_store),
     ("drain_and_recovery", test_drain_and_recovery),
     ("retention", test_retention),
+    ("sqlite_persistence_and_migration", test_sqlite_persistence_and_migration),
+    ("sqlite_concurrency_and_shared_budgets", test_sqlite_concurrency_and_shared_budgets),
     ("console_v2", test_console_v2),
     ("health_models_and_routing", test_health_models_and_routing),
     ("streaming_framing_and_rst", test_streaming_framing_and_rst),

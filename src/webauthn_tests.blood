@@ -92,7 +92,7 @@ priv fn assertion_body(handle: str, signature: str) -> str {
 }
 
 test "WebAuthn consumes failed and successful challenges and audits counter rollback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("passkey_flow", { dir =>
             let state = console_fixture()
             state.users[1].webauthn_handle = "handle"
@@ -174,7 +174,7 @@ test "user presence alone is insufficient for either ceremony" {
 }
 
 test "anonymous challenge saturation leaves registration available" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("challenge_budget", { dir =>
             let state = console_fixture()
             for i in 0..512u64 {
@@ -211,7 +211,7 @@ test "login options window frees only requests that aged out" {
 }
 
 test "registration refuses a missing UV bit and consumes the challenge" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("registration_uv", { dir =>
             let state = console_fixture()
             let challenge = web_fixture()

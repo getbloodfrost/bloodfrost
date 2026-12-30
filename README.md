@@ -25,7 +25,8 @@
 
 - **6 Providers & Translation** — Route `openai`, `anthropic`, `gemini`, `openrouter`, `azure_openai`, and `openai_compat` (vLLM, Ollama) with OpenAI ↔ Anthropic translation (`/v1/chat/completions` and `/v1/messages`), `/v1/embeddings` routing, upstream TLS 1.3, incremental SSE streaming, and automatic failover.
 - **MCP Gateway** — Expose upstream Model Context Protocol servers through one JSON-RPC endpoint (`POST /mcp`) with tool prefixing and team allowlists.
-- **Accounts, Passkeys & RBAC** — Zero-DB file-locked state (`--state DIR`) with Argon2id passwords, HttpOnly sessions, WebAuthn passkeys, team invitations, admin impersonation, and team/user isolation.
+- **Pluggable Persistence (`sqlite`, `postgres`, `file`)** — Zero-config embedded SQLite (`bloodfrost.db`, 365-day log & rollup retention by default, automatic migration from legacy JSON state), first-class PostgreSQL (`BLOODFROST_DATABASE_URL`), and legacy flat-file fallback (`--storage file`).
+- **Accounts, Passkeys & RBAC** — Argon2id passwords, HttpOnly sessions, WebAuthn passkeys, team invitations, admin impersonation, and team/user isolation.
 - **Virtual Keys, Budgets & Rate Limits** — `bfrost_` keys with instant rotation, expiration, model allowlists, live JSON + SSE token accounting, and request/token/RPM caps (`429`).
 - **Cache, Metrics & Metadata-Only Logging** — Bounded in-memory exact-match cache, unauthenticated Prometheus `/metrics`, and metadata-only request logs (`--zero-log` to enforce metadata-only policy and redact freeform log text).
 - **Embedded Admin Console** — Zero-CDN `/admin` UI for Overview, Models & Providers, Virtual Keys, Teams, Users & Invites, Analytics, Request Logs, Audit Logs, Playground, and Passkeys.
@@ -117,7 +118,7 @@ curl -sS http://127.0.0.1:8081/v1/chat/completions \
 
 Bloodfrost follows an open-core model: the single-binary gateway in this repository is free under **Apache-2.0**, with commercial self-hosted **Enterprise** and EU-sovereign managed **Cloud** editions layered cleanly on top of the same core.
 
-- **Bloodfrost OSS (`Apache-2.0`)** — Free, zero-DB single-binary gateway with 6 providers, OpenAI ↔ Anthropic translation, MCP gateway, multi-user RBAC, passkeys, virtual keys, budgets, exact-match caching, Prometheus metrics, and the embedded `/admin` console.
+- **Bloodfrost OSS (`Apache-2.0`)** — Free single-binary gateway with embedded SQLite persistence (optional PostgreSQL or flat-file fallback), 6 providers, OpenAI ↔ Anthropic translation, MCP gateway, multi-user RBAC, passkeys, virtual keys, budgets, exact-match caching, Prometheus metrics, and the embedded `/admin` console.
 - **Bloodfrost Enterprise (`Commercial, Self-Hosted`)** — Commercial plugins compiled into a single native binary for organizations needing OIDC / SAML 2.0 SSO, SCIM 2.0 provisioning & offboarding, organization hierarchies & chargeback budgets, custom RBAC policies, in-flight PII/DLP & prompt guardrails, SIEM/webhook audit exports, multi-node HA clustering, and commercial support.
 - **Bloodfrost Cloud (`Managed EU — Early Access`)** — Managed, EU-sovereign hosting on Hetzner infrastructure in Germany, built on Bloodfrost Enterprise in shared multi-tenant or isolated dedicated deployments.
 

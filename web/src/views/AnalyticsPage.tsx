@@ -13,7 +13,7 @@ import {
   metricValue,
   modelToDimension,
 } from "@/components/AnalyticsCharts";
-import { MetricStrip, ScopeBadge } from "@/components/Metrics";
+import { MetricStrip, ScopeBadge, StorageBadge } from "@/components/Metrics";
 import { KeyStatusBadge, Mono } from "@/components/ui/badge";
 import { Button, buttonClass } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, SectionHeader } from "@/components/ui/card";
@@ -31,7 +31,7 @@ import { Select } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/tabs";
 import { useAuth } from "@/lib/auth";
 import { WINDOWS, keyStatus, windowSpec } from "@/lib/metrics";
-import { useKeyUsage, useModels, useProviders, useTeams, useTimeseries } from "@/lib/queries";
+import { useKeyUsage, useModels, useProviders, useStorageInfo, useTeams, useTimeseries } from "@/lib/queries";
 import {
   cn,
   downloadCsv,
@@ -372,6 +372,7 @@ export function AnalyticsPage(): JSX.Element {
   );
   const teamsQuery = useTeams();
   const keysQuery = useKeyUsage();
+  const storageInfo = useStorageInfo(isGlobalAdmin()).data;
   const configured = useModels().data ?? [];
   const providersDocument = useProviders().data;
   const teams = teamsQuery.data ?? [];
@@ -1274,7 +1275,7 @@ export function AnalyticsPage(): JSX.Element {
           <Segmented
             label="Time window"
             value={window}
-            options={WINDOWS.map((value) => ({ value, label: value }))}
+            options={WINDOWS.map((value) => ({ value, label: value === "365d" ? "1y" : value }))}
             onChange={(value) => update({ window: value })}
           />
           <div className="max-w-full overflow-x-auto">
@@ -1304,6 +1305,7 @@ export function AnalyticsPage(): JSX.Element {
             </Button>
           ) : null}
           <span className="flex-1" />
+          <StorageBadge info={storageInfo} />
           <ScopeBadge series={series} />
           <Button onClick={exportSeries} disabled={!series}>
             <Download aria-hidden="true" />

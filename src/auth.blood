@@ -665,8 +665,8 @@ priv fn forbidden() -> str {
 }
 
 priv fn auth_status(dir: str, allow_signup: bool, headers: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     let body = "{\"passkeys_enabled\":true,\"bootstrapped\":"
     body.push(if !state.users.is_empty() { "true" } else { "false" })
     body.push(",\"signup_enabled\":")
@@ -678,12 +678,12 @@ priv fn auth_status(dir: str, allow_signup: bool, headers: str) -> str
 }
 
 priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str, updates_disabled_by_env: bool) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     if !bootstrap_token_allowed(headers, expected) {
         return json_error("403 Forbidden", "bootstrap_token_required", "a valid X-Bootstrap-Token header is required")
     }
     let request: CredentialsRequest = std.json.decode(body)?
-    let snapshot = load_state(dir)?
+    let snapshot = storage_load_state(dir)?
     if !snapshot.users.is_empty() {
         return json_error("409 Conflict", "conflict", "bootstrap already completed")
     }
@@ -693,7 +693,7 @@ priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str
     let password_hash = hash_password(request.password, salt)
     if !valid_password_hash(password_hash) { return invalid_password_hash() }
     let token = random_hex(24)?
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if !state.users.is_empty() {
             json_error("409 Conflict", "conflict", "bootstrap already completed")
         } else {
@@ -727,18 +727,18 @@ priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str
 }
 
 priv fn login(dir: str, body: str, secure: bool) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: CredentialsRequest = std.json.decode(body)?
     let key = login_throttle_key(request.email)
     let now = now_epoch_secs()
-    let snapshot = load_state(dir)?
+    let snapshot = storage_load_state(dir)?
     let recent_failures = active_login_failure_count(snapshot, key, now)
     if recent_failures > LOGIN_FAILURE_LIMIT {
         // Already locked out and audited; refuse without taking the write lock or hashing.
         return json_error("429 Too Many Requests", "rate_limited", "too many failed login attempts")
     }
     if recent_failures == LOGIN_FAILURE_LIMIT || active_login_table_saturated(snapshot, key, now) {
-        return transact(dir, { mut state =>
+        return storage_transact(dir, { mut state =>
             prune_login_failures(mut state, now)
             let failures = login_failure_count(state, key)
             if failures >= LOGIN_FAILURE_LIMIT {
@@ -768,7 +768,7 @@ priv fn login(dir: str, body: str, secure: bool) -> str
     let token = random_hex(24)?
     let commit_now = now_epoch_secs()
     let expires_at = sat_add_u64(commit_now, 86400u64)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         prune_login_failures(mut state, commit_now)
         let failures = login_failure_count(state, key)
         if failures >= LOGIN_FAILURE_LIMIT {
@@ -805,11 +805,11 @@ priv fn login(dir: str, body: str, secure: bool) -> str
 }
 
 priv fn change_password(dir: str, header_block: str, body: str) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: PasswordRequest = std.json.decode(body)?
     if !validate_password(request.new_password) { return invalid_password() }
     let token = session_credential(header_block)
-    let snapshot = load_state(dir)?
+    let snapshot = storage_load_state(dir)?
     let .Some(snap_actor) = principal(snapshot, token) else { return unauthorized() }
     let snap_user: Option<User> = .None
     for i in 0..snapshot.users.len() {
@@ -821,7 +821,7 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
     let salt = random_hex(16)?
     let new_hash = hash_password(request.new_password, salt)
     if !valid_password_hash(new_hash) { return invalid_password_hash() }
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             let user_at: Option<u64> = .None
             for i in 0..state.users.len() {
@@ -852,10 +852,10 @@ priv fn change_password(dir: str, header_block: str, body: str) -> str
 }
 
 priv fn logout(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let token = session_credential(header_block)
     let backup = session_cookie_value(header_block, "bf_admin_session") ?? ""
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         let now_secs = now_epoch_secs()
         prune_expired_sessions(mut state, now_secs)
         let active = principal(state, token).is_some()
@@ -887,8 +887,8 @@ priv fn logout(dir: str, header_block: str) -> str
 }
 
 priv fn me(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     let token = session_credential(header_block)
     if principal(state, token) is .Some(user) {
         json_response("200 OK", identity_json(state, user, token))
@@ -898,13 +898,13 @@ priv fn me(dir: str, header_block: str) -> str
 }
 
 priv fn create_user(dir: str, header_block: str, body: str) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: UserRequest = std.json.decode(body)?
     if !validate_email_length(request.email) { return invalid_email_response() }
     if !validate_password(request.password) { return invalid_password() }
     if !valid_role(request.role) { return json_error("400 Bad Request", "invalid_role", "role must be admin or member") }
     let token = session_credential(header_block)
-    let snapshot = load_state(dir)?
+    let snapshot = storage_load_state(dir)?
     let .Some(snapshot_actor) = principal(snapshot, token) else { return unauthorized() }
     if !is_admin(snapshot_actor.role) { return forbidden() }
     if email_taken(snapshot, request.email) {
@@ -913,7 +913,7 @@ priv fn create_user(dir: str, header_block: str, body: str) -> str
     let salt = random_hex(16)?
     let password_hash = hash_password(request.password, salt)
     if !valid_password_hash(password_hash) { return invalid_password_hash() }
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
@@ -951,8 +951,8 @@ priv fn create_user(dir: str, header_block: str, body: str) -> str
 }
 
 priv fn system_info(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         if !is_admin(actor.role) { return forbidden() }
@@ -963,8 +963,8 @@ priv fn system_info(dir: str, header_block: str) -> str
 }
 
 priv fn list_users(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         if !is_admin(actor.role) { return forbidden() }
@@ -989,10 +989,10 @@ priv fn last_enabled_admin(state: GatewayState, at: u64) -> bool {
 }
 
 priv fn set_user_status(dir: str, header_block: str, body: str, user_id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: UserStatusRequest = std.json.decode(body)?
     let token = session_credential(header_block)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
@@ -1037,10 +1037,10 @@ priv fn invalid_team_name() -> str {
 }
 
 priv fn create_team(dir: str, header_block: str, body: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: TeamRequest = std.json.decode(body)?
     let token = session_credential(header_block)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
@@ -1078,10 +1078,10 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
 }
 
 priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: TeamUpdateRequest = std.json.decode(body)?
     let token = session_credential(header_block)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
@@ -1119,8 +1119,8 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
 }
 
 priv fn list_teams(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         let admin = is_admin(actor.role)
@@ -1149,10 +1149,10 @@ priv fn decimal(id: u64) -> str {
 }
 
 priv fn add_member(dir: str, header_block: str, body: str, team_id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: MemberRequest = std.json.decode(body)?
     let token = session_credential(header_block)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
@@ -1204,9 +1204,9 @@ priv fn add_member(dir: str, header_block: str, body: str, team_id: u64) -> str
 }
 
 priv fn remove_member(dir: str, header_block: str, team_id: u64, user_id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let token = session_credential(header_block)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
@@ -1247,12 +1247,12 @@ priv fn remove_member(dir: str, header_block: str, team_id: u64, user_id: u64) -
 }
 
 priv fn create_key(dir: str, header_block: str, body: str) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: VirtualKeyRequest = std.json.decode(body)?
     let token = session_credential(header_block)
     let secret = "bfrost_"
     secret.push(random_hex(24)?)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if team_index(state, request.team_id) is .Some(team_at) {
                 let role = team_member_role(state.teams[team_at], actor.id)
@@ -1346,10 +1346,10 @@ priv fn apply_patch_key(mut state: GatewayState, actor: User, id: u64, patch: Ke
 }
 
 priv fn patch_key(dir: str, header: str, body: str, id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let patch: KeyPatch = std.json.decode(body)?
     let token = session_credential(header)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             apply_patch_key(mut state, actor, id, patch, token)
         } else {
@@ -1359,11 +1359,11 @@ priv fn patch_key(dir: str, header: str, body: str, id: u64) -> str
 }
 
 priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let token = session_credential(header_block)
     let secret = "bfrost_"
     secret.push(random_hex(24)?)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if key_index(state, key_id) is .Some(key_at) {
                 if !can_access_key(actor, state, state.keys[key_at]) {
@@ -1404,13 +1404,13 @@ priv fn rotate_key(dir: str, header_block: str, key_id: u64) -> str
 }
 
 priv fn list_keys(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    key_list(load_state(dir)?, header_block, false)
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    key_list(storage_load_state(dir)?, header_block, false)
 }
 
 priv fn list_usage(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    key_list(load_state(dir)?, header_block, true)
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    key_list(storage_load_state(dir)?, header_block, true)
 }
 
 priv fn key_list(state: GatewayState, header_block: str, usage: bool) -> str needs { std.sys.Clock } {
@@ -1484,9 +1484,9 @@ priv fn record_request_with_policy(dir: str, key_id: u64, team_id: u64, model: s
 }
 
 priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let token = session_credential(header_block)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if key_index(state, key_id) is .Some(key_at) {
                 if !can_access_key(actor, state, state.keys[key_at]) {
@@ -1514,7 +1514,7 @@ priv fn revoke_key(dir: str, header_block: str, key_id: u64) -> str
 }
 
 priv fn create_invitation(dir: str, header_block: str, body: str) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: InvitationCreateRequest = std.json.decode(body)?
     let token = session_credential(header_block)
     let raw_token = "bfinv_"
@@ -1527,7 +1527,7 @@ priv fn create_invitation(dir: str, header_block: str, body: str) -> str
     } else {
         request.expires_in_hours
     }
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
@@ -1574,8 +1574,8 @@ priv fn create_invitation(dir: str, header_block: str, body: str) -> str
 }
 
 priv fn list_invitations(dir: str, header_block: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     let token = session_credential(header_block)
     if principal(state, token) is .Some(actor) {
         if !is_admin(actor.role) { return forbidden() }
@@ -1593,9 +1593,9 @@ priv fn list_invitations(dir: str, header_block: str) -> str
 }
 
 priv fn revoke_invitation(dir: str, header_block: str, invitation_id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let token = session_credential(header_block)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if principal(state, token) is .Some(actor) {
             if !is_admin(actor.role) {
                 forbidden()
@@ -1630,13 +1630,13 @@ priv fn revoke_invitation(dir: str, header_block: str, invitation_id: u64) -> st
 }
 
 priv fn get_invitation(dir: str, path: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let (_, query) = split_path_query(path)
     let token = query_param(query, "token") ?? ""
     if token.is_empty() {
         return json_error("400 Bad Request", "invalid_token", "invitation token is required")
     }
-    let state = load_state(dir)?
+    let state = storage_load_state(dir)?
     if find_invitation(state, token) is .Some(at) {
         let invitation = state.invitations[at].clone()
         let now_secs = now_epoch_secs()
@@ -1655,12 +1655,12 @@ priv fn get_invitation(dir: str, path: str) -> str
 }
 
 priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: AcceptInviteRequest = std.json.decode(body)?
     if request.token.is_empty() || !validate_password(request.password) {
         return json_error("400 Bad Request", "invalid_invitation", "token and a password of 8 to 128 characters are required")
     }
-    let snapshot = load_state(dir)?
+    let snapshot = storage_load_state(dir)?
     let .Some(snapshot_at) = find_invitation(snapshot, request.token) else {
         return json_error("404 Not Found", "invite_not_found", "invitation not found")
     }
@@ -1682,7 +1682,7 @@ priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
     let password_hash = hash_password(request.password, salt)
     if !valid_password_hash(password_hash) { return invalid_password_hash() }
     let session_token = random_hex(24)?
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if find_invitation(state, request.token.clone()) is .Some(at) {
             let invitation = state.invitations[at].clone()
             let now_secs = now_epoch_secs()
@@ -1732,7 +1732,7 @@ priv fn signup(
     default_signup_team_ids: Vec<u64>,
     default_signup_team: str,
 ) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     if !allow_signup {
         return json_error("403 Forbidden", "signup_disabled", "self-serve signup is disabled")
     }
@@ -1741,7 +1741,7 @@ priv fn signup(
     if email.is_empty() || !email.contains("@") || email.len() > MAX_EMAIL_BYTES || !validate_password(request.password) {
         return json_error("400 Bad Request", "invalid_signup", "valid email and a password of 8 to 128 characters are required")
     }
-    let snapshot = load_state(dir)?
+    let snapshot = storage_load_state(dir)?
     if snapshot.users.is_empty() {
         return json_error("409 Conflict", "not_bootstrapped", "bootstrap an administrator first")
     }
@@ -1752,7 +1752,7 @@ priv fn signup(
     let password_hash = hash_password(request.password, salt)
     if !valid_password_hash(password_hash) { return invalid_password_hash() }
     let session_token = random_hex(24)?
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         if state.users.is_empty() {
             json_error("409 Conflict", "not_bootstrapped", "bootstrap an administrator first")
         } else {
@@ -1841,7 +1841,7 @@ pub struct ManagementRequest {
 }
 
 pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let ManagementRequest {
         max_logs,
         request_line,
@@ -1858,7 +1858,7 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
     let secure = secure_request(header_block)
     let (path, query) = split_path_query(raw_path)
     let response: Option<str> = try {
-        if restricted_during_impersonation(method, path) && impersonation(load_state(dir)?, session_credential(header_block)).is_some() {
+        if restricted_during_impersonation(method, path) && impersonation(storage_load_state(dir)?, session_credential(header_block)).is_some() {
             .Some(json_error("403 Forbidden", "forbidden_during_impersonation", "Exit impersonation before changing account security."))
         } else if method == "POST" && path == "/api/auth/impersonate" {
             .Some(start_impersonation(dir, header_block, body)?)
@@ -1978,13 +1978,13 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
 }
 
 pub fn management_authorized(dir: str, header_block: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
     management_actor(dir, header_block).is_some()
 }
 
 priv fn management_actor(dir: str, header: str) -> Option<User>
-    needs { std.sys.Fs, std.sys.Clock } {
-    let state = load_state(dir) ?? return .None
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
+    let state = storage_load_state(dir) ?? return .None
     principal(state, session_credential(header))
 }
 
@@ -2230,7 +2230,7 @@ priv fn gateway_access_details(dir: str, header_block: str, model: str) -> (u64,
 test "zero-log mode persists metadata only and redacts freeform log text" {
     assert sanitize_zero_log_text("secret-prompt", true) == "redacted"
     assert sanitize_zero_log_text("admin", false) == "admin"
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_zero_log", { dir =>
             let ok = record_request_with_policy(
                 dir,
@@ -2254,7 +2254,7 @@ test "zero-log mode persists metadata only and redacts freeform log text" {
 }
 
 test "issued and rotated virtual keys use bfrost prefix" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_key_prefix", { dir =>
             let header = "Authorization: Bearer admin-token\r\n"
             let state = GatewayState {
@@ -2321,7 +2321,7 @@ test "issued and rotated virtual keys use bfrost prefix" {
 }
 
 test "shared team isolates member keys usage and logs while team admin sees all" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_team_isolation", { dir =>
             let legacy_key = make_virtual_key(50, 10, "legacy-service", "bfrost_legacy000")
             let state = GatewayState {
@@ -2412,7 +2412,7 @@ test "shared team isolates member keys usage and logs while team admin sees all"
 }
 
 test "team model updates member removal and auth status work end to end" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_team_lifecycle", { dir =>
             // Before bootstrap: status reports bootstrapped:false
             let pre_status = management_response(dir, ManagementRequest {
@@ -2542,7 +2542,7 @@ test "team model updates member removal and auth status work end to end" {
 }
 
 test "invitation lifecycle hides secrets accepts users and isolates keys" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_invitation_lifecycle", { dir =>
             let state = GatewayState {
                 users: [User {
@@ -2623,7 +2623,7 @@ test "invitation lifecycle hides secrets accepts users and isolates keys" {
 }
 
 test "invitation validation revocation expiration and admin authorization" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_invitation_guards", { dir =>
             let state = GatewayState {
                 users: [
@@ -2706,7 +2706,7 @@ test "invitation validation revocation expiration and admin authorization" {
 }
 
 test "auth status and optional self serve signup join configured teams" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_signup", { dir =>
             save_state(dir, empty_state())?
             let initial_status = management_response(dir, ManagementRequest {
@@ -2827,7 +2827,7 @@ test "zero expiry invitations are expired" {
 }
 
 test "login throttles normalized account failures and records an audit event" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_login_throttle", { dir =>
             let user = make_user(1, NewUser {
                 email: "user@example.test", password: "correct-password", role: "member",
@@ -2905,7 +2905,7 @@ test "addresses that differ only in case keep their own accounts" {
 }
 
 test "teams with legacy names stay editable" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_legacy_teams", { dir =>
             save_state(dir, GatewayState {
                 users: [User { id: 1, email: "admin@example.test", password_salt: "salt", password_hash: "hash", role: "admin" }],
@@ -2937,7 +2937,7 @@ test "admission estimates follow the requested output" {
 }
 
 test "a configured bootstrap token guards the management route" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_bootstrap_token", { dir =>
             let body = "{\"email\":\"admin@example.test\",\"password\":\"admin-password\"}"
             for (header, status) in [("", "403"), ("X-Bootstrap-Token: wrong\r\n", "403"), ("X-Bootstrap-Token: secret\r\n", "201")] {
@@ -2955,7 +2955,7 @@ test "a configured bootstrap token guards the management route" {
 }
 
 test "team names are trimmed unique and never numeric" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_team_names", { dir =>
             let state = GatewayState {
                 users: [User { id: 1, email: "admin@example.test", password_salt: "salt", password_hash: "hash", role: "admin" }],
@@ -2980,7 +2980,7 @@ test "team names are trimmed unique and never numeric" {
 }
 
 test "disabling a user revokes direct and impersonated sessions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_disable_sessions", { dir =>
             let future = now_epoch_secs() + 3600
             let state = GatewayState {
@@ -3021,7 +3021,7 @@ test "bootstrap token comparison rejects missing and duplicate headers" {
 }
 
 test "bootstrap rejects short and overlong passwords" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_password_policy", { dir =>
             assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"short\"}", false, "", "", false)?.starts_with("HTTP/1.1 400 Bad Request")
             let long_password = ""
@@ -3035,7 +3035,7 @@ test "bootstrap rejects short and overlong passwords" {
 }
 
 test "all password routes reject short and overlong passwords" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("mini_proxy_password_routes", { dir =>
             let future = now_epoch_secs() + 3600
             let admin = make_user(1, NewUser {

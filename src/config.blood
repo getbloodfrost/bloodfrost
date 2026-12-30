@@ -9,6 +9,19 @@ pub struct GatewayConfig {
     pub config_path: str,
     pub listen_override: bool,
     pub state_override: bool,
+    pub storage_driver: str = "",
+    pub storage_driver_override: bool = false,
+    pub storage_path: str = "",
+    pub storage_path_override: bool = false,
+    pub storage_dsn_env: str = "",
+    pub storage_dsn_env_override: bool = false,
+    pub storage_dsn: str = "",
+    pub log_retention_days: u64 = DEFAULT_LOG_RETENTION_DAYS,
+    pub log_retention_override: bool = false,
+    pub rollup_retention_days: u64 = DEFAULT_ROLLUP_RETENTION_DAYS,
+    pub rollup_retention_override: bool = false,
+    pub storage_pool_max_size: u64 = DEFAULT_SQL_POOL_MAX_SIZE,
+    pub storage_sqlite_readers: u64 = DEFAULT_SQLITE_READERS,
     pub zero_log: bool = false,
     pub allow_signup: bool = false,
     pub metrics_labeled: bool = false,
@@ -52,8 +65,13 @@ Options:
   --listen ADDR              Listen address (default 127.0.0.1:0)
   --upstream ADDR            Upstream host:port
   --models SPEC              Comma-separated aliases, e.g. public=org/model
-  --state DIR                Persistent state directory
-  --max-logs COUNT           Retain this many recent requests (default 5000)
+  --state DIR                Persistent state directory (defaults to SQLite)
+  --storage DRIVER           Persistence adapter: sqlite (default), postgres, or file
+  --storage-path FILE        SQLite database path (default <state>/bloodfrost.db)
+  --storage-dsn-env VAR      Env var holding PostgreSQL URL (default BLOODFROST_DATABASE_URL)
+  --log-retention-days DAYS  Retain raw request logs for DAYS in SQL storage (default 365; 0=unlimited)
+  --rollup-retention-days N  Retain hourly rollups for N days in SQL storage (default 365; 0=unlimited)
+  --max-logs COUNT           Retain this many recent requests in file mode (default 5000)
   --allow-signup             Enable self-serve sign-up
   --metrics-labeled          Expose per-team/model/provider labels on unauthenticated /metrics
   --check-updates            Opt in to daily release update checks (off by default)
@@ -61,14 +79,19 @@ Options:
   --validate-config FILE     Validate JSON configuration without starting the server
 
 Environment:
+  BLOODFROST_STORAGE_DRIVER   Default persistence adapter (sqlite, postgres, file)
+  BLOODFROST_STORAGE_PATH     Default SQLite database path
+  BLOODFROST_DATABASE_URL     PostgreSQL connection URL when storage driver is postgres
   BLOODFROST_BOOTSTRAP_TOKEN  Require this value in X-Bootstrap-Token for first-run setup
   BLOODFROST_CHECK_UPDATES    Set to 1 to opt in to release update checks (off by default)
   DO_NOT_TRACK                Set to 1 to disable all release update checks globally
 
 Config JSON:
-  listen, state_dir, upstreams, routes, cache_max_entries,
+  listen, state_dir, storage, upstreams, routes, cache_max_entries,
   cache_ttl_secs, cache_default_enabled, mcp_servers, allow_signup,
   default_signup_team_ids, default_signup_team
+
+  storage: {"driver":"sqlite|postgres|file","path":"","dsn_env":"BLOODFROST_DATABASE_URL","log_retention_days":365,"rollup_retention_days":365,"pool_max_size":16,"sqlite_readers":4}
 
   upstreams: [{"name":"name","addr":"host:port"}]
   routes: [{"model":"public","targets":[{"upstream":"name","model":"org/model"}]}]
@@ -111,6 +134,16 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
     let config_path = ""
     let listen_override = false
     let state_override = false
+    let storage_driver = ""
+    let storage_driver_override = false
+    let storage_path = ""
+    let storage_path_override = false
+    let storage_dsn_env = ""
+    let storage_dsn_env_override = false
+    let log_retention_days = DEFAULT_LOG_RETENTION_DAYS
+    let log_retention_override = false
+    let rollup_retention_days = DEFAULT_ROLLUP_RETENTION_DAYS
+    let rollup_retention_override = false
     let zero_log = false
     let allow_signup = false
     let metrics_labeled = false
@@ -128,7 +161,8 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             metrics_labeled = true
         } else if arg == "--check-updates" {
             check_updates = true
-        } else if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--max-logs" || arg == "--state" || arg == "--config" {
+        } else if arg == "--listen" || arg == "--upstream" || arg == "--models" || arg == "--max-logs" || arg == "--state" || arg == "--config"
+            || arg == "--storage" || arg == "--storage-path" || arg == "--storage-dsn-env" || arg == "--log-retention-days" || arg == "--rollup-retention-days" {
             i += 1
             if i >= args.len() { return .None }
             let value = args[i].clone()
@@ -146,6 +180,27 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             } else if arg == "--state" {
                 state_dir = value
                 state_override = true
+            } else if arg == "--storage" {
+                let norm = normalize_storage_driver(value)
+                if norm.is_empty() || norm == "invalid" { return .None }
+                storage_driver = norm
+                storage_driver_override = true
+            } else if arg == "--storage-path" {
+                storage_path = value
+                storage_path_override = true
+            } else if arg == "--storage-dsn-env" {
+                storage_dsn_env = value
+                storage_dsn_env_override = true
+            } else if arg == "--log-retention-days" {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(days) = parsed else { return .None }
+                log_retention_days = days
+                log_retention_override = true
+            } else if arg == "--rollup-retention-days" {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(days) = parsed else { return .None }
+                rollup_retention_days = days
+                rollup_retention_override = true
             } else {
                 config_path = value
             }
@@ -175,6 +230,16 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             config_path: config_path,
             listen_override: listen_override,
             state_override: state_override,
+            storage_driver: storage_driver,
+            storage_driver_override: storage_driver_override,
+            storage_path: storage_path,
+            storage_path_override: storage_path_override,
+            storage_dsn_env: storage_dsn_env,
+            storage_dsn_env_override: storage_dsn_env_override,
+            log_retention_days: log_retention_days,
+            log_retention_override: log_retention_override,
+            rollup_retention_days: rollup_retention_days,
+            rollup_retention_override: rollup_retention_override,
             zero_log: zero_log,
             allow_signup: allow_signup,
             metrics_labeled: metrics_labeled,
@@ -212,6 +277,16 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         config_path: "",
         listen_override: listen_override,
         state_override: state_override,
+        storage_driver: storage_driver,
+        storage_driver_override: storage_driver_override,
+        storage_path: storage_path,
+        storage_path_override: storage_path_override,
+        storage_dsn_env: storage_dsn_env,
+        storage_dsn_env_override: storage_dsn_env_override,
+        log_retention_days: log_retention_days,
+        log_retention_override: log_retention_override,
+        rollup_retention_days: rollup_retention_days,
+        rollup_retention_override: rollup_retention_override,
         zero_log: zero_log,
         allow_signup: allow_signup,
         metrics_labeled: metrics_labeled,
@@ -276,6 +351,10 @@ pub fn validate_file_config(file: FileGatewayConfig) -> bool {
             if file.mcp_servers[j].name.trim() == name { return false }
             if mcp_effective_prefix(file.mcp_servers[j]) == prefix { return false }
         }
+    }
+    if normalize_storage_driver(file.storage.driver) == "invalid" { return false }
+    if !file.storage.dsn_env.is_empty() && (file.storage.dsn_env.contains(" ") || file.storage.dsn_env.contains("\n")) {
+        return false
     }
     true
 }
@@ -414,8 +493,108 @@ pub fn run_cli_action(action: CliAction) -> u8
     }
 }
 
+priv fn resolve_storage_settings(mut resolved: GatewayConfig) -> bool
+    needs { std.sys.Env, std.sys.Stdio } {
+    let sc = resolved.file_config.storage
+    let env_driver = match std.sys.Env.var("BLOODFROST_STORAGE_DRIVER") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    let raw_driver = if resolved.storage_driver_override {
+        resolved.storage_driver.clone()
+    } else if !env_driver.is_empty() {
+        env_driver
+    } else {
+        sc.driver.clone()
+    }
+    let driver = normalize_storage_driver(raw_driver)
+    if driver == "invalid" {
+        std.sys.Stdio.eprintln("bloodfrost: invalid storage driver '$raw_driver' (expected sqlite, postgres, or file)")
+        return false
+    }
+
+    let env_path = match std.sys.Env.var("BLOODFROST_STORAGE_PATH") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    let path = if resolved.storage_path_override {
+        resolved.storage_path.clone()
+    } else if !env_path.is_empty() {
+        env_path
+    } else {
+        sc.path.trim().clone()
+    }
+
+    let dsn_env = if resolved.storage_dsn_env_override {
+        resolved.storage_dsn_env.clone()
+    } else if !sc.dsn_env.trim().is_empty() {
+        sc.dsn_env.trim().clone()
+    } else {
+        ""
+    }
+
+    if driver.is_empty() {
+        if !dsn_env.is_empty() {
+            driver = "postgres"
+        } else if !resolved.state_dir.is_empty() || !path.is_empty() {
+            driver = "sqlite"
+        }
+    }
+
+    if !resolved.log_retention_override {
+        resolved.log_retention_days = sc.log_retention_days
+    }
+    if !resolved.rollup_retention_override {
+        resolved.rollup_retention_days = sc.rollup_retention_days
+    }
+    let pool_max = if sc.pool_max_size == 0 { DEFAULT_SQL_POOL_MAX_SIZE } else if sc.pool_max_size > 128 { 128u64 } else { sc.pool_max_size }
+    let readers = if sc.sqlite_readers > 32 { 32u64 } else { sc.sqlite_readers }
+    resolved.storage_pool_max_size = pool_max
+    resolved.storage_sqlite_readers = readers
+    resolved.storage_driver = driver.clone()
+
+    if driver == "sqlite" {
+        if path.is_empty() {
+            if resolved.state_dir.is_empty() {
+                std.sys.Stdio.eprintln("bloodfrost: sqlite storage requires --state <dir> or --storage-path <file>")
+                return false
+            }
+            path = std.path.join(resolved.state_dir, "bloodfrost.db")
+        }
+        resolved.storage_path = path
+        return true
+    }
+    if driver == "postgres" {
+        let effective_env = if dsn_env.is_empty() { "BLOODFROST_DATABASE_URL" } else { dsn_env }
+        resolved.storage_dsn_env = effective_env.clone()
+        let .Some(raw_dsn) = std.sys.Env.var(effective_env) else {
+            std.sys.Stdio.eprintln("bloodfrost: postgres storage requires environment variable '$effective_env' to be set")
+            return false
+        }
+        let dsn = raw_dsn.trim().clone()
+        if dsn.is_empty() {
+            std.sys.Stdio.eprintln("bloodfrost: postgres connection URL in '$effective_env' is empty")
+            return false
+        }
+        if (try pg.Config.from_url(dsn)) is .Err(_) {
+            std.sys.Stdio.eprintln("bloodfrost: invalid PostgreSQL connection URL in '$effective_env'")
+            return false
+        }
+        resolved.storage_dsn = dsn
+        return true
+    }
+    if driver == "file" {
+        if resolved.state_dir.is_empty() {
+            std.sys.Stdio.eprintln("bloodfrost: file storage requires --state <dir>")
+            return false
+        }
+        return true
+    }
+    true
+}
+
 pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
-    needs { std.sys.Fs, std.sys.Env } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let .Some(bootstrap_token) = bootstrap_token_from_env() else { return .None }
     let dnt = update_checks_disabled_by_env()
     let env_updates = update_checks_env_enabled()
@@ -432,6 +611,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
         resolved.check_updates = !dnt && (resolved.check_updates || env_updates)
         resolved.update_check_url = update_url
         resolved.runtime_kind = runtime_kind
+        if !resolve_storage_settings(mut resolved) { return .None }
         return .Some(resolved)
     }
     let resolved = cfg.clone()
@@ -466,6 +646,7 @@ pub fn resolve_gateway_config(cfg: GatewayConfig) -> Option<GatewayConfig>
     resolved.check_updates = !dnt && (resolved.check_updates || env_updates)
     resolved.update_check_url = update_url
     resolved.runtime_kind = runtime_kind
+    if !resolve_storage_settings(mut resolved) { return .None }
     .Some(resolved)
 }
 
@@ -606,7 +787,8 @@ test "parse legacy and flag CLI forms" {
 }
 
 test "resolve_gateway_config merges zero_log from config and CLI flag" {
-    provide { std.sys.MemFs, std.sys.SystemEnv } {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
         let text = r#"{"zero_log":true,"upstreams":[{"name":"oa","provider":"openai"}],"routes":[{"model":"gpt","targets":[{"upstream":"oa","model":"gpt-4o"}]}]}"#
         std.sys.Fs.write("/zl.json", std.bytes.of_str(text))?
         let .Some(parsed) = parse_cli(["--config", "/zl.json"]) else {
@@ -632,6 +814,7 @@ test "resolve_gateway_config merges zero_log from config and CLI flag" {
         }
         assert resolved2.zero_log
         assert resolved2.file_config.zero_log
+        }
     }
 }
 
@@ -737,7 +920,8 @@ test "signup configuration defaults loads JSON and merges CLI flag" {
     assert !defaults.allow_signup
     assert !defaults.file_config.allow_signup
 
-    provide { std.sys.MemFs, std.sys.SystemEnv } {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
         let text = r#"{"allow_signup":true,"default_signup_team_ids":[4,5],"default_signup_team":"friends","upstreams":[{"name":"oa","provider":"openai"}],"routes":[{"model":"gpt","targets":[{"upstream":"oa","model":"gpt-4o"}]}]}"#
         std.sys.Fs.write("/signup.json", std.bytes.of_str(text))?
         let .Some(parsed) = parse_cli(["--config", "/signup.json"]) else { assert false; return }
@@ -752,6 +936,7 @@ test "signup configuration defaults loads JSON and merges CLI flag" {
         let .Some(enabled) = resolve_gateway_config(disabled) else { assert false; return }
         assert enabled.allow_signup
         assert enabled.file_config.allow_signup
+        }
     }
 }
 

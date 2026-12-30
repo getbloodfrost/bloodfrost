@@ -462,9 +462,9 @@ priv struct RoleRequest {
 }
 
 priv fn set_user_role(dir: str, headers: str, body: str, id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let request: RoleRequest = std.json.decode(body)?
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
         if !is_admin(actor.role) { return forbidden() }
         if !valid_role(request.role) { return json_error("400 Bad Request", "invalid_role", "role must be admin or member") }
@@ -484,8 +484,8 @@ priv fn set_user_role(dir: str, headers: str, body: str, id: u64) -> str
 }
 
 priv fn delete_team(dir: str, headers: str, id: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    transact(dir, { mut state =>
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    storage_transact(dir, { mut state =>
         let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
         if !is_admin(actor.role) { return forbidden() }
         let .Some(at) = team_index(state, id) else { return json_error("404 Not Found", "not_found", "team not found") }

@@ -414,8 +414,8 @@ priv fn update_status_response(settings: UpdateSettings, rt: UpdateRuntimeConfig
 }
 
 priv fn system_updates_get(dir: str, header_block: str, rt: UpdateRuntimeConfig) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     let token = session_credential(header_block)
     let .Some(actor) = principal(state, token) else { return unauthorized() }
     if !is_admin(actor.role) { return forbidden() }
@@ -424,10 +424,10 @@ priv fn system_updates_get(dir: str, header_block: str, rt: UpdateRuntimeConfig)
 }
 
 priv fn system_updates_patch(dir: str, header_block: str, body: str, rt: UpdateRuntimeConfig) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let patch: UpdateSettingsPatch = std.json.decode(body)?
     let token = session_credential(header_block)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         let .Some(actor) = principal(state, token) else { return unauthorized() }
         if !is_admin(actor.role) { return forbidden() }
         if patch.enabled && rt.disabled_by_env {
@@ -471,14 +471,14 @@ priv fn apply_update_outcome(mut settings: UpdateSettings, outcome: Result<Lates
 }
 
 priv fn system_updates_check(dir: str, header_block: str, body: str, rt: UpdateRuntimeConfig) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    needs { Storage, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let check_req = if body.trim().is_empty() {
         UpdateCheckRequest {}
     } else {
         std.json.decode(body)?
     }
-    let state = load_state(dir)?
+    let state = storage_load_state(dir)?
     let token = session_credential(header_block)
     let .Some(actor) = principal(state, token) else { return unauthorized() }
     if !is_admin(actor.role) { return forbidden() }
@@ -499,7 +499,7 @@ priv fn system_updates_check(dir: str, header_block: str, body: str, rt: UpdateR
         .Err(msg) => "error: $msg",
     }
     let impersonated_by = impersonated_by_for_session(state, token)
-    transact(dir, { mut st =>
+    storage_transact(dir, { mut st =>
         apply_update_outcome(mut st.update_settings, outcome.clone(), checked_at)
         if !check_req.auto {
             add_audit(mut st, AuditDetails {
@@ -516,9 +516,9 @@ priv fn system_updates_check(dir: str, header_block: str, body: str, rt: UpdateR
 }
 
 priv fn run_scheduled_update_check_if_due(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, rt: UpdateRuntimeConfig)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    needs { Storage, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if rt.disabled_by_env { return }
-    let state = load_state(dir) ?? return
+    let state = storage_load_state(dir) ?? return
     if !(state.update_settings.enabled || rt.cli_enabled) { return }
     let now = now_epoch_secs()
     if state.update_settings.last_checked_at > 0 && now < state.update_settings.last_checked_at + UPDATE_CHECK_INTERVAL_SECS {
@@ -531,7 +531,7 @@ priv fn run_scheduled_update_check_if_due(dir: str, store: view std.sync.Shared<
     let checked_at = now_epoch_secs()
     flush_usage(dir, store) ?? return
     let saved = try {
-        let _ = transact(dir, { mut st =>
+        let _ = storage_transact(dir, { mut st =>
             if !(st.update_settings.enabled || rt.cli_enabled) { return "" }
             apply_update_outcome(mut st.update_settings, outcome.clone(), checked_at)
             ""
@@ -543,12 +543,16 @@ priv fn run_scheduled_update_check_if_due(dir: str, store: view std.sync.Shared<
         std.json.Bad { .. } => false,
     }
     if saved {
-        std.sync.Shared.with_mutex(store, { mut hot => refresh_store(dir, mut hot) ?? () })
+        if Storage.is_sql() {
+            refresh_store_sql(store) ?? ()
+        } else {
+            std.sync.Shared.with_mutex(store, { mut hot => refresh_store(dir, mut hot) ?? () })
+        }
     }
 }
 
 priv fn update_check_loop(cfg: GatewayConfig, store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    needs { Storage, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     defer std.sync.Shared.with_mutex(store, { mut hot => hot.workers -= 1 })
     let rt = update_runtime_from_gateway(cfg)
     if rt.disabled_by_env { return }
@@ -683,7 +687,7 @@ test "fetch_latest_release sends minimal user-agent and parses mock server" {
 }
 
 test "system updates endpoints enforce admin RBAC and default off" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, FileStorage, tls.awslc.Sys, tls.awslc.Live } {
         std.test.with_temp_dir("system_updates", { dir =>
             let future = now_epoch_secs() + 3600
             let state = GatewayState {

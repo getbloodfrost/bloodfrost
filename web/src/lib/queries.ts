@@ -24,6 +24,7 @@ import type {
   ProvidersDocument,
   PublicInviteInfo,
   RequestLog,
+  StorageInfo,
   SystemInfo,
   Team,
   TeamMember,
@@ -48,6 +49,7 @@ export const queryKeys = {
   providers: ["providers"] as const,
   health: ["health"] as const,
   systemInfo: ["system", "info"] as const,
+  storage: ["system", "storage"] as const,
   updates: ["system", "updates"] as const,
 };
 
@@ -277,6 +279,16 @@ export function useSystemInfo(enabled = true) {
     queryFn: ({ signal }) => api<SystemInfo>("/api/system/info", { signal }),
     enabled,
     staleTime: 60_000,
+    retry: false,
+  });
+}
+
+export function useStorageInfo(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.storage,
+    queryFn: ({ signal }) => api<StorageInfo>("/api/system/storage", { signal }),
+    enabled,
+    staleTime: 30_000,
     retry: false,
   });
 }

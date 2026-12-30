@@ -237,8 +237,70 @@ priv fn serve(cfg: GatewayConfig)
 // Docker escalates to SIGKILL after ten seconds by default.
 priv const DRAIN_MS: u64 = 8000
 
+priv fn prepare_file_server(dir: str, max_logs: u64, lease: std.os.Fd) -> (bool, HotStore, History)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StorageError } {
+    let shared = claim_directory(dir, lease) catch { e => fail StorageError.Io(e) }
+    let (initial, records) = prepare_journal(dir, max_logs) catch {
+        std.sys.IoError { .. } => fail StorageError.Decode("failed to prepare journal"),
+        std.Malformed { .. } => fail StorageError.Decode("malformed state"),
+        std.json.Bad { .. } => fail StorageError.Decode("invalid state json"),
+    }
+    initial.shared_files = shared
+    (shared, initial, records)
+}
+
 priv fn serve_stateful(cfg: GatewayConfig)
-    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
+    let lease = private_open(std.path.join(cfg.state_dir, "server.lock"), .ReadWriteCreateNoFollow)?
+    let (shared, initial, records) = prepare_file_server(cfg.state_dir, cfg.max_logs, lease) catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodfrost: startup failed: ${format_storage_error(err)}")
+            std.sys.Fs.close_quiet(move lease)
+            fail storage_err_to_io(err)
+        }
+    }
+    serve_stateful_loop(cfg, move initial, move records, .Some(lease), shared)?
+}
+
+priv fn serve_stateful_sql(cfg: GatewayConfig, sql_cfg: SqlStorageConfig, db_path: str)
+    needs { sql.Db, Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
+    let (initial, records) = prepare_sql_storage(cfg.state_dir, sql_cfg, cfg.max_logs) catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodfrost: storage startup failed: ${format_storage_error(err)}")
+            fail storage_err_to_io(err)
+        }
+    }
+    if sql_cfg.driver == "sqlite" {
+        let lock_dir = sqlite_parent_dir(db_path, cfg.state_dir)
+        let lease = private_open(std.path.join(lock_dir, "server.lock"), .ReadWriteCreateNoFollow)?
+        let shared = claim_directory(lock_dir, lease) catch {
+            e => {
+                std.sys.Fs.close_quiet(move lease)
+                fail e
+            }
+        }
+        initial.shared_files = shared
+        serve_stateful_loop(cfg, move initial, move records, .Some(lease), shared)?
+        return
+    }
+    serve_stateful_loop(cfg, move initial, move records, .None, false)?
+}
+
+priv fn close_optional_fd(move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match fd_opt {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+}
+
+priv fn serve_stateful_loop(
+    cfg: GatewayConfig,
+    move initial: HotStore,
+    move records: History,
+    move lease_opt: Option<std.os.Fd>,
+    initial_shared: bool,
+) needs { Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
+    defer close_optional_fd(move lease_opt)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
@@ -247,11 +309,7 @@ priv fn serve_stateful(cfg: GatewayConfig)
     defer std.sync.Shared.release_mutex(move metrics)
     let window = std.sync.Shared.new_mutex(LoginWindow {})
     defer std.sync.Shared.release_mutex(move window)
-    let lease = private_open(std.path.join(cfg.state_dir, "server.lock"), .ReadWriteCreateNoFollow)?
-    defer std.sys.Fs.close_quiet(move lease)
-    let shared = claim_directory(cfg.state_dir, lease)?
-    let (initial, records) = prepare_journal(cfg.state_dir, cfg.max_logs)?
-    initial.shared_files = shared
+    let shared = initial_shared
     initial.workers = 17
     let store = std.sync.Shared.new_mutex(move initial)
     defer std.sync.Shared.release_mutex(move store)
@@ -287,9 +345,11 @@ priv fn serve_stateful(cfg: GatewayConfig)
         loop {
             let signal = std.sys.Signals.wait(watcher, .Some(250000000)) ?? break
             if signal.is_some() { break }
-            if !shared && (std.sys.Fs.size(lease) ?? 0) > 0 {
-                share_directory(lease, cfg, store, history) ?? continue
-                shared = true
+            if !shared {
+                if lease_opt is .Some(lease_fd) && (std.sys.Fs.size(lease_fd) ?? 0) > 0 {
+                    share_directory(lease_fd, cfg, store, history) ?? continue
+                    shared = true
+                }
             }
             let _ = flush_all(cfg.state_dir, history, store, cfg.max_logs, false)
         }
@@ -312,6 +372,12 @@ priv fn serve_stateful(cfg: GatewayConfig)
             }
         }
         std.tasks.Task.join_ok(move workers)
+    }
+    if Storage.is_sql() {
+        let counters = try sql_flush_usage(store)
+        sql_flush_telemetry(history, store)?
+        if counters is .Err(err) { fail err }
+        return
     }
     let counters = try flush_usage(cfg.state_dir, store)
     flush_history(cfg.state_dir, history, store, cfg.max_logs)?
@@ -344,7 +410,7 @@ priv fn accept_loop_stateful(
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } {
+) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } {
     defer std.sync.Shared.with_mutex(store, { mut hot => hot.workers -= 1 })
     provide { std.sys.Poll.Live } {
         let poller = std.sys.Poll.open() ?? return
@@ -442,9 +508,18 @@ priv fn metric_team_name(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, 
 }
 
 priv fn metrics_admin_authorized(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, header: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
     let token = session_credential(header)
     if token.is_empty() { return false }
+    if Storage.is_sql() {
+        if !Storage.try_acquire_db_slot() { return false }
+        defer Storage.release_db_slot()
+        refresh_store_sql(store) ?? return false
+        return std.sync.Shared.with_mutex(store, { mut hot =>
+            if principal(hot.state, token) is .Some(actor) { return is_admin(actor.role) }
+            false
+        })
+    }
     if shared_directory(store) {
         let state = load_state(dir) ?? return false
         if principal(state, token) is .Some(actor) { return is_admin(actor.role) }
@@ -469,7 +544,7 @@ priv fn forward_admitted(
     client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
     endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, pricing: ModelPricing,
-) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
+) -> ForwardOutcome needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
     let timer = std.time.Timer.start()
     let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
     if missing_usage_fallback(endpoint, request.body, result) is .Some(usage) {
@@ -560,7 +635,16 @@ priv fn plugin_team_model_allowed(state: GatewayState, team_id: u64, model: str)
 
 // Read the policy as fresh as key admission does, and refuse when it cannot be read.
 priv fn plugin_team_allowed(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, team_id: u64, model: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
+    if Storage.is_sql() {
+        if shared_directory(store) {
+            let state = storage_load_state(dir) ?? return false
+            return plugin_team_model_allowed(state, team_id, model)
+        }
+        return std.sync.Shared.with_mutex(store, { mut hot =>
+            plugin_team_model_allowed(hot.state, team_id, model)
+        })
+    }
     if shared_directory(store) {
         let state = load_state(dir) ?? return false
         return plugin_team_model_allowed(state, team_id, model)
@@ -574,7 +658,7 @@ priv fn plugin_team_allowed(store: view std.sync.Shared<std.sync.Mutex<HotStore>
 // Hand committed audit entries to the plugin host. This runs outside the state
 // lock and the mutex, so a slow hook delays only its own request.
 priv fn deliver_audits(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str)
-    needs { std.sys.Fs, std.sys.Clock, PluginHost } {
+    needs { Storage, std.sys.Fs, std.sys.Clock, PluginHost } {
     if !PluginHost.is_active() { return }
     for entry in take_new_audits(store, dir) {
         let _ = PluginHost.on_audit(AuditContext {
@@ -593,7 +677,7 @@ priv fn handle_v1_with_plugins(
     admission: AdmissionRequest,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
+) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
     let targets = configured_targets(cfg, req.model)
     if targets.is_empty() {
         reply(client, "404 Not Found")?
@@ -719,7 +803,7 @@ priv fn handle_client_stateful(
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
+) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
     metrics_inc_active(metrics)
     defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
@@ -764,9 +848,23 @@ priv fn handle_client_stateful(
             return
         }
     }
+    if method == "GET" && path == "/api/system/storage" {
+        if Storage.is_sql() && !Storage.try_acquire_db_slot() {
+            send_client_deadline(client, json_error("503 Service Unavailable", "storage_busy", "storage backend busy"))?
+            return
+        }
+        defer if Storage.is_sql() { Storage.release_db_slot() }
+        send_client_deadline(client, system_storage_get(cfg.state_dir, header, cfg.max_logs, store, history))?
+        return
+    }
     if (method == "GET" && path == "/api/system/updates")
         || (method == "PATCH" && path == "/api/system/updates")
         || (method == "POST" && path == "/api/system/updates/check") {
+        if Storage.is_sql() && !Storage.try_acquire_db_slot() {
+            send_client_deadline(client, json_error("503 Service Unavailable", "storage_busy", "storage backend busy"))?
+            return
+        }
+        defer if Storage.is_sql() { Storage.release_db_slot() }
         let rt = update_runtime_from_gateway(cfg)
         let reply_text = try {
             if method == "GET" {
@@ -778,7 +876,16 @@ priv fn handle_client_stateful(
                 } else {
                     system_updates_check(cfg.state_dir, header, body, rt)?
                 }
-                std.sync.Shared.with_mutex(store, { mut hot => refresh_store(cfg.state_dir, mut hot) ?? () })
+                if Storage.is_sql() {
+                    if (try refresh_store_sql(store)) is .Err(_) {
+                        std.sys.Clock.sleep(std.time.millis(50))
+                        if (try refresh_store_sql(store)) is .Err(_) {
+                            out = json_error("503 Service Unavailable", "storage_refresh_failed", "mutation committed but local policy cache refresh failed")
+                        }
+                    }
+                } else {
+                    std.sync.Shared.with_mutex(store, { mut hot => refresh_store(cfg.state_dir, mut hot) ?? () })
+                }
                 deliver_audits(store, cfg.state_dir)
                 out
             }
@@ -791,7 +898,13 @@ priv fn handle_client_stateful(
         return
     }
     if (method == "GET" && path == "/api/providers") || (method == "POST" && path == "/api/providers/health") {
-        let .Some(actor) = management_actor(cfg.state_dir, header) else {
+        if Storage.is_sql() && !Storage.try_acquire_db_slot() {
+            send_client_deadline(client, json_error("503 Service Unavailable", "storage_busy", "storage backend busy"))?
+            return
+        }
+        let actor_opt = management_actor(cfg.state_dir, header)
+        if Storage.is_sql() { Storage.release_db_slot() }
+        let .Some(actor) = actor_opt else {
             send_client_deadline(client, unauthorized())?
             return
         }
@@ -808,7 +921,21 @@ priv fn handle_client_stateful(
     if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/embeddings" || path == "/v1/messages" || path == "/api/playground/chat") {
         let playground = path == "/api/playground/chat"
         let (key, payload) = if playground {
-            let valid = if shared_directory(store) {
+            let valid = if Storage.is_sql() {
+                if !Storage.try_acquire_db_slot() {
+                    send_client_deadline(client, json_error("503 Service Unavailable", "storage_busy", "storage backend busy"))?
+                    return
+                }
+                let ok = if (try refresh_store_sql(store)) is .Ok(_) {
+                    std.sync.Shared.with_mutex(store, { mut hot =>
+                        principal(hot.state, session_credential(header)).is_some()
+                    })
+                } else {
+                    false
+                }
+                Storage.release_db_slot()
+                ok
+            } else if shared_directory(store) {
                 management_authorized(cfg.state_dir, header)
             } else {
                 std.sync.Shared.with_mutex(store, { mut hot =>
@@ -1047,25 +1174,119 @@ priv fn reply(client: std.os.Fd, status: str)
     send_client_deadline(client, "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
 }
 
-pub fn run_with_plugins(cfg: GatewayConfig) -> u8
-    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } {
-    try {
-        if cfg.state_dir.is_empty() {
-            serve(cfg)?
+priv fn apply_pg_defaults(mut pg_cfg: pg.Config, app_name: str) {
+    if pg_cfg.application_name.is_empty() { pg_cfg.application_name = app_name.clone() }
+    if pg_cfg.connect_timeout_ms == 0 || pg_cfg.connect_timeout_ms > 3000 {
+        pg_cfg.connect_timeout_ms = 3000
+    }
+    if !pg_cfg.options.contains("statement_timeout") {
+        if pg_cfg.options.is_empty() {
+            pg_cfg.options = "-c statement_timeout=5000"
         } else {
+            pg_cfg.options = "${pg_cfg.options} -c statement_timeout=5000"
+        }
+    }
+}
+
+pub fn run_with_plugins(cfg: GatewayConfig) -> u8
+    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, crypto.Crypto, tls.Tls, PluginHost } {
+    try {
+        if cfg.storage_driver.is_empty() && cfg.state_dir.is_empty() {
+            serve(cfg)?
+        } else if cfg.storage_driver == "file" {
             std.sys.Fs.make_dir_all(cfg.state_dir)?
-            serve_stateful(cfg)?
+            if !check_file_mode_not_migrated(cfg.state_dir)? { return 2u8 }
+            provide { FileStorage } {
+                serve_stateful(cfg)?
+            }
+        } else if cfg.storage_driver == "postgres" {
+            let pg_cfg = pg.Config.from_url(cfg.storage_dsn) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bloodfrost: invalid PostgreSQL connection URL")
+                    return 2u8
+                }
+            }
+            apply_pg_defaults(mut pg_cfg, "bloodfrost")
+            let sql_cfg = SqlStorageConfig {
+                driver: "postgres",
+                location: sanitize_pg_location(cfg.storage_dsn),
+                log_retention_days: cfg.log_retention_days,
+                rollup_retention_days: cfg.rollup_retention_days,
+            }
+            let pool_cfg = sql.pg.PoolConfig {
+                pg: pg_cfg,
+                max_size: cfg.storage_pool_max_size,
+                acquire_timeout_ms: 3000,
+            }
+            provide { sql.pg.Open(pool_cfg) } {
+                provide { SqlStorage(sql_cfg) } {
+                    serve_stateful_sql(cfg, sql_cfg, "")?
+                }
+            }
+        } else {
+            let db_path = if !cfg.storage_path.is_empty() {
+                cfg.storage_path.clone()
+            } else {
+                std.path.join(cfg.state_dir, "bloodfrost.db")
+            }
+            if !check_sqlite_not_migrated_elsewhere(cfg.state_dir, db_path)? { return 2u8 }
+            ensure_private_sqlite_file(db_path)?
+            let sql_cfg = SqlStorageConfig {
+                driver: "sqlite",
+                location: sqlite_display_location(db_path),
+                log_retention_days: cfg.log_retention_days,
+                rollup_retention_days: cfg.rollup_retention_days,
+            }
+            let opts = sql.sqlite.OpenOptions {
+                readers: cfg.storage_sqlite_readers,
+                busy_ms: 5000,
+            }
+            provide { sql.sqlite.Open(db_path, opts) } {
+                provide { SqlStorage(sql_cfg) } {
+                    serve_stateful_sql(cfg, sql_cfg, db_path)?
+                }
+            }
         }
         0u8
     } catch {
-        std.sys.IoError { .. } => 1u8,
-        std.json.Bad { .. } => 2u8,
-        std.Malformed { .. } => 2u8
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodfrost: startup failed due to I/O or listener error")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bloodfrost: startup failed due to malformed configuration or address")
+            2u8
+        }
+        sql.Error.Connection => {
+            std.sys.Stdio.eprintln("bloodfrost: database connection failed (check host, port, credentials, and TLS settings)")
+            1u8
+        }
+        sql.Error.Timeout => {
+            std.sys.Stdio.eprintln("bloodfrost: database connection or query timed out")
+            1u8
+        }
+        sql.Error.Busy => {
+            std.sys.Stdio.eprintln("bloodfrost: database is busy or locked")
+            1u8
+        }
+        sql.Error.UniqueViolation
+        | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint
+        | sql.Error.Syntax { .. }
+        | sql.Error.NotFound
+        | sql.Error.Decode
+        | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. }
+        | sql.Error.Usage
+        | sql.Error.Internal => {
+            std.sys.Stdio.eprintln("bloodfrost: database initialization failed")
+            1u8
+        }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "import-bifrost" {
             return run_import_bifrost_cli(args)
@@ -1123,7 +1344,7 @@ layer RejectForwardPlugin: PluginHost {
 }
 
 test "plugin rejections after admission release reserved budget" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, RejectForwardPlugin } {
+    provide { std.sys.Host, FileStorage, tls.awslc.Sys, tls.awslc.Live, RejectForwardPlugin } {
         std.test.with_temp_dir("plugin_reservation_release", { dir =>
             let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 10)?)
             defer std.sync.Shared.release_mutex(move store)
@@ -1286,7 +1507,7 @@ test "plugin authentication enforces team model allowlists" {
 }
 
 test "plugin team forwarding records logs without key usage" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, FileStorage, tls.awslc.Sys, tls.awslc.Live } {
         std.test.with_temp_dir("plugin_team_log", { dir =>
             let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 10)?)
             defer std.sync.Shared.release_mutex(move store)
@@ -1339,7 +1560,7 @@ layer RecordAudits(events: view std.sync.Shared<std.sync.Mutex<Vec<AuditContext>
 }
 
 test "management mutations reach on_audit exactly once" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, FileStorage, tls.awslc.Sys, tls.awslc.Live } {
         std.test.with_temp_dir("plugin_audit_events", { dir =>
             let (hot, records) = prepare_journal(dir, 10)?
             let store = std.sync.Shared.new_mutex(hot)

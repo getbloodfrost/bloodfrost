@@ -3,8 +3,8 @@ import { useNavigate } from "@tanstack/react-router";
 import { Badge } from "@/components/ui/badge";
 import { Legend, TimeChart, type ChartSeries } from "@/components/ui/charts";
 import { outcomeLabels, type LogBucket, type LogFilters, type Outcome } from "@/lib/metrics";
-import { cn, formatFull, formatNumber } from "@/lib/utils";
-import type { TimeSeries } from "@/types";
+import { cn, formatDay, formatFull, formatNumber } from "@/lib/utils";
+import type { StorageInfo, TimeSeries } from "@/types";
 
 export interface Metric {
   label: string;
@@ -43,21 +43,61 @@ export function ScopeBadge({ series }: { series: TimeSeries | undefined }): JSX.
   const coverageTitle = series.coverage_start
     ? `History starts ${formatFull(series.coverage_start)}.`
     : "No requests are retained yet.";
+  const capped = series.retention_limit > 0;
   if (series.summary.rollup_backed) {
     return (
       <Badge variant={series.partial ? "muted" : "success"} title={coverageTitle}>
         {series.partial
-          ? `Partial history (rollups + last ${formatNumber(series.retention_limit)} logs)`
+          ? capped
+            ? `Partial history (rollups + last ${formatNumber(series.retention_limit)} logs)`
+            : series.coverage_start
+              ? `Rollups since ${formatDay(series.coverage_start)}`
+              : "Partial rollup history"
           : "Rollup-backed history"}
       </Badge>
     );
   }
   if (!series.partial) return null;
+  if (!capped) {
+    if (!series.coverage_start) return null;
+    return (
+      <Badge variant="muted" title={coverageTitle}>
+        History since {formatDay(series.coverage_start)}
+      </Badge>
+    );
+  }
   return (
     <Badge
       title={series.coverage_start ? `Older records are gone. ${coverageTitle}` : coverageTitle}
     >
       Last {formatNumber(series.retention_limit)} retained requests
+    </Badge>
+  );
+}
+
+export function StorageBadge({ info }: { info: StorageInfo | undefined }): JSX.Element | null {
+  if (!info) return null;
+  const driverLabel =
+    info.driver === "sqlite"
+      ? "SQLite"
+      : info.driver === "postgres"
+        ? "PostgreSQL"
+        : "File";
+  const retentionLabel =
+    info.driver === "file"
+      ? `${formatNumber(info.max_logs)} row cap`
+      : info.log_retention_days === 0
+        ? "Unlimited retention"
+        : `${formatNumber(info.log_retention_days)}d retention`;
+  const parts = [
+    `Adapter: ${driverLabel} (${info.location})`,
+    `Stored logs: ${formatNumber(info.total_logs)}`,
+    `Hourly rollups: ${formatNumber(info.total_rollups)}`,
+    info.oldest_log_at > 0 ? `Oldest log: ${formatFull(info.oldest_log_at)}` : "No logs recorded yet",
+  ];
+  return (
+    <Badge variant={info.driver === "file" ? "muted" : "frost"} title={parts.join(" · ")}>
+      {driverLabel} · {retentionLabel}
     </Badge>
   );
 }
