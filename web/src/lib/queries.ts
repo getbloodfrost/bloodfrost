@@ -10,6 +10,8 @@ import {
 import { api, captureSession, isCurrentSession, sessionSignal, type SessionMutationContext } from "./api";
 import { logRange, matchesClass, type LogFilters } from "./metrics";
 import type {
+  AnalyticsMetric,
+  GroupByDim,
   AuditPageResponse,
   AuthStatus,
   CreatedInvitation,
@@ -208,13 +210,35 @@ export interface SeriesFilters {
   team_id?: number;
   key_id?: number;
   model?: string;
+  provider?: string;
+  upstream?: string;
+  team_ids?: string;
+  key_ids?: string;
+  group_by?: GroupByDim;
+  metric?: AnalyticsMetric;
+  top?: number;
 }
 
 export function useTimeseries(filters: SeriesFilters, enabled = true) {
   return useQuery({
     queryKey: [...queryKeys.timeseries, filters],
     queryFn: ({ signal }) =>
-      api<TimeSeries>(`/api/governance/timeseries?${queryString({ ...filters })}`, { signal }),
+      api<TimeSeries>(
+        `/api/governance/timeseries?${queryString({
+          window: filters.window,
+          team_id: filters.team_id,
+          key_id: filters.key_id,
+          model: filters.model,
+          provider: filters.provider,
+          upstream: filters.upstream,
+          team_ids: filters.team_ids,
+          key_ids: filters.key_ids,
+          group_by: filters.group_by,
+          metric: filters.metric,
+          top: filters.top,
+        })}`,
+        { signal },
+      ),
     placeholderData: keepPreviousData,
     enabled,
   });

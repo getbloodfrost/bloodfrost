@@ -1,6 +1,31 @@
 namespace mini_proxy
 
-@derive(Copy)
+priv const MAX_METRIC_SERIES: u64 = 512
+
+priv struct DimMetricSeries {
+    team: str,
+    model: str,
+    provider: str,
+    outcome: str,
+    requests: u64 = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    cost_microusd: u64 = 0,
+}
+
+priv struct MetricEvent {
+    team: str = "",
+    model: str = "",
+    provider: str = "",
+    outcome: str = "ok",
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    cost_microusd: u64 = 0,
+    latency_ms: u64 = 0,
+    has_latency: bool = false,
+    cache_hit: bool = false,
+}
+
 priv struct MetricsSnapshot {
     requests_total: u64 = 0,
     prompt_tokens_total: u64 = 0,
@@ -9,6 +34,12 @@ priv struct MetricsSnapshot {
     upstream_failovers_total: u64 = 0,
     rate_limited_total: u64 = 0,
     active_connections: u64 = 0,
+    cost_microusd_total: u64 = 0,
+    cache_hits_total: u64 = 0,
+    series: Vec<DimMetricSeries> = [],
+    latency_buckets: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    latency_sum_ms: u64 = 0,
+    latency_count: u64 = 0,
 }
 
 priv fn new_gateway_metrics() -> std.sync.Shared<std.sync.Mutex<MetricsSnapshot>> {
@@ -58,8 +89,86 @@ priv fn metrics_dec_active(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapsho
     })
 }
 
+priv fn latency_bucket_bounds() -> Vec<u64> {
+    [50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000]
+}
+
+priv fn metric_label(value: str) -> str {
+    let cleaned = value.replace("\r", " ")
+    if cleaned.is_empty() { "_none" } else { cleaned }
+}
+
+priv struct MetricLabels {
+    team: str,
+    model: str,
+    provider: str,
+    outcome: str,
+}
+
+priv fn metric_series_index(series: Vec<DimMetricSeries>, labels: MetricLabels) -> u64 {
+    for i in 0..series.len() {
+        if series[i].team == labels.team && series[i].model == labels.model && series[i].provider == labels.provider && series[i].outcome == labels.outcome { break i }
+    } else { series.len() }
+}
+
+priv fn metric_overflow_index(series: Vec<DimMetricSeries>) -> u64 {
+    for i in 0..series.len() {
+        if series[i].team == "_other" && series[i].model == "_other" && series[i].provider == "_other" && series[i].outcome == "_other" { break i }
+    } else { series.len() }
+}
+
+priv fn metrics_record_event(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, ev: MetricEvent) {
+    let labels = MetricLabels {
+        team: metric_label(ev.team),
+        model: metric_label(ev.model),
+        provider: metric_label(ev.provider),
+        outcome: metric_label(ev.outcome),
+    }
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        snap.cost_microusd_total = saturating_add_u64(snap.cost_microusd_total, ev.cost_microusd)
+        if ev.cache_hit { snap.cache_hits_total = saturating_add_u64(snap.cache_hits_total, 1) }
+
+        let index = metric_series_index(snap.series, labels)
+        if index == snap.series.len() {
+            if snap.series.len() < MAX_METRIC_SERIES {
+                snap.series.push(DimMetricSeries {
+                    team: labels.team.clone(),
+                    model: labels.model.clone(),
+                    provider: labels.provider.clone(),
+                    outcome: labels.outcome.clone(),
+                })
+                index = snap.series.len() - 1
+            } else {
+                let overflow = metric_overflow_index(snap.series)
+                if overflow == snap.series.len() {
+                    snap.series.push(DimMetricSeries {
+                        team: "_other", model: "_other", provider: "_other", outcome: "_other",
+                    })
+                    index = snap.series.len() - 1
+                } else {
+                    index = overflow
+                }
+            }
+        }
+        snap.series[index].requests = saturating_add_u64(snap.series[index].requests, 1)
+        snap.series[index].prompt_tokens = saturating_add_u64(snap.series[index].prompt_tokens, ev.prompt_tokens)
+        snap.series[index].completion_tokens = saturating_add_u64(snap.series[index].completion_tokens, ev.completion_tokens)
+        snap.series[index].cost_microusd = saturating_add_u64(snap.series[index].cost_microusd, ev.cost_microusd)
+
+        if ev.has_latency {
+            let bounds = latency_bucket_bounds()
+            let bucket = for i in 0..bounds.len() {
+                if ev.latency_ms <= bounds[i] { break i }
+            } else { bounds.len() }
+            snap.latency_buckets[bucket] = saturating_add_u64(snap.latency_buckets[bucket], 1)
+            snap.latency_sum_ms = saturating_add_u64(snap.latency_sum_ms, ev.latency_ms)
+            snap.latency_count = saturating_add_u64(snap.latency_count, 1)
+        }
+    })
+}
+
 priv fn metrics_snapshot(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) -> MetricsSnapshot {
-    std.sync.Shared.with_mutex(m, { mut snap => snap })
+    std.sync.Shared.with_mutex(m, { mut snap => snap.clone() })
 }
 
 priv fn push_prom_metric(mut out: str, name: str, kind: str, help: str, value: u64) {
@@ -78,7 +187,71 @@ priv fn push_prom_metric(mut out: str, name: str, kind: str, help: str, value: u
     out.push("\n")
 }
 
-priv fn prometheus_body(snap: MetricsSnapshot) -> str {
+priv fn escape_prom_label(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", " ")
+}
+
+priv fn push_dimension_prefix(mut out: str, series: DimMetricSeries) {
+    out.push("{team=\"")
+    out.push(escape_prom_label(series.team))
+    out.push("\",model=\"")
+    out.push(escape_prom_label(series.model))
+    out.push("\",provider=\"")
+    out.push(escape_prom_label(series.provider))
+    out.push("\"")
+}
+
+priv fn push_request_dimension(mut out: str, series: DimMetricSeries) {
+    out.push("bloodfrost_requests_by_dimension_total")
+    push_dimension_prefix(mut out, series)
+    out.push(",outcome=\"")
+    out.push(escape_prom_label(series.outcome))
+    out.push("\"} ")
+    out.push_u64(series.requests)
+    out.push("\n")
+}
+
+priv fn push_token_dimension(mut out: str, series: DimMetricSeries, kind: str, value: u64) {
+    out.push("bloodfrost_tokens_by_dimension_total")
+    push_dimension_prefix(mut out, series)
+    out.push(",type=\"")
+    out.push(kind)
+    out.push("\"} ")
+    out.push_u64(value)
+    out.push("\n")
+}
+
+priv fn push_cost_dimension(mut out: str, series: DimMetricSeries) {
+    out.push("bloodfrost_cost_microusd_by_dimension_total")
+    push_dimension_prefix(mut out, series)
+    out.push("} ")
+    out.push_u64(series.cost_microusd)
+    out.push("\n")
+}
+
+priv fn push_latency_histogram(mut out: str, snap: MetricsSnapshot) {
+    out.push("# HELP bloodfrost_request_duration_ms Request duration in milliseconds.\n# TYPE bloodfrost_request_duration_ms histogram\n")
+    let bounds = latency_bucket_bounds()
+    let cumulative = 0
+    for i in 0..bounds.len() {
+        cumulative = saturating_add_u64(cumulative, snap.latency_buckets[i])
+        out.push("bloodfrost_request_duration_ms_bucket{le=\"")
+        out.push_u64(bounds[i])
+        out.push("\"} ")
+        out.push_u64(cumulative)
+        out.push("\n")
+    }
+    cumulative = saturating_add_u64(cumulative, snap.latency_buckets[bounds.len()])
+    out.push("bloodfrost_request_duration_ms_bucket{le=\"+Inf\"} ")
+    out.push_u64(cumulative)
+    out.push("\nbloodfrost_request_duration_ms_sum ")
+    out.push_u64(snap.latency_sum_ms)
+    out.push("\nbloodfrost_request_duration_ms_count ")
+    out.push_u64(snap.latency_count)
+    out.push("\n")
+}
+
+priv fn prometheus_body_with_options(snap: MetricsSnapshot, include_labeled: bool) -> str {
     let out = ""
     push_prom_metric(mut out, "bloodfrost_requests_total", "counter", "Total number of proxied gateway requests.", snap.requests_total)
     push_prom_metric(mut out, "bloodfrost_tokens_total", "counter", "Total number of tokens processed across proxied requests.", snap.tokens_total)
@@ -87,16 +260,63 @@ priv fn prometheus_body(snap: MetricsSnapshot) -> str {
     push_prom_metric(mut out, "bloodfrost_upstream_failovers_total", "counter", "Total number of upstream failover retries performed.", snap.upstream_failovers_total)
     push_prom_metric(mut out, "bloodfrost_rate_limited_total", "counter", "Total number of requests rejected due to rate or budget limits.", snap.rate_limited_total)
     push_prom_metric(mut out, "bloodfrost_active_connections", "gauge", "Current number of active client connections.", snap.active_connections)
+    push_prom_metric(mut out, "bloodfrost_cost_microusd_total", "counter", "Total cost in micro-USD across proxied requests.", snap.cost_microusd_total)
+    push_prom_metric(mut out, "bloodfrost_cache_hits_total", "counter", "Total number of cache hits.", snap.cache_hits_total)
+
+    if include_labeled {
+        out.push("# HELP bloodfrost_requests_by_dimension_total Total proxied requests by team, model, provider, and outcome.\n# TYPE bloodfrost_requests_by_dimension_total counter\n")
+        for i in 0..snap.series.len() {
+            push_request_dimension(mut out, snap.series[i])
+        }
+
+        let dimensions: Vec<DimMetricSeries> = []
+        for i in 0..snap.series.len() {
+            let at = for j in 0..dimensions.len() {
+                if dimensions[j].team == snap.series[i].team && dimensions[j].model == snap.series[i].model && dimensions[j].provider == snap.series[i].provider { break j }
+            } else { dimensions.len() }
+            if at == dimensions.len() {
+                dimensions.push(DimMetricSeries {
+                    team: snap.series[i].team.clone(),
+                    model: snap.series[i].model.clone(),
+                    provider: snap.series[i].provider.clone(),
+                    outcome: "",
+                })
+            }
+            dimensions[at].prompt_tokens = saturating_add_u64(dimensions[at].prompt_tokens, snap.series[i].prompt_tokens)
+            dimensions[at].completion_tokens = saturating_add_u64(dimensions[at].completion_tokens, snap.series[i].completion_tokens)
+            dimensions[at].cost_microusd = saturating_add_u64(dimensions[at].cost_microusd, snap.series[i].cost_microusd)
+        }
+
+        out.push("# HELP bloodfrost_tokens_by_dimension_total Total tokens by team, model, and provider.\n# TYPE bloodfrost_tokens_by_dimension_total counter\n")
+        for i in 0..dimensions.len() {
+            push_token_dimension(mut out, dimensions[i], "prompt", dimensions[i].prompt_tokens)
+            push_token_dimension(mut out, dimensions[i], "completion", dimensions[i].completion_tokens)
+        }
+
+        out.push("# HELP bloodfrost_cost_microusd_by_dimension_total Total cost by team, model, and provider.\n# TYPE bloodfrost_cost_microusd_by_dimension_total counter\n")
+        for i in 0..dimensions.len() {
+            push_cost_dimension(mut out, dimensions[i])
+        }
+    }
+    push_latency_histogram(mut out, snap)
     out
 }
 
-priv fn metrics_http_response(snap: MetricsSnapshot) -> str {
-    let body = prometheus_body(snap)
+priv fn prometheus_body(snap: MetricsSnapshot) -> str {
+    prometheus_body_with_options(snap, true)
+}
+
+priv fn metrics_http_response_with_options(snap: MetricsSnapshot, include_labeled: bool) -> str {
+    let body = prometheus_body_with_options(snap, include_labeled)
     "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
 }
 
+priv fn metrics_response_with_options(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, include_labeled: bool) -> str {
+    metrics_http_response_with_options(metrics_snapshot(m), include_labeled)
+}
+
 priv fn metrics_response(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) -> str {
-    metrics_http_response(metrics_snapshot(m))
+    metrics_response_with_options(m, false)
 }
 
 test "prometheus exposition format includes all required metrics with exact HTTP framing" {
@@ -161,4 +381,155 @@ test "metrics counters saturate at u64 maximum" {
     assert snap.upstream_failovers_total == std.u64.MAX
     assert snap.rate_limited_total == std.u64.MAX
     assert snap.active_connections == std.u64.MAX
+}
+
+test "labeled metrics aggregate dimensions and emit cumulative latency buckets" {
+    let m = new_gateway_metrics()
+    defer m.release_mutex()
+
+    metrics_record_event(m, MetricEvent {
+        team: "team-a", model: "model-a", provider: "provider-a", outcome: "ok",
+        prompt_tokens: 10, completion_tokens: 5, cost_microusd: 100,
+        latency_ms: 50, has_latency: true, cache_hit: true,
+    })
+    metrics_record_event(m, MetricEvent {
+        team: "team-a", model: "model-a", provider: "provider-a", outcome: "error",
+        prompt_tokens: 2, completion_tokens: 3, cost_microusd: 50,
+        latency_ms: 75, has_latency: true,
+    })
+    metrics_record_event(m, MetricEvent {
+        team: "team-a", model: "model-a", provider: "provider-a", outcome: "ok",
+        prompt_tokens: 1, completion_tokens: 1, cost_microusd: 25,
+        latency_ms: 150, has_latency: true,
+    })
+    metrics_record_event(m, MetricEvent {
+        team: "team-b", model: "model-b", provider: "provider-b", outcome: "ok",
+        prompt_tokens: 7, completion_tokens: 11, cost_microusd: 200,
+        latency_ms: 70000, has_latency: true,
+    })
+
+    let snap = metrics_snapshot(m)
+    assert snap.requests_total == 0
+    assert snap.tokens_total == 0
+    assert snap.prompt_tokens_total == 0
+    assert snap.completion_tokens_total == 0
+    assert snap.cost_microusd_total == 375
+    assert snap.cache_hits_total == 1
+    assert snap.series.len() == 3
+    assert snap.series[0].requests == 2
+    assert snap.series[1].requests == 1
+    assert snap.series[2].requests == 1
+    assert snap.latency_buckets.len() == 11
+    assert snap.latency_buckets[0] == 1
+    assert snap.latency_buckets[1] == 1
+    assert snap.latency_buckets[2] == 1
+    assert snap.latency_buckets[10] == 1
+    assert snap.latency_sum_ms == 70275
+    assert snap.latency_count == 4
+
+    let body = prometheus_body(snap)
+    assert body.contains("bloodfrost_cost_microusd_total 375\n")
+    assert body.contains("bloodfrost_cache_hits_total 1\n")
+    assert body.contains("bloodfrost_requests_by_dimension_total{team=\"team-a\",model=\"model-a\",provider=\"provider-a\",outcome=\"ok\"} 2\n")
+    assert body.contains("bloodfrost_requests_by_dimension_total{team=\"team-a\",model=\"model-a\",provider=\"provider-a\",outcome=\"error\"} 1\n")
+    assert body.contains("bloodfrost_requests_by_dimension_total{team=\"team-b\",model=\"model-b\",provider=\"provider-b\",outcome=\"ok\"} 1\n")
+    assert body.contains("bloodfrost_tokens_by_dimension_total{team=\"team-a\",model=\"model-a\",provider=\"provider-a\",type=\"prompt\"} 13\n")
+    assert body.contains("bloodfrost_tokens_by_dimension_total{team=\"team-a\",model=\"model-a\",provider=\"provider-a\",type=\"completion\"} 9\n")
+    assert body.contains("bloodfrost_tokens_by_dimension_total{team=\"team-b\",model=\"model-b\",provider=\"provider-b\",type=\"prompt\"} 7\n")
+    assert body.contains("bloodfrost_cost_microusd_by_dimension_total{team=\"team-a\",model=\"model-a\",provider=\"provider-a\"} 175\n")
+    assert body.contains("bloodfrost_cost_microusd_by_dimension_total{team=\"team-b\",model=\"model-b\",provider=\"provider-b\"} 200\n")
+    assert body.split("bloodfrost_tokens_by_dimension_total{team=\"team-a\",model=\"model-a\",provider=\"provider-a\",type=\"prompt\"}").len() == 2
+    assert body.split("bloodfrost_tokens_by_dimension_total{team=\"team-a\",model=\"model-a\",provider=\"provider-a\",type=\"completion\"}").len() == 2
+    assert body.split("bloodfrost_cost_microusd_by_dimension_total{team=\"team-a\",model=\"model-a\",provider=\"provider-a\"}").len() == 2
+
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"50\"} 1\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"100\"} 2\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"250\"} 3\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"500\"} 3\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"1000\"} 3\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"2000\"} 3\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"5000\"} 3\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"10000\"} 3\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"30000\"} 3\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"60000\"} 3\n")
+    assert body.contains("bloodfrost_request_duration_ms_bucket{le=\"+Inf\"} 4\n")
+    assert body.contains("bloodfrost_request_duration_ms_sum 70275\n")
+    assert body.contains("bloodfrost_request_duration_ms_count 4\n")
+}
+
+test "prometheus label escaping handles quotes backslashes newlines and carriage returns" {
+    assert escape_prom_label("a\\b\"c\nd\re") == "a\\\\b\\\"c\\nd e"
+
+    let m = new_gateway_metrics()
+    defer m.release_mutex()
+    metrics_record_event(m, MetricEvent {
+        team: "team\n\"\\ ", model: "", provider: "provider", outcome: "ok",
+    })
+    let body = prometheus_body(metrics_snapshot(m))
+    assert body.contains("team=\"team\\n\\\"\\\\ \"")
+    assert body.contains("model=\"_none\"")
+}
+
+test "prometheus aggregate response hides dimensional labels and deduplicates carriage returns" {
+    let m = new_gateway_metrics()
+    defer m.release_mutex()
+    metrics_record_event(m, MetricEvent {
+        team: "Secret Team\rName", model: "chat", provider: "openai", outcome: "ok",
+        prompt_tokens: 10, completion_tokens: 5, cost_microusd: 100, latency_ms: 40, has_latency: true,
+    })
+    metrics_record_event(m, MetricEvent {
+        team: "Secret Team Name", model: "chat", provider: "openai", outcome: "ok",
+        prompt_tokens: 20, completion_tokens: 10, cost_microusd: 200, latency_ms: 60, has_latency: true,
+    })
+    let agg = metrics_response(m)
+    assert agg.contains("bloodfrost_cost_microusd_total 300\n")
+    assert agg.contains("bloodfrost_request_duration_ms_count 2\n")
+    assert !agg.contains("Secret Team")
+    assert !agg.contains("bloodfrost_requests_by_dimension_total")
+
+    let labeled = metrics_response_with_options(m, true)
+    assert labeled.contains("bloodfrost_requests_by_dimension_total{team=\"Secret Team Name\",model=\"chat\",provider=\"openai\",outcome=\"ok\"} 2\n")
+    assert labeled.contains("bloodfrost_cost_microusd_by_dimension_total{team=\"Secret Team Name\",model=\"chat\",provider=\"openai\"} 300\n")
+    assert metrics_snapshot(m).series.len() == 1
+}
+
+test "metric series cardinality folds excess labels into one overflow series" {
+    let m = new_gateway_metrics()
+    defer m.release_mutex()
+    let total = MAX_METRIC_SERIES + 2
+    for i in 0..total {
+        metrics_record_event(m, MetricEvent {
+            team: "team", model: "model-$i", provider: "provider", outcome: "ok",
+        })
+    }
+
+    let snap = metrics_snapshot(m)
+    assert snap.series.len() == MAX_METRIC_SERIES + 1
+    assert snap.series.len() <= MAX_METRIC_SERIES + 1
+    let overflow = metric_overflow_index(snap.series)
+    assert overflow < snap.series.len()
+    assert snap.series[overflow].team == "_other"
+    assert snap.series[overflow].model == "_other"
+    assert snap.series[overflow].provider == "_other"
+    assert snap.series[overflow].outcome == "_other"
+    assert snap.series[overflow].requests == 2
+}
+
+test "metrics HTTP content length uses exact UTF-8 byte length" {
+    let m = new_gateway_metrics()
+    defer m.release_mutex()
+    metrics_record_event(m, MetricEvent {
+        team: "tëam\n", model: "model", provider: "provider", outcome: "ok",
+    })
+
+    let resp = metrics_response_with_options(m, true)
+    let .Ok(parts) = try resp.split_once("\r\n\r\n") else {
+        assert false
+        return
+    }
+    let body = parts.after
+    let byte_len = std.bytes.of_str(body).len()
+    let expected_len = "Content-Length: $byte_len"
+    assert parts.before.contains(expected_len)
+    assert body.contains("team=\"tëam\\n\"")
 }

@@ -14,7 +14,7 @@ import { PlaygroundPage } from "@/views/PlaygroundPage";
 import { ProvidersPage } from "@/views/ProvidersPage";
 import { TeamsPage } from "@/views/TeamsPage";
 import { UsersInvitesPage } from "@/views/UsersInvitesPage";
-import type { WindowId } from "@/types";
+import type { AnalyticsMetric, AnalyticsTab, GroupByDim, WindowId } from "@/types";
 
 type RawSearch = Record<string, unknown>;
 
@@ -39,10 +39,24 @@ function flag(value: unknown): true | undefined {
 export type LogsSearch = LogFilters & { log?: number; live?: true };
 export interface AnalyticsSearch {
   window?: WindowId;
+  tab?: AnalyticsTab;
+  group_by?: GroupByDim;
+  metric?: AnalyticsMetric;
   team_id?: number;
   key_id?: number;
   model?: string;
+  provider?: string;
+  upstream?: string;
+  compare_teams?: string; // comma-separated team IDs e.g. "1,2,3"
+  compare_keys?: string; // comma-separated key IDs e.g. "4,7"
 }
+
+// TanStack Router combines search keys across routes. Keep the shared tab key
+// compatible with the existing Users route while AnalyticsSearch stays specific.
+type RouteTab = AnalyticsTab | "invitations";
+type AnalyticsRouteSearch = Omit<AnalyticsSearch, "tab"> & { tab?: RouteTab };
+type UsersRouteSearch = { q?: string; tab?: RouteTab };
+
 export interface KeysSearch {
   q?: string;
   status?: "active" | "expired" | "revoked";
@@ -120,11 +134,18 @@ const logsRoute = createRoute({
 const analyticsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/analytics",
-  validateSearch: (s: RawSearch): AnalyticsSearch => ({
+  validateSearch: (s: RawSearch): AnalyticsRouteSearch => ({
     window: oneOf(s.window, WINDOWS),
+    tab: oneOf(s.tab, ["overview", "teams", "keys", "models", "providers", "users"] as const),
+    group_by: oneOf(s.group_by, ["team", "key", "model", "provider", "upstream", "user", "outcome", "none"] as const),
+    metric: oneOf(s.metric, ["tokens", "requests", "errors", "cost"] as const),
     team_id: id(s.team_id),
     key_id: id(s.key_id),
     model: text(s.model),
+    provider: text(s.provider),
+    upstream: text(s.upstream),
+    compare_teams: text(s.compare_teams),
+    compare_keys: text(s.compare_keys),
   }),
   component: AnalyticsPage,
 });
@@ -165,7 +186,7 @@ const teamsRoute = createRoute({
 const usersRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/users",
-  validateSearch: (s: RawSearch): { q?: string; tab?: "invitations" } => ({
+  validateSearch: (s: RawSearch): UsersRouteSearch => ({
     q: text(s.q),
     tab: oneOf(s.tab, ["invitations"] as const),
   }),

@@ -39,14 +39,23 @@ export function MetricStrip({ metrics, className }: { metrics: Metric[]; classNa
 }
 
 export function ScopeBadge({ series }: { series: TimeSeries | undefined }): JSX.Element | null {
-  if (!series?.partial) return null;
+  if (!series) return null;
+  const coverageTitle = series.coverage_start
+    ? `History starts ${formatFull(series.coverage_start)}.`
+    : "No requests are retained yet.";
+  if (series.summary.rollup_backed) {
+    return (
+      <Badge variant={series.partial ? "muted" : "success"} title={coverageTitle}>
+        {series.partial
+          ? `Partial history (rollups + last ${formatNumber(series.retention_limit)} logs)`
+          : "Rollup-backed history"}
+      </Badge>
+    );
+  }
+  if (!series.partial) return null;
   return (
     <Badge
-      title={
-        series.coverage_start
-          ? `Older records are gone. History starts ${formatFull(series.coverage_start)}.`
-          : "No requests are retained yet."
-      }
+      title={series.coverage_start ? `Older records are gone. ${coverageTitle}` : coverageTitle}
     >
       Last {formatNumber(series.retention_limit)} retained requests
     </Badge>

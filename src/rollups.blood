@@ -1,0 +1,524 @@
+namespace mini_proxy
+
+priv const ROLLUP_RETENTION_SECS: u64 = 7776000
+priv const ROLLUP_HIST_BUCKETS: u64 = 12
+
+priv fn latency_hist_bucket(ms: u64) -> u64 {
+    if ms <= 50 { return 0 }
+    if ms <= 100 { return 1 }
+    if ms <= 250 { return 2 }
+    if ms <= 500 { return 3 }
+    if ms <= 1000 { return 4 }
+    if ms <= 2000 { return 5 }
+    if ms <= 5000 { return 6 }
+    if ms <= 10000 { return 7 }
+    if ms <= 30000 { return 8 }
+    if ms <= 60000 { return 9 }
+    if ms <= 120000 { return 10 }
+    11
+}
+
+priv fn latency_hist_upper_ms(idx: u64) -> u64 {
+    let bounds = [50u64, 100u64, 250u64, 500u64, 1000u64, 2000u64, 5000u64, 10000u64, 30000u64, 60000u64, 120000u64]
+    if idx < bounds.len() { bounds[idx] } else { 180000 }
+}
+
+@derive(std.Json)
+pub struct RollupEntry {
+    pub hour_ts: u64,
+    pub team_id: u64,
+    pub key_id: u64,
+    pub model: str,
+    pub upstream: str = "",
+    pub provider: str = "",
+    pub outcome: str = "",
+    pub cache_status: str = "",
+    pub requests: u64 = 0,
+    pub errors: u64 = 0,
+    pub failovers: u64 = 0,
+    pub cache_hits: u64 = 0,
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub cost_microusd: u64 = 0,
+    pub latency_sum_ms: u64 = 0,
+    pub latency_samples: u64 = 0,
+    pub latency_hist: Vec<u64> = [],
+}
+
+@derive(std.Json)
+pub struct RollupStore {
+    pub version: u64 = 1,
+    pub last_log_id: u64 = 0,
+    pub entries: Vec<RollupEntry> = [],
+}
+
+priv fn rollups_path(dir: str) -> str {
+    std.path.join(dir, "analytics_rollups.json")
+}
+
+priv fn rollups_lock(dir: str) -> str {
+    std.path.join(dir, "analytics_rollups.lock")
+}
+
+priv fn backup_corrupt_rollups(path: str, stamp: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = if stamp > 0 { "${path}.corrupt.${stamp}" } else { "${path}.corrupt" }
+    if !std.sys.Fs.exists(base)? {
+        std.sys.Fs.rename(path, base)?
+        return
+    }
+    for seq in 1u64..1000u64 {
+        let candidate = "${base}.${seq}"
+        if !std.sys.Fs.exists(candidate)? {
+            std.sys.Fs.rename(path, candidate)?
+            return
+        }
+    }
+    fail std.sys.io(.Exists, base)
+}
+
+priv fn read_rollups_file_checked(path: str, backup_on_corrupt: bool, stamp: u64) -> RollupStore
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return RollupStore {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => {
+            if backup_on_corrupt { backup_corrupt_rollups(path, stamp)? }
+            return RollupStore {}
+        },
+        _ => ?,
+    }
+    let store: RollupStore = std.json.decode(text) catch {
+        std.json.Bad { .. } => {
+            if backup_on_corrupt { backup_corrupt_rollups(path, stamp)? }
+            return RollupStore {}
+        },
+    }
+    store
+}
+
+priv fn read_rollups_file(path: str) -> RollupStore
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_rollups_file_checked(path, false, 0)?
+}
+
+priv fn write_rollups_file(path: str, store: RollupStore)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_replace(path, std.json.encode(store))?
+}
+
+priv fn load_rollups(dir: str) -> RollupStore
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    with_private_lock(rollups_lock(dir), .Shared, { =>
+        read_rollups_file(rollups_path(dir))?
+    })?
+}
+
+priv fn normalized_log_outcome(log: RequestLog) -> str {
+    if !log.outcome.is_empty() { return log.outcome.clone() }
+    if log.status >= 500 { return "upstream_error" }
+    if log.status == 403 { return "forbidden" }
+    if log.status == 429 { return "rate_limited" }
+    if log.status >= 400 { return "error" }
+    "ok"
+}
+
+priv fn is_log_error(log: RequestLog) -> bool {
+    log.status >= 400 || (!log.outcome.is_empty() && log.outcome != "ok")
+}
+
+priv fn has_latency_sample(log: RequestLog) -> bool {
+    log.metadata_version > 0 && log.outcome != "forbidden" && log.outcome != "rate_limited"
+}
+
+priv fn ensure_hist_len(mut hist: Vec<u64>) {
+    if hist.len() < ROLLUP_HIST_BUCKETS {
+        hist.reserve(ROLLUP_HIST_BUCKETS - hist.len())
+        while hist.len() < ROLLUP_HIST_BUCKETS { hist.push(0u64) }
+    }
+}
+
+priv fn add_latency_hist(mut dst: Vec<u64>, src: Vec<u64>) {
+    ensure_hist_len(mut dst)
+    for i in 0..ROLLUP_HIST_BUCKETS {
+        if i < src.len() { dst[i] = saturating_add_u64(dst[i], src[i]) }
+    }
+}
+
+priv fn estimate_hist_percentile(hist: Vec<u64>, pct: u64) -> u64 {
+    if pct == 0 { return 0 }
+    let total = 0u64
+    for i in 0..hist.len() { total = saturating_add_u64(total, hist[i]) }
+    if total == 0 { return 0 }
+    let product = if total > std.u64.MAX / pct { std.u64.MAX } else { total * pct }
+    let rank = saturating_add_u64(product, 99) / 100
+    let cumulative = 0u64
+    for i in 0..hist.len() {
+        cumulative = saturating_add_u64(cumulative, hist[i])
+        if cumulative >= rank { return latency_hist_upper_ms(i) }
+    }
+    latency_hist_upper_ms(ROLLUP_HIST_BUCKETS - 1)
+}
+
+priv fn fold_log_entry(mut store: RollupStore, log: RequestLog) {
+    let hour_ts = (log.timestamp / 3600) * 3600
+    let outcome = normalized_log_outcome(log)
+    let at = for i in 0..store.entries.len() {
+        let entry = store.entries[i]
+        if entry.hour_ts == hour_ts && entry.team_id == log.team_id && entry.key_id == log.key_id
+            && entry.model == log.model && entry.upstream == log.upstream && entry.provider == log.provider
+            && entry.outcome == outcome && entry.cache_status == log.cache_status {
+            break i
+        }
+    } else { store.entries.len() }
+    if at == store.entries.len() {
+        store.entries.push(RollupEntry {
+            hour_ts: hour_ts,
+            team_id: log.team_id,
+            key_id: log.key_id,
+            model: log.model.clone(),
+            upstream: log.upstream.clone(),
+            provider: log.provider.clone(),
+            outcome: outcome.clone(),
+            cache_status: log.cache_status.clone(),
+        })
+    }
+    ensure_hist_len(mut store.entries[at].latency_hist)
+    store.entries[at].requests = saturating_add_u64(store.entries[at].requests, 1)
+    if is_log_error(log) {
+        store.entries[at].errors = saturating_add_u64(store.entries[at].errors, 1)
+    }
+    store.entries[at].failovers = saturating_add_u64(store.entries[at].failovers, log.failovers)
+    if log.cache_status == "hit" {
+        store.entries[at].cache_hits = saturating_add_u64(store.entries[at].cache_hits, 1)
+    }
+    store.entries[at].prompt_tokens = saturating_add_u64(store.entries[at].prompt_tokens, log.prompt_tokens)
+    store.entries[at].completion_tokens = saturating_add_u64(store.entries[at].completion_tokens, log.completion_tokens)
+    store.entries[at].total_tokens = saturating_add_u64(store.entries[at].total_tokens, log.total_tokens)
+    store.entries[at].cost_microusd = saturating_add_u64(store.entries[at].cost_microusd, log.cost_microusd)
+    if has_latency_sample(log) {
+        store.entries[at].latency_sum_ms = saturating_add_u64(store.entries[at].latency_sum_ms, log.latency_ms)
+        store.entries[at].latency_samples = saturating_add_u64(store.entries[at].latency_samples, 1)
+        let bucket = latency_hist_bucket(log.latency_ms)
+        store.entries[at].latency_hist[bucket] = saturating_add_u64(store.entries[at].latency_hist[bucket], 1)
+    }
+}
+
+priv fn fold_log_into_rollups(mut store: RollupStore, log: RequestLog) {
+    if log.timestamp == 0 || log.id == 0 || log.id <= store.last_log_id { return }
+    fold_log_entry(mut store, log)
+    store.last_log_id = log.id
+}
+
+priv fn fold_logs_into_rollups(mut store: RollupStore, logs: Vec<RequestLog>) -> bool {
+    let cutoff = store.last_log_id
+    let max_id = cutoff
+    let changed = false
+    let seen = Set.new<u64>()
+    for log in logs {
+        if log.timestamp == 0 || log.id == 0 || log.id <= cutoff || !seen.insert(log.id) { continue }
+        fold_log_entry(mut store, log)
+        if log.id > max_id { max_id = log.id }
+        changed = true
+    }
+    store.last_log_id = max_id
+    changed
+}
+
+priv fn prune_rollups(mut store: RollupStore, now_secs: u64) -> bool {
+    if now_secs <= ROLLUP_RETENTION_SECS { return false }
+    let cutoff = now_secs - ROLLUP_RETENTION_SECS
+    let before = store.entries.len()
+    store.entries.retain({ entry => entry.hour_ts >= cutoff })
+    before != store.entries.len()
+}
+
+priv fn merge_rollup_entry(mut store: RollupStore, entry: RollupEntry) {
+    let at = for i in 0..store.entries.len() {
+        let cur = store.entries[i]
+        if cur.hour_ts == entry.hour_ts && cur.team_id == entry.team_id && cur.key_id == entry.key_id
+            && cur.model == entry.model && cur.upstream == entry.upstream && cur.provider == entry.provider
+            && cur.outcome == entry.outcome && cur.cache_status == entry.cache_status {
+            break i
+        }
+    } else { store.entries.len() }
+    if at == store.entries.len() {
+        let added = entry.clone()
+        ensure_hist_len(mut added.latency_hist)
+        store.entries.push(move added)
+        return
+    }
+    store.entries[at].requests = saturating_add_u64(store.entries[at].requests, entry.requests)
+    store.entries[at].errors = saturating_add_u64(store.entries[at].errors, entry.errors)
+    store.entries[at].failovers = saturating_add_u64(store.entries[at].failovers, entry.failovers)
+    store.entries[at].cache_hits = saturating_add_u64(store.entries[at].cache_hits, entry.cache_hits)
+    store.entries[at].prompt_tokens = saturating_add_u64(store.entries[at].prompt_tokens, entry.prompt_tokens)
+    store.entries[at].completion_tokens = saturating_add_u64(store.entries[at].completion_tokens, entry.completion_tokens)
+    store.entries[at].total_tokens = saturating_add_u64(store.entries[at].total_tokens, entry.total_tokens)
+    store.entries[at].cost_microusd = saturating_add_u64(store.entries[at].cost_microusd, entry.cost_microusd)
+    store.entries[at].latency_sum_ms = saturating_add_u64(store.entries[at].latency_sum_ms, entry.latency_sum_ms)
+    store.entries[at].latency_samples = saturating_add_u64(store.entries[at].latency_samples, entry.latency_samples)
+    add_latency_hist(mut store.entries[at].latency_hist, entry.latency_hist)
+}
+
+priv fn merge_rollup_store(mut dst: RollupStore, src: RollupStore) -> bool {
+    let changed = false
+    for entry in src.entries {
+        merge_rollup_entry(mut dst, entry)
+        changed = true
+    }
+    if src.last_log_id > dst.last_log_id {
+        dst.last_log_id = src.last_log_id
+        changed = true
+    }
+    changed
+}
+
+priv fn merge_rollup_delta_unlocked(dir: str, delta: RollupStore, last_log_id: u64, now_secs: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = read_rollups_file_checked(rollups_path(dir), true, now_secs)?
+    // If another writer (e.g. import-bifrost or startup recovery) already folded
+    // through this watermark, skip re-applying the stale delta to avoid double-counting.
+    if last_log_id > 0 && last_log_id <= store.last_log_id { return }
+    let merged = merge_rollup_store(mut store, delta)
+    let advanced = false
+    if last_log_id > store.last_log_id {
+        store.last_log_id = last_log_id
+        advanced = true
+    }
+    let pruned = prune_rollups(mut store, now_secs)
+    if merged || advanced || pruned { write_rollups_file(rollups_path(dir), store)? }
+}
+
+priv fn merge_rollup_delta(dir: str, delta: RollupStore, last_log_id: u64, now_secs: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if delta.entries.is_empty() && last_log_id == 0 { return }
+    std.sys.Fs.make_dir_all(dir)?
+    with_private_lock(rollups_lock(dir), .Exclusive, { =>
+        merge_rollup_delta_unlocked(dir, delta, last_log_id, now_secs)?
+    })?
+}
+
+priv fn update_rollups(dir: str, logs: Vec<RequestLog>, now_secs: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    with_private_lock(rollups_lock(dir), .Exclusive, { =>
+        let store = read_rollups_file_checked(rollups_path(dir), true, now_secs)?
+        let folded = fold_logs_into_rollups(mut store, logs)
+        let pruned = prune_rollups(mut store, now_secs)
+        if folded || pruned { write_rollups_file(rollups_path(dir), store)? }
+    })?
+}
+
+priv fn visible_rollup(state: GatewayState, actor: User, entry: RollupEntry) -> bool {
+    if is_admin(actor.role) { return true }
+    let .Some(team) = team_index(state, entry.team_id) else { return false }
+    let .Some(role) = team_member_role(state.teams[team], actor.id) else { return false }
+    if is_team_admin_role(role) { return true }
+    let .Some(key) = key_index(state, entry.key_id) else { return false }
+    state.keys[key].team_id == entry.team_id && state.keys[key].owner_user_id == actor.id
+}
+
+test "rollups aggregate identical hourly dimensions and separate other dimensions" {
+    let first = RequestLog {
+        id: 1, key_id: 2, team_id: 3, model: "chat", status: 200,
+        timestamp: 7200, metadata_version: 1, latency_ms: 75,
+        failovers: 1, cache_status: "hit", prompt_tokens: 5,
+        completion_tokens: 7, total_tokens: 12, cost_microusd: 25,
+    }
+    let second = RequestLog {
+        id: 2, key_id: 2, team_id: 3, model: "chat", status: 200,
+        timestamp: 7260, metadata_version: 1, latency_ms: 125,
+        failovers: 2, cache_status: "hit", prompt_tokens: 3,
+        completion_tokens: 4, total_tokens: 7, cost_microusd: 5,
+    }
+    let other_team = RequestLog {
+        id: 3, key_id: 2, team_id: 4, model: "chat", status: 200,
+        timestamp: 7200, cache_status: "hit",
+    }
+    let other_key = RequestLog {
+        id: 4, key_id: 3, team_id: 3, model: "chat", status: 200,
+        timestamp: 7200, cache_status: "hit",
+    }
+    let other_model = RequestLog {
+        id: 5, key_id: 2, team_id: 3, model: "other", status: 200,
+        timestamp: 7200, cache_status: "hit",
+    }
+    let other_hour = RequestLog {
+        id: 6, key_id: 2, team_id: 3, model: "chat", status: 200,
+        timestamp: 10800, cache_status: "hit",
+    }
+    let store = RollupStore {}
+    assert fold_logs_into_rollups(mut store, [first, second, other_team, other_key, other_model, other_hour])
+    assert store.last_log_id == 6
+    assert store.entries.len() == 5
+    assert store.entries[0].requests == 2
+    assert store.entries[0].errors == 0
+    assert store.entries[0].failovers == 3
+    assert store.entries[0].cache_hits == 2
+    assert store.entries[0].prompt_tokens == 8
+    assert store.entries[0].completion_tokens == 11
+    assert store.entries[0].total_tokens == 19
+    assert store.entries[0].cost_microusd == 30
+    assert store.entries[0].latency_sum_ms == 200
+    assert store.entries[0].latency_samples == 2
+    assert store.entries[0].latency_hist.len() == 12
+    assert store.entries[0].latency_hist[1] == 1 && store.entries[0].latency_hist[2] == 1
+    assert store.entries[1].team_id == 4
+    assert store.entries[2].key_id == 3
+    assert store.entries[3].model == "other"
+    assert store.entries[4].hour_ts == 10800
+}
+
+test "single rollup folding skips duplicate and invalid log ids" {
+    let store = RollupStore {}
+    let log = RequestLog { id: 1, key_id: 2, team_id: 3, model: "chat", status: 200, timestamp: 3600 }
+    fold_log_into_rollups(mut store, log)
+    fold_log_into_rollups(mut store, log)
+    fold_log_into_rollups(mut store, RequestLog { id: 0, key_id: 2, team_id: 3, model: "chat", status: 200, timestamp: 3600 })
+    fold_log_into_rollups(mut store, RequestLog { id: 2, key_id: 2, team_id: 3, model: "chat", status: 200, timestamp: 0 })
+    assert store.last_log_id == 1
+    assert store.entries.len() == 1
+    assert store.entries[0].requests == 1
+}
+
+test "rollup updates deduplicate overlapping ids and fold out of order batches" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("rollups_dedup", { dir =>
+            let first = RequestLog { id: 1, key_id: 2, team_id: 3, model: "chat", status: 200, timestamp: 3600 }
+            let second = RequestLog { id: 2, key_id: 2, team_id: 3, model: "chat", status: 200, timestamp: 3601 }
+            let third = RequestLog { id: 3, key_id: 2, team_id: 3, model: "chat", status: 200, timestamp: 3602 }
+            let fourth = RequestLog { id: 4, key_id: 2, team_id: 3, model: "chat", status: 200, timestamp: 3603 }
+            update_rollups(dir, [second.clone(), first.clone()], 10000)?
+            let initial = load_rollups(dir)?
+            assert initial.last_log_id == 2
+            assert initial.entries.len() == 1 && initial.entries[0].requests == 2
+            update_rollups(dir, [first.clone(), second.clone(), fourth.clone(), third.clone()], 10000)?
+            let loaded = load_rollups(dir)?
+            assert loaded.last_log_id == 4
+            assert loaded.entries.len() == 1 && loaded.entries[0].requests == 4
+            let before = std.sys.Fs.read_text(rollups_path(dir))?
+            update_rollups(dir, [fourth.clone(), third.clone()], 10000)?
+            assert std.sys.Fs.read_text(rollups_path(dir))? == before
+        })?
+    }
+}
+
+test "rollups prune entries older than ninety days" {
+    let store = RollupStore {
+        entries: [
+            RollupEntry { hour_ts: 0, team_id: 1, key_id: 1, model: "old" },
+            RollupEntry { hour_ts: 10800, team_id: 1, key_id: 1, model: "boundary" },
+            RollupEntry { hour_ts: 21600, team_id: 1, key_id: 1, model: "recent" },
+        ],
+    }
+    let now = ROLLUP_RETENTION_SECS + 10800
+    assert prune_rollups(mut store, now)
+    assert store.entries.len() == 2
+    assert store.entries[0].hour_ts == 10800
+    assert store.entries[1].hour_ts == 21600
+    assert !prune_rollups(mut store, now)
+    let early = RollupStore {
+        entries: [RollupEntry { hour_ts: 0, team_id: 1, key_id: 1, model: "old" }],
+    }
+    assert !prune_rollups(mut early, ROLLUP_RETENTION_SECS)
+    assert early.entries.len() == 1
+}
+
+test "rollup latency histograms use nearest rank percentiles" {
+    let hist: Vec<u64> = [50, 40, 8, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    assert estimate_hist_percentile(hist, 50) == 50
+    assert estimate_hist_percentile(hist, 95) == 250
+    assert estimate_hist_percentile(hist, 99) == 180000
+    assert estimate_hist_percentile([], 50) == 0
+    assert estimate_hist_percentile([0, 0], 50) == 0
+    assert latency_hist_bucket(50) == 0
+    assert latency_hist_bucket(51) == 1
+    assert latency_hist_bucket(120000) == 10
+    assert latency_hist_bucket(120001) == 11
+    assert latency_hist_upper_ms(11) == 180000
+    let combined: Vec<u64> = [1]
+    add_latency_hist(mut combined, [2, 3])
+    assert combined.len() == 12
+    assert combined[0] == 3 && combined[1] == 3
+}
+
+test "rollup persistence round trips and recovers from corrupt JSON" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("rollups_persistence", { dir =>
+            let path = rollups_path(dir)
+            let store = RollupStore {
+                last_log_id: 7,
+                entries: [RollupEntry {
+                    hour_ts: 3600, team_id: 2, key_id: 3, model: "chat",
+                    requests: 4, latency_hist: [1, 2],
+                }],
+            }
+            write_rollups_file(path, store)?
+            let loaded = load_rollups(dir)?
+            assert loaded.version == 1 && loaded.last_log_id == 7
+            assert loaded.entries.len() == 1 && loaded.entries[0].requests == 4
+            assert loaded.entries[0].latency_hist.len() == 2
+            assert (std.sys.Fs.stat(path)?.mode & 63u16) == 0u16
+            assert (std.sys.Fs.stat(rollups_lock(dir))?.mode & 63u16) == 0u16
+            std.sys.Fs.write(path, std.bytes.of_str("{broken"))?
+            let recovered = load_rollups(dir)?
+            assert recovered.version == 1 && recovered.last_log_id == 0
+            assert recovered.entries.is_empty()
+            // Corrupt file is preserved on read and backed up before any write overwrites it.
+            assert std.sys.Fs.read_text(path)? == "{broken"
+            update_rollups(dir, [RequestLog { id: 9, key_id: 3, team_id: 2, model: "chat", status: 200, timestamp: 7200 }], 9000)?
+            let backup = "${path}.corrupt.9000"
+            assert std.sys.Fs.exists(backup)?
+            assert std.sys.Fs.read_text(backup)? == "{broken"
+            // A second corruption at the same timestamp must allocate a distinct suffix instead of overwriting.
+            std.sys.Fs.write(path, std.bytes.of_str("{broken2"))?
+            update_rollups(dir, [RequestLog { id: 10, key_id: 3, team_id: 2, model: "chat", status: 200, timestamp: 7200 }], 9000)?
+            let backup2 = "${path}.corrupt.9000.1"
+            assert std.sys.Fs.exists(backup2)?
+            assert std.sys.Fs.read_text(backup)? == "{broken"
+            assert std.sys.Fs.read_text(backup2)? == "{broken2"
+            let after = load_rollups(dir)?
+            assert after.last_log_id == 10 && after.entries.len() == 1
+            let missing = read_rollups_file(std.path.join(dir, "missing.json"))?
+            assert missing.entries.is_empty()
+        })?
+    }
+}
+
+test "visible rollups enforce global team and owner isolation" {
+    let state = GatewayState {
+        users: [],
+        sessions: [],
+        teams: [Team {
+            id: 10,
+            name: "team",
+            allowed_models: [],
+            members: [
+                TeamMember { user_id: 2, role: "admin" },
+                TeamMember { user_id: 3, role: "member" },
+                TeamMember { user_id: 4, role: "member" },
+            ],
+        }],
+        keys: [
+            VirtualKey { id: 20, team_id: 10, owner_user_id: 3, name: "mine", secret_hash: "hash", revoked: false },
+            VirtualKey { id: 21, team_id: 10, owner_user_id: 4, name: "theirs", secret_hash: "hash", revoked: false },
+        ],
+        audit_logs: [],
+    }
+    let global = User { id: 1, email: "", password_salt: "", password_hash: "", role: "admin" }
+    let lead = User { id: 2, email: "", password_salt: "", password_hash: "", role: "member" }
+    let owner = User { id: 3, email: "", password_salt: "", password_hash: "", role: "member" }
+    let other = User { id: 4, email: "", password_salt: "", password_hash: "", role: "member" }
+    let outsider = User { id: 5, email: "", password_salt: "", password_hash: "", role: "member" }
+    let mine = RollupEntry { hour_ts: 3600, team_id: 10, key_id: 20, model: "chat" }
+    let theirs = RollupEntry { hour_ts: 3600, team_id: 10, key_id: 21, model: "chat" }
+    assert visible_rollup(state, global, mine)
+    assert visible_rollup(state, lead, mine)
+    assert visible_rollup(state, owner, mine)
+    assert !visible_rollup(state, other, mine)
+    assert visible_rollup(state, other, theirs)
+    assert !visible_rollup(state, owner, theirs)
+    assert !visible_rollup(state, outsider, mine)
+}

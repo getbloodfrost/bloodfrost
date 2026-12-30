@@ -14,6 +14,48 @@ priv struct LogQuery {
     action: str = "",
     search: str = "",
     window: str = "24h",
+    provider: str = "",
+    upstream: str = "",
+    cache_status: str = "",
+    user_id: u64 = 0,
+    has_user_id: bool = false,
+    team_ids: Vec<u64> = [],
+    key_ids: Vec<u64> = [],
+    models: Vec<str> = [],
+    group_by: str = "team",
+    metric: str = "tokens",
+    top: u64 = 6,
+}
+
+priv fn parse_id_list(value: str, allow_zero: bool) -> Option<Vec<u64>> {
+    if value.is_empty() { return .None }
+    let ids: Vec<u64> = []
+    for part in value.split(",") {
+        let parsed: Option<u64> = try std.num.parse_u64(part)
+        let .Some(id) = parsed else { return .None }
+        if id == 0 && !allow_zero { return .None }
+        ids.push(id)
+    }
+    .Some(ids)
+}
+
+priv fn parse_string_list(value: str) -> Option<Vec<str>> {
+    if value.is_empty() { return .None }
+    let values: Vec<str> = []
+    for part in value.split(",") {
+        if part.is_empty() { return .None }
+        values.push(part.clone())
+    }
+    .Some(values)
+}
+
+priv fn valid_group_by(value: str) -> bool {
+    value == "team" || value == "key" || value == "model" || value == "provider"
+        || value == "upstream" || value == "user" || value == "outcome" || value == "none"
+}
+
+priv fn valid_metric(value: str) -> bool {
+    value == "tokens" || value == "requests" || value == "errors" || value == "cost"
 }
 
 priv fn log_query(query: str) -> Option<LogQuery> {
@@ -28,11 +70,27 @@ priv fn log_query(query: str) -> Option<LogQuery> {
         else if key == "action" { q.action = value.clone() }
         else if key == "search" { q.search = std.text.ascii_lower_str(value) }
         else if key == "window" { q.window = value.clone() }
-        else if key == "page_format" && value == "envelope" { continue }
+        else if key == "provider" { q.provider = value.clone() }
+        else if key == "upstream" { q.upstream = value.clone() }
+        else if key == "cache_status" { q.cache_status = value.clone() }
+        else if key == "group_by" { q.group_by = value.clone() }
+        else if key == "metric" { q.metric = value.clone() }
+        else if key == "team_ids" {
+            let .Some(ids) = parse_id_list(value, false) else { return .None }
+            q.team_ids = ids
+        } else if key == "key_ids" {
+            let .Some(ids) = parse_id_list(value, true) else { return .None }
+            q.key_ids = ids
+        } else if key == "models" {
+            let .Some(models) = parse_string_list(value) else { return .None }
+            q.models = models
+        } else if key == "page_format" && value == "envelope" { continue }
         else {
             let parsed: Option<u64> = try std.num.parse_u64(value)
             let .Some(n) = parsed else { return .None }
-            if key == "since" { q.since = n }
+            if key == "user_id" { q.user_id = n; q.has_user_id = true }
+            else if key == "top" { q.top = if n < 1 { 1 } else if n > 12 { 12 } else { n } }
+            else if key == "since" { q.since = n }
             else if key == "until" { q.until = n }
             else if n == 0 { return .None }
             else if key == "limit" { q.limit = if n > 100 { 100 } else { n } }
@@ -43,7 +101,13 @@ priv fn log_query(query: str) -> Option<LogQuery> {
             else { return .None }
         }
     }
+    if !valid_group_by(q.group_by) || !valid_metric(q.metric) { return .None }
     .Some(q)
+}
+
+priv fn key_owner_id(state: GatewayState, key_id: u64) -> u64 {
+    if key_index(state, key_id) is .Some(at) { return state.keys[at].owner_user_id }
+    0
 }
 
 priv fn visible_log(state: GatewayState, actor: User, entry: RequestLog) -> bool {
@@ -55,12 +119,58 @@ priv fn visible_log(state: GatewayState, actor: User, entry: RequestLog) -> bool
     state.keys[key].team_id == entry.team_id && state.keys[key].owner_user_id == actor.id
 }
 
-priv fn matches_log(q: LogQuery, log: RequestLog) -> bool {
+priv fn normalized_provider(value: str) -> str {
+    if value.is_empty() { "unknown" } else { value.clone() }
+}
+
+priv fn normalized_upstream(value: str) -> str {
+    if value.is_empty() { "(cache/local)" } else { value.clone() }
+}
+
+priv fn normalized_cache_status(value: str) -> str {
+    if value.is_empty() { "none" } else { value.clone() }
+}
+
+priv fn matches_user_filter(state: GatewayState, key_id: u64, q: LogQuery) -> bool {
+    if !q.has_user_id { return true }
+    if q.user_id == 0 {
+        if key_id == 0 { return true }
+        if key_index(state, key_id) is .Some(at) { return state.keys[at].owner_user_id == 0 }
+        return false
+    }
+    key_owner_id(state, key_id) == q.user_id
+}
+
+priv fn matches_log(state: GatewayState, q: LogQuery, log: RequestLog) -> bool {
     (q.team_id == 0 || q.team_id == log.team_id) && (q.key_id == 0 || q.key_id == log.key_id)
         && (q.model.is_empty() || q.model == log.model) && (q.status == 0 || q.status == log.status)
-        && (q.outcome.is_empty() || q.outcome == log.outcome)
+        && (q.outcome.is_empty() || q.outcome == normalized_log_outcome(log))
+        && (q.provider.is_empty() || q.provider == normalized_provider(log.provider))
+        && (q.upstream.is_empty() || q.upstream == normalized_upstream(log.upstream))
+        && (q.cache_status.is_empty() || q.cache_status == normalized_cache_status(log.cache_status))
+        && (q.team_ids.is_empty() || q.team_ids.contains(log.team_id))
+        && (q.key_ids.is_empty() || q.key_ids.contains(log.key_id))
+        && (q.models.is_empty() || q.models.contains(log.model))
+        && matches_user_filter(state, log.key_id, q)
         && log.timestamp >= q.since && log.timestamp <= q.until
         && (q.search.is_empty() || std.text.ascii_lower_str(std.json.encode(log)).contains(q.search))
+}
+
+priv fn matches_rollup(state: GatewayState, q: LogQuery, entry: RollupEntry) -> bool {
+    let outcome = if entry.outcome.is_empty() { "ok" } else { entry.outcome.clone() }
+    q.status == 0
+        && (q.team_id == 0 || q.team_id == entry.team_id) && (q.key_id == 0 || q.key_id == entry.key_id)
+        && (q.model.is_empty() || q.model == entry.model)
+        && (q.outcome.is_empty() || q.outcome == outcome)
+        && (q.provider.is_empty() || q.provider == normalized_provider(entry.provider))
+        && (q.upstream.is_empty() || q.upstream == normalized_upstream(entry.upstream))
+        && (q.cache_status.is_empty() || q.cache_status == normalized_cache_status(entry.cache_status))
+        && (q.team_ids.is_empty() || q.team_ids.contains(entry.team_id))
+        && (q.key_ids.is_empty() || q.key_ids.contains(entry.key_id))
+        && (q.models.is_empty() || q.models.contains(entry.model))
+        && matches_user_filter(state, entry.key_id, q)
+        && entry.hour_ts >= q.since && sat_add_u64(entry.hour_ts, 3599) <= q.until
+        && (q.search.is_empty() || std.text.ascii_lower_str(std.json.encode(entry)).contains(q.search))
 }
 
 @derive(Copy)
@@ -70,8 +180,779 @@ priv struct LogRow {
     id: u64,
 }
 
-// Cursor position follows the same order as the response, even for imported
-// records whose timestamps are out of allocation order.
+@derive(std.Json)
+priv struct TimeBucket {
+    timestamp: u64,
+    requests: u64 = 0,
+    errors: u64 = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    latency_avg_ms: u64 = 0,
+    latency_samples: u64 = 0,
+    latency_p50_ms: u64 = 0,
+    latency_p95_ms: u64 = 0,
+    cache_hits: u64 = 0,
+    failovers: u64 = 0,
+    cost_microusd: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ModelStats {
+    model: str,
+    requests: u64 = 0,
+    errors: u64 = 0,
+    total_tokens: u64 = 0,
+    latency_avg_ms: u64 = 0,
+    latency_samples: u64 = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    error_rate: f64 = 0.0,
+    latency_p50_ms: u64 = 0,
+    latency_p95_ms: u64 = 0,
+    failovers: u64 = 0,
+    cache_hits: u64 = 0,
+    cost_microusd: u64 = 0,
+    cost_usd: f64 = 0.0,
+}
+
+@derive(std.Json)
+priv struct Summary {
+    requests: u64 = 0,
+    errors: u64 = 0,
+    error_rate: f64 = 0.0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    latency_avg_ms: u64 = 0,
+    latency_p50_ms: u64 = 0,
+    latency_p95_ms: u64 = 0,
+    failovers: u64 = 0,
+    latency_p99_ms: u64 = 0,
+    cache_hits: u64 = 0,
+    cache_hit_rate: f64 = 0.0,
+    cost_microusd: u64 = 0,
+    cost_usd: f64 = 0.0,
+    active_teams: u64 = 0,
+    active_keys: u64 = 0,
+    active_models: u64 = 0,
+    rollup_backed: bool = false,
+}
+
+@derive(std.Json)
+priv struct DimensionStats {
+    key: str,
+    id: u64 = 0,
+    label: str,
+    sublabel: str = "",
+    team_id: u64 = 0,
+    requests: u64 = 0,
+    errors: u64 = 0,
+    error_rate: f64 = 0.0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    cost_microusd: u64 = 0,
+    cost_usd: f64 = 0.0,
+    latency_avg_ms: u64 = 0,
+    latency_p50_ms: u64 = 0,
+    latency_p95_ms: u64 = 0,
+    latency_samples: u64 = 0,
+    failovers: u64 = 0,
+    cache_hits: u64 = 0,
+}
+
+@derive(Copy, std.Json)
+priv struct GroupedPoint {
+    requests: u64 = 0,
+    errors: u64 = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    cost_microusd: u64 = 0,
+    latency_avg_ms: u64 = 0,
+    latency_samples: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct GroupedSeries {
+    key: str,
+    id: u64 = 0,
+    label: str,
+    sublabel: str = "",
+    is_other: bool = false,
+    requests: u64 = 0,
+    errors: u64 = 0,
+    total_tokens: u64 = 0,
+    cost_microusd: u64 = 0,
+    points: Vec<GroupedPoint> = [],
+}
+
+@derive(std.Json)
+priv struct TimeSeries {
+    window: str,
+    bucket_seconds: u64,
+    coverage_start: u64,
+    retention_limit: u64 = LOG_RETENTION,
+    partial: bool,
+    summary: Summary = Summary {},
+    by_model: Vec<ModelStats> = [],
+    buckets: Vec<TimeBucket> = [],
+    group_by: str = "team",
+    by_team: Vec<DimensionStats> = [],
+    by_key: Vec<DimensionStats> = [],
+    by_provider: Vec<DimensionStats> = [],
+    by_upstream: Vec<DimensionStats> = [],
+    by_user: Vec<DimensionStats> = [],
+    by_outcome: Vec<DimensionStats> = [],
+    by_cache_status: Vec<DimensionStats> = [],
+    grouped_series: Vec<GroupedSeries> = [],
+}
+
+priv struct AnalyticsRecord {
+    timestamp: u64,
+    team_id: u64,
+    key_id: u64,
+    model: str,
+    provider: str,
+    upstream: str,
+    outcome: str,
+    cache_status: str,
+    requests: u64,
+    errors: u64,
+    failovers: u64,
+    cache_hits: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    cost_microusd: u64,
+    latency_sum_ms: u64,
+    latency_samples: u64,
+    latency_hist: Vec<u64>,
+    exact_latencies: Vec<u64>,
+}
+
+priv struct AnalyticsAccumulator {
+    requests: u64 = 0,
+    errors: u64 = 0,
+    failovers: u64 = 0,
+    cache_hits: u64 = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    cost_microusd: u64 = 0,
+    latency_sum_ms: u64 = 0,
+    latency_samples: u64 = 0,
+    exact_latencies: Vec<u64> = [],
+    latency_hist: Vec<u64> = [],
+    rollup_contributed: bool = false,
+}
+
+priv struct DimensionAccumulator {
+    key: str,
+    id: u64,
+    label: str,
+    sublabel: str,
+    team_id: u64,
+    values: AnalyticsAccumulator,
+}
+
+priv struct GroupedAccumulator {
+    dimension: DimensionAccumulator,
+    points: Vec<AnalyticsAccumulator>,
+    metric_value: u64,
+}
+
+priv fn analytics_from_log(log: RequestLog) -> AnalyticsRecord {
+    let exact: Vec<u64> = []
+    let hist: Vec<u64> = []
+    let latency_sum = if has_latency_sample(log) { log.latency_ms } else { 0u64 }
+    if has_latency_sample(log) { exact.push(log.latency_ms) }
+    AnalyticsRecord {
+        timestamp: log.timestamp,
+        team_id: log.team_id,
+        key_id: log.key_id,
+        model: log.model.clone(),
+        provider: log.provider.clone(),
+        upstream: log.upstream.clone(),
+        outcome: normalized_log_outcome(log),
+        cache_status: log.cache_status.clone(),
+        requests: 1,
+        errors: if is_log_error(log) { 1 } else { 0 },
+        failovers: log.failovers,
+        cache_hits: if log.cache_status == "hit" { 1 } else { 0 },
+        prompt_tokens: log.prompt_tokens,
+        completion_tokens: log.completion_tokens,
+        total_tokens: log.total_tokens,
+        cost_microusd: log.cost_microusd,
+        latency_sum_ms: latency_sum,
+        latency_samples: if has_latency_sample(log) { 1 } else { 0 },
+        latency_hist: hist,
+        exact_latencies: exact,
+    }
+}
+
+priv fn analytics_from_rollup(entry: RollupEntry) -> AnalyticsRecord {
+    let outcome = if !entry.outcome.is_empty() { entry.outcome.clone() } else if entry.errors > 0 { "error" } else { "ok" }
+    AnalyticsRecord {
+        timestamp: entry.hour_ts,
+        team_id: entry.team_id,
+        key_id: entry.key_id,
+        model: entry.model.clone(),
+        provider: entry.provider.clone(),
+        upstream: entry.upstream.clone(),
+        outcome: outcome,
+        cache_status: entry.cache_status.clone(),
+        requests: entry.requests,
+        errors: entry.errors,
+        failovers: entry.failovers,
+        cache_hits: entry.cache_hits,
+        prompt_tokens: entry.prompt_tokens,
+        completion_tokens: entry.completion_tokens,
+        total_tokens: entry.total_tokens,
+        cost_microusd: entry.cost_microusd,
+        latency_sum_ms: entry.latency_sum_ms,
+        latency_samples: entry.latency_samples,
+        latency_hist: entry.latency_hist.clone(),
+        exact_latencies: [],
+    }
+}
+
+priv fn add_record(mut acc: AnalyticsAccumulator, record: AnalyticsRecord, rollup: bool) {
+    acc.requests = sat_add_u64(acc.requests, record.requests)
+    acc.errors = sat_add_u64(acc.errors, record.errors)
+    acc.failovers = sat_add_u64(acc.failovers, record.failovers)
+    acc.cache_hits = sat_add_u64(acc.cache_hits, record.cache_hits)
+    acc.prompt_tokens = sat_add_u64(acc.prompt_tokens, record.prompt_tokens)
+    acc.completion_tokens = sat_add_u64(acc.completion_tokens, record.completion_tokens)
+    acc.total_tokens = sat_add_u64(acc.total_tokens, record.total_tokens)
+    acc.cost_microusd = sat_add_u64(acc.cost_microusd, record.cost_microusd)
+    acc.latency_sum_ms = sat_add_u64(acc.latency_sum_ms, record.latency_sum_ms)
+    acc.latency_samples = sat_add_u64(acc.latency_samples, record.latency_samples)
+    if rollup {
+        acc.rollup_contributed = true
+        add_latency_hist(mut acc.latency_hist, record.latency_hist)
+    } else {
+        for i in 0..record.exact_latencies.len() {
+            let ms = record.exact_latencies[i]
+            acc.exact_latencies.push(ms)
+            ensure_hist_len(mut acc.latency_hist)
+            let bucket = latency_hist_bucket(ms)
+            acc.latency_hist[bucket] = sat_add_u64(acc.latency_hist[bucket], 1)
+        }
+    }
+}
+
+priv fn merge_accumulator(mut dst: AnalyticsAccumulator, src: AnalyticsAccumulator) {
+    dst.requests = sat_add_u64(dst.requests, src.requests)
+    dst.errors = sat_add_u64(dst.errors, src.errors)
+    dst.failovers = sat_add_u64(dst.failovers, src.failovers)
+    dst.cache_hits = sat_add_u64(dst.cache_hits, src.cache_hits)
+    dst.prompt_tokens = sat_add_u64(dst.prompt_tokens, src.prompt_tokens)
+    dst.completion_tokens = sat_add_u64(dst.completion_tokens, src.completion_tokens)
+    dst.total_tokens = sat_add_u64(dst.total_tokens, src.total_tokens)
+    dst.cost_microusd = sat_add_u64(dst.cost_microusd, src.cost_microusd)
+    dst.latency_sum_ms = sat_add_u64(dst.latency_sum_ms, src.latency_sum_ms)
+    dst.latency_samples = sat_add_u64(dst.latency_samples, src.latency_samples)
+    for i in 0..src.exact_latencies.len() { dst.exact_latencies.push(src.exact_latencies[i]) }
+    add_latency_hist(mut dst.latency_hist, src.latency_hist)
+    if src.rollup_contributed { dst.rollup_contributed = true }
+}
+
+priv fn nearest_rank(samples: Vec<u64>, pct: u64) -> u64 {
+    if samples.is_empty() { return 0 }
+    let sorted = samples.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let rank = saturating_add_u64(n * pct, 99) / 100
+    sorted[rank - 1]
+}
+
+priv fn latency_values(acc: AnalyticsAccumulator) -> (u64, u64, u64, u64) {
+    let avg = if acc.latency_samples > 0 { acc.latency_sum_ms / acc.latency_samples } else { 0u64 }
+    let p50 = if !acc.rollup_contributed && !acc.exact_latencies.is_empty() {
+        nearest_rank(acc.exact_latencies, 50)
+    } else {
+        estimate_hist_percentile(acc.latency_hist, 50)
+    }
+    let p95 = if !acc.rollup_contributed && !acc.exact_latencies.is_empty() {
+        nearest_rank(acc.exact_latencies, 95)
+    } else {
+        estimate_hist_percentile(acc.latency_hist, 95)
+    }
+    let p99 = if !acc.rollup_contributed && !acc.exact_latencies.is_empty() {
+        nearest_rank(acc.exact_latencies, 99)
+    } else {
+        estimate_hist_percentile(acc.latency_hist, 99)
+    }
+    (avg, p50, p95, p99)
+}
+
+priv fn team_label(state: GatewayState, id: u64) -> str {
+    if id == 0 { return "Unassigned" }
+    if team_index(state, id) is .Some(at) && !state.teams[at].name.is_empty() {
+        return state.teams[at].name.clone()
+    }
+    "Team #${id}"
+}
+
+priv fn key_label(state: GatewayState, id: u64) -> str {
+    if id == 0 { return "System" }
+    if key_index(state, id) is .Some(at) && !state.keys[at].name.is_empty() {
+        return state.keys[at].name.clone()
+    }
+    "Key #${id}"
+}
+
+priv fn key_sublabel(state: GatewayState, id: u64, fallback_team_id: u64) -> str {
+    if key_index(state, id) is .Some(at) {
+        if !state.keys[at].key_prefix.is_empty() { return state.keys[at].key_prefix.clone() }
+        return team_label(state, state.keys[at].team_id)
+    }
+    team_label(state, fallback_team_id)
+}
+
+priv fn user_label(state: GatewayState, actor: User, uid: u64) -> str {
+    if uid == 0 { return "Shared" }
+    if is_admin(actor.role) || uid == actor.id {
+        for user in state.users {
+            if user.id == uid && !user.email.is_empty() { return user.email.clone() }
+        }
+    }
+    "User #${uid}"
+}
+
+priv fn dimension_for_record(state: GatewayState, actor: User, record: AnalyticsRecord, kind: str) -> DimensionAccumulator {
+    if kind == "team" {
+        return DimensionAccumulator {
+            key: decimal(record.team_id), id: record.team_id, label: team_label(state, record.team_id),
+            sublabel: "", team_id: record.team_id, values: AnalyticsAccumulator {},
+        }
+    }
+    if kind == "key" {
+        let team_id = if key_index(state, record.key_id) is .Some(at) { state.keys[at].team_id } else { record.team_id }
+        return DimensionAccumulator {
+            key: decimal(record.key_id), id: record.key_id, label: key_label(state, record.key_id),
+            sublabel: key_sublabel(state, record.key_id, record.team_id), team_id: team_id,
+            values: AnalyticsAccumulator {},
+        }
+    }
+    if kind == "model" {
+        return DimensionAccumulator {
+            key: record.model.clone(), id: 0, label: record.model.clone(), sublabel: "", team_id: 0,
+            values: AnalyticsAccumulator {},
+        }
+    }
+    if kind == "provider" {
+        let key = normalized_provider(record.provider)
+        return DimensionAccumulator {
+            key: key.clone(), id: 0, label: key, sublabel: "", team_id: 0, values: AnalyticsAccumulator {},
+        }
+    }
+    if kind == "upstream" {
+        let key = normalized_upstream(record.upstream)
+        return DimensionAccumulator {
+            key: key.clone(), id: 0, label: key, sublabel: record.provider.clone(), team_id: 0,
+            values: AnalyticsAccumulator {},
+        }
+    }
+    if kind == "user" {
+        if record.key_id > 0 && key_index(state, record.key_id).is_none() {
+            return DimensionAccumulator {
+                key: "deleted", id: 0, label: "Deleted key", sublabel: "", team_id: 0,
+                values: AnalyticsAccumulator {},
+            }
+        }
+        let uid = key_owner_id(state, record.key_id)
+        let key = if uid == 0 { "shared" } else { decimal(uid) }
+        return DimensionAccumulator {
+            key: key, id: uid, label: user_label(state, actor, uid), sublabel: "", team_id: 0,
+            values: AnalyticsAccumulator {},
+        }
+    }
+    if kind == "outcome" {
+        let key = if record.outcome.is_empty() { "ok" } else { record.outcome.clone() }
+        return DimensionAccumulator {
+            key: key.clone(), id: 0, label: key, sublabel: "", team_id: 0, values: AnalyticsAccumulator {},
+        }
+    }
+    if kind == "cache_status" {
+        let key = normalized_cache_status(record.cache_status)
+        return DimensionAccumulator {
+            key: key.clone(), id: 0, label: key, sublabel: "", team_id: 0, values: AnalyticsAccumulator {},
+        }
+    }
+    DimensionAccumulator {
+        key: record.model.clone(), id: 0, label: record.model.clone(), sublabel: "", team_id: 0,
+        values: AnalyticsAccumulator {},
+    }
+}
+
+priv fn add_dimension_record(mut dimensions: Vec<DimensionAccumulator>, state: GatewayState, actor: User,
+    record: AnalyticsRecord, kind: str, rollup: bool) {
+    let candidate = dimension_for_record(state, actor, record, kind)
+    let at = for i in 0..dimensions.len() {
+        if dimensions[i].key == candidate.key && dimensions[i].id == candidate.id { break i }
+    } else { dimensions.len() }
+    if at == dimensions.len() { dimensions.push(candidate) }
+    add_record(mut dimensions[at].values, record, rollup)
+}
+
+priv fn add_grouped_record(mut grouped: Vec<GroupedAccumulator>, state: GatewayState, actor: User,
+    record: AnalyticsRecord, kind: str, bucket: u64, count: u64, rollup: bool) {
+    let candidate = dimension_for_record(state, actor, record, kind)
+    let at = for i in 0..grouped.len() {
+        if grouped[i].dimension.key == candidate.key && grouped[i].dimension.id == candidate.id { break i }
+    } else { grouped.len() }
+    if at == grouped.len() {
+        let points: Vec<AnalyticsAccumulator> = []
+        for _ in 0..count { points.push(AnalyticsAccumulator {}) }
+        grouped.push(GroupedAccumulator { dimension: candidate, points: points, metric_value: 0 })
+    }
+    add_record(mut grouped[at].dimension.values, record, rollup)
+    add_record(mut grouped[at].points[bucket], record, rollup)
+}
+
+priv fn dimension_order(a: DimensionAccumulator, b: DimensionAccumulator) -> Ordering {
+    if a.values.total_tokens > b.values.total_tokens { return Ordering.Less }
+    if a.values.total_tokens < b.values.total_tokens { return Ordering.Greater }
+    if a.values.requests > b.values.requests { return Ordering.Less }
+    if a.values.requests < b.values.requests { return Ordering.Greater }
+    if a.label < b.label { return Ordering.Less }
+    if a.label > b.label { return Ordering.Greater }
+    if a.key < b.key { return Ordering.Less }
+    if a.key > b.key { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn sort_dimensions(mut dimensions: Vec<DimensionAccumulator>) {
+    dimensions.sort_by({ a, b => dimension_order(a, b) })
+}
+
+priv fn grouped_metric_value(acc: AnalyticsAccumulator, metric: str) -> u64 {
+    if metric == "requests" { return acc.requests }
+    if metric == "errors" { return acc.errors }
+    if metric == "cost" { return acc.cost_microusd }
+    acc.total_tokens
+}
+
+priv fn grouped_order(a: GroupedAccumulator, b: GroupedAccumulator) -> Ordering {
+    if a.metric_value > b.metric_value { return Ordering.Less }
+    if a.metric_value < b.metric_value { return Ordering.Greater }
+    if a.dimension.values.total_tokens > b.dimension.values.total_tokens { return Ordering.Less }
+    if a.dimension.values.total_tokens < b.dimension.values.total_tokens { return Ordering.Greater }
+    if a.dimension.values.requests > b.dimension.values.requests { return Ordering.Less }
+    if a.dimension.values.requests < b.dimension.values.requests { return Ordering.Greater }
+    if a.dimension.label < b.dimension.label { return Ordering.Less }
+    if a.dimension.label > b.dimension.label { return Ordering.Greater }
+    if a.dimension.key < b.dimension.key { return Ordering.Less }
+    if a.dimension.key > b.dimension.key { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn sort_grouped(mut grouped: Vec<GroupedAccumulator>, metric: str) {
+    for i in 0..grouped.len() {
+        grouped[i].metric_value = grouped_metric_value(grouped[i].dimension.values, metric)
+    }
+    grouped.sort_by({ a, b => grouped_order(a, b) })
+}
+
+priv fn summary_from_acc(acc: AnalyticsAccumulator) -> Summary {
+    let (avg, p50, p95, p99) = latency_values(acc)
+    Summary {
+        requests: acc.requests,
+        errors: acc.errors,
+        error_rate: if acc.requests > 0 { acc.errors.to_f64() / acc.requests.to_f64() } else { 0.0 },
+        prompt_tokens: acc.prompt_tokens,
+        completion_tokens: acc.completion_tokens,
+        total_tokens: acc.total_tokens,
+        latency_avg_ms: avg,
+        latency_p50_ms: p50,
+        latency_p95_ms: p95,
+        failovers: acc.failovers,
+        latency_p99_ms: p99,
+        cache_hits: acc.cache_hits,
+        cache_hit_rate: if acc.requests > 0 { acc.cache_hits.to_f64() / acc.requests.to_f64() } else { 0.0 },
+        cost_microusd: acc.cost_microusd,
+        cost_usd: microusd_to_usd(acc.cost_microusd),
+    }
+}
+
+priv fn bucket_from_acc(timestamp: u64, acc: AnalyticsAccumulator) -> TimeBucket {
+    let (avg, p50, p95, _) = latency_values(acc)
+    TimeBucket {
+        timestamp: timestamp,
+        requests: acc.requests,
+        errors: acc.errors,
+        prompt_tokens: acc.prompt_tokens,
+        completion_tokens: acc.completion_tokens,
+        total_tokens: acc.total_tokens,
+        latency_avg_ms: avg,
+        latency_samples: acc.latency_samples,
+        latency_p50_ms: p50,
+        latency_p95_ms: p95,
+        cache_hits: acc.cache_hits,
+        failovers: acc.failovers,
+        cost_microusd: acc.cost_microusd,
+    }
+}
+
+priv fn model_from_dimension(dim: DimensionAccumulator) -> ModelStats {
+    let (avg, p50, p95, _) = latency_values(dim.values)
+    ModelStats {
+        model: dim.key.clone(),
+        requests: dim.values.requests,
+        errors: dim.values.errors,
+        total_tokens: dim.values.total_tokens,
+        latency_avg_ms: avg,
+        latency_samples: dim.values.latency_samples,
+        prompt_tokens: dim.values.prompt_tokens,
+        completion_tokens: dim.values.completion_tokens,
+        error_rate: if dim.values.requests > 0 { dim.values.errors.to_f64() / dim.values.requests.to_f64() } else { 0.0 },
+        latency_p50_ms: p50,
+        latency_p95_ms: p95,
+        failovers: dim.values.failovers,
+        cache_hits: dim.values.cache_hits,
+        cost_microusd: dim.values.cost_microusd,
+        cost_usd: microusd_to_usd(dim.values.cost_microusd),
+    }
+}
+
+priv fn dimension_from_acc(dim: DimensionAccumulator) -> DimensionStats {
+    let (avg, p50, p95, _) = latency_values(dim.values)
+    DimensionStats {
+        key: dim.key.clone(),
+        id: dim.id,
+        label: dim.label.clone(),
+        sublabel: dim.sublabel.clone(),
+        team_id: dim.team_id,
+        requests: dim.values.requests,
+        errors: dim.values.errors,
+        error_rate: if dim.values.requests > 0 { dim.values.errors.to_f64() / dim.values.requests.to_f64() } else { 0.0 },
+        prompt_tokens: dim.values.prompt_tokens,
+        completion_tokens: dim.values.completion_tokens,
+        total_tokens: dim.values.total_tokens,
+        cost_microusd: dim.values.cost_microusd,
+        cost_usd: microusd_to_usd(dim.values.cost_microusd),
+        latency_avg_ms: avg,
+        latency_p50_ms: p50,
+        latency_p95_ms: p95,
+        latency_samples: dim.values.latency_samples,
+        failovers: dim.values.failovers,
+        cache_hits: dim.values.cache_hits,
+    }
+}
+
+priv fn point_from_acc(acc: AnalyticsAccumulator) -> GroupedPoint {
+    let (avg, _, _, _) = latency_values(acc)
+    GroupedPoint {
+        requests: acc.requests,
+        errors: acc.errors,
+        prompt_tokens: acc.prompt_tokens,
+        completion_tokens: acc.completion_tokens,
+        total_tokens: acc.total_tokens,
+        cost_microusd: acc.cost_microusd,
+        latency_avg_ms: avg,
+        latency_samples: acc.latency_samples,
+    }
+}
+
+priv fn grouped_from_acc(grouped: GroupedAccumulator, other: bool) -> GroupedSeries {
+    let points: Vec<GroupedPoint> = []
+    for i in 0..grouped.points.len() { points.push(point_from_acc(grouped.points[i])) }
+    GroupedSeries {
+        key: grouped.dimension.key.clone(),
+        id: grouped.dimension.id,
+        label: grouped.dimension.label.clone(),
+        sublabel: grouped.dimension.sublabel.clone(),
+        is_other: other,
+        requests: grouped.dimension.values.requests,
+        errors: grouped.dimension.values.errors,
+        total_tokens: grouped.dimension.values.total_tokens,
+        cost_microusd: grouped.dimension.values.cost_microusd,
+        points: points,
+    }
+}
+
+priv fn timeseries_with_rollups(state: GatewayState, actor: User, logs: Vec<RequestLog>, rows: Vec<LogRow>,
+    rollups: RollupStore, q: LogQuery, coverage: u64, now: u64, limit: u64) -> str {
+    let (step, count) = if q.window == "1h" { (60u64, 60u64) }
+        else if q.window == "24h" { (3600u64, 24u64) }
+        else if q.window == "7d" { (21600u64, 28u64) }
+        else if q.window == "30d" { (86400u64, 30u64) }
+        else { return json_error("400 Bad Request", "invalid_window", "unknown time window") }
+    let start = if now >= step * count { now - step * count + 1 } else { 0u64 }
+    let summary = AnalyticsAccumulator {}
+    let bucket_accs: Vec<AnalyticsAccumulator> = []
+    for _ in 0..count { bucket_accs.push(AnalyticsAccumulator {}) }
+    let models: Vec<DimensionAccumulator> = []
+    let teams: Vec<DimensionAccumulator> = []
+    let keys: Vec<DimensionAccumulator> = []
+    let providers: Vec<DimensionAccumulator> = []
+    let upstreams: Vec<DimensionAccumulator> = []
+    let users: Vec<DimensionAccumulator> = []
+    let outcomes: Vec<DimensionAccumulator> = []
+    let cache_statuses: Vec<DimensionAccumulator> = []
+    let grouped: Vec<GroupedAccumulator> = []
+    let used_any_rollup = false
+
+    let can_use_rollups = q.window != "1h" && q.status == 0 && q.search.is_empty() && !rollups.entries.is_empty()
+    let min_retained_id = 0u64
+    let max_retained_id = 0u64
+    for log in logs {
+        if log.id > 0 {
+            if min_retained_id == 0 || log.id < min_retained_id { min_retained_id = log.id }
+            if log.id > max_retained_id { max_retained_id = log.id }
+        }
+    }
+    let has_evicted_history = min_retained_id > 1 || rollups.last_log_id > max_retained_id
+    let raw_hour_counts = Map.new<u64, u64>()
+    let rollup_hour_counts = Map.new<u64, u64>()
+    let rollup_hours = Set.new<u64>()
+    if can_use_rollups {
+        for row in rows {
+            if row.index >= logs.len() || row.timestamp < start || row.timestamp > now || row.timestamp == 0 { continue }
+            let log = logs[row.index]
+            if !visible_log(state, actor, log) || !matches_log(state, q, log) { continue }
+            let h = (row.timestamp / 3600) * 3600
+            let prev = raw_hour_counts.lookup(h) ?? 0u64
+            raw_hour_counts.insert(h, sat_add_u64(prev, 1))
+        }
+        for entry in rollups.entries {
+            if !visible_rollup(state, actor, entry) || entry.hour_ts < start || entry.hour_ts > now || entry.hour_ts == 0 { continue }
+            if !matches_rollup(state, q, entry) { continue }
+            let prev = rollup_hour_counts.lookup(entry.hour_ts) ?? 0u64
+            rollup_hour_counts.insert(entry.hour_ts, sat_add_u64(prev, entry.requests))
+        }
+        for h in rollup_hour_counts.keys_view() {
+            let r_cnt = raw_hour_counts.lookup(h) ?? 0u64
+            let u_cnt = rollup_hour_counts.lookup(h) ?? 0u64
+            if r_cnt == 0 || (has_evicted_history && u_cnt > r_cnt) {
+                let _ = rollup_hours.insert(h)
+            }
+        }
+    }
+
+    for row in rows {
+        if row.index >= logs.len() || row.timestamp < start || row.timestamp > now || row.timestamp == 0 { continue }
+        let h = (row.timestamp / 3600) * 3600
+        if rollup_hours.contains(h) { continue }
+        let log = logs[row.index]
+        if !visible_log(state, actor, log) || !matches_log(state, q, log) { continue }
+        let bucket = (row.timestamp - start) / step
+        if bucket >= count { continue }
+        let record = analytics_from_log(log)
+        add_record(mut summary, record, false)
+        add_record(mut bucket_accs[bucket], record, false)
+        add_dimension_record(mut models, state, actor, record, "model", false)
+        add_dimension_record(mut teams, state, actor, record, "team", false)
+        add_dimension_record(mut keys, state, actor, record, "key", false)
+        add_dimension_record(mut providers, state, actor, record, "provider", false)
+        add_dimension_record(mut upstreams, state, actor, record, "upstream", false)
+        add_dimension_record(mut users, state, actor, record, "user", false)
+        add_dimension_record(mut outcomes, state, actor, record, "outcome", false)
+        add_dimension_record(mut cache_statuses, state, actor, record, "cache_status", false)
+        if q.group_by != "none" {
+            add_grouped_record(mut grouped, state, actor, record, q.group_by, bucket, count, false)
+        }
+    }
+
+    let effective_coverage = coverage
+    if can_use_rollups {
+        for entry in rollups.entries {
+            if !visible_rollup(state, actor, entry) || entry.hour_ts == 0 { continue }
+            if effective_coverage == 0 || entry.hour_ts < effective_coverage { effective_coverage = entry.hour_ts }
+        }
+        for entry in rollups.entries {
+            if !visible_rollup(state, actor, entry) || entry.hour_ts == 0
+                || entry.hour_ts < start || entry.hour_ts > now { continue }
+            if !rollup_hours.contains(entry.hour_ts) { continue }
+            if !matches_rollup(state, q, entry) { continue }
+            let bucket = (entry.hour_ts - start) / step
+            if bucket >= count { continue }
+            let record = analytics_from_rollup(entry)
+            add_record(mut summary, record, true)
+            add_record(mut bucket_accs[bucket], record, true)
+            add_dimension_record(mut models, state, actor, record, "model", true)
+            add_dimension_record(mut teams, state, actor, record, "team", true)
+            add_dimension_record(mut keys, state, actor, record, "key", true)
+            add_dimension_record(mut providers, state, actor, record, "provider", true)
+            add_dimension_record(mut upstreams, state, actor, record, "upstream", true)
+            add_dimension_record(mut users, state, actor, record, "user", true)
+            add_dimension_record(mut outcomes, state, actor, record, "outcome", true)
+            add_dimension_record(mut cache_statuses, state, actor, record, "cache_status", true)
+            if q.group_by != "none" {
+                add_grouped_record(mut grouped, state, actor, record, q.group_by, bucket, count, true)
+            }
+            used_any_rollup = true
+        }
+    }
+
+    let series = TimeSeries {
+        window: q.window.clone(),
+        bucket_seconds: step,
+        coverage_start: effective_coverage,
+        retention_limit: limit,
+        partial: effective_coverage == 0 || effective_coverage > start,
+        group_by: q.group_by.clone(),
+    }
+    series.summary = summary_from_acc(summary)
+    series.summary.active_teams = teams.len()
+    series.summary.active_keys = keys.len()
+    series.summary.active_models = models.len()
+    series.summary.rollup_backed = used_any_rollup
+    for i in 0..count { series.buckets.push(bucket_from_acc(start + i * step, bucket_accs[i])) }
+
+    sort_dimensions(mut models)
+    sort_dimensions(mut teams)
+    sort_dimensions(mut keys)
+    sort_dimensions(mut providers)
+    sort_dimensions(mut upstreams)
+    sort_dimensions(mut users)
+    sort_dimensions(mut outcomes)
+    sort_dimensions(mut cache_statuses)
+    for dim in models { series.by_model.push(model_from_dimension(dim)) }
+    for dim in teams { series.by_team.push(dimension_from_acc(dim)) }
+    for dim in keys { series.by_key.push(dimension_from_acc(dim)) }
+    for dim in providers { series.by_provider.push(dimension_from_acc(dim)) }
+    for dim in upstreams { series.by_upstream.push(dimension_from_acc(dim)) }
+    for dim in users { series.by_user.push(dimension_from_acc(dim)) }
+    for dim in outcomes { series.by_outcome.push(dimension_from_acc(dim)) }
+    for dim in cache_statuses { series.by_cache_status.push(dimension_from_acc(dim)) }
+
+    if q.group_by != "none" {
+        sort_grouped(mut grouped, q.metric)
+        let keep = if q.top < grouped.len() { q.top } else { grouped.len() }
+        for i in 0..keep { series.grouped_series.push(grouped_from_acc(grouped[i], false)) }
+        if keep < grouped.len() {
+            let points: Vec<AnalyticsAccumulator> = []
+            for _ in 0..count { points.push(AnalyticsAccumulator {}) }
+            let other = GroupedAccumulator {
+                dimension: DimensionAccumulator {
+                    key: "_other", id: 0, label: "Other", sublabel: "", team_id: 0,
+                    values: AnalyticsAccumulator {},
+                },
+                points: points,
+                metric_value: 0,
+            }
+            for i in keep..grouped.len() {
+                merge_accumulator(mut other.dimension.values, grouped[i].dimension.values)
+                for j in 0..count { merge_accumulator(mut other.points[j], grouped[i].points[j]) }
+            }
+            series.grouped_series.push(grouped_from_acc(other, true))
+        }
+    }
+    json_response("200 OK", std.json.encode(series))
+}
+
+// Keep the original raw-only entry point for existing console callers.
+priv fn timeseries(logs: Vec<RequestLog>, rows: Vec<LogRow>, window: str, coverage: u64, now: u64, limit: u64) -> str {
+    let state = GatewayState { users: [], sessions: [], teams: [], keys: [], audit_logs: [] }
+    let actor = User { id: 0, email: "", password_salt: "", password_hash: "", role: "admin" }
+    let q = LogQuery { window: window.clone() }
+    timeseries_with_rollups(state, actor, logs, rows, RollupStore {}, q, coverage, now, limit)
+}
+
 priv fn render_page(state: GatewayState, move rows: Vec<LogRow>, q: LogQuery, retained: u64, audit: bool, bare: bool) -> str {
     rows.sort_by({ a, b =>
         if a.timestamp > b.timestamp || (a.timestamp == b.timestamp && a.id > b.id) { Ordering.Less }
@@ -128,10 +1009,15 @@ priv fn governance_response(dir: str, header: str, route: GovernancePath) -> str
     let state = load_state(dir)?
     if principal(state, session_credential(header)).is_none() { return unauthorized() }
     if route.path != "/api/governance/audit-logs" { load_request_logs(dir, mut state, route.max_logs)? }
-    render_governance(state, header, route)
+    let rollups = if route.path == "/api/governance/timeseries" || route.path == "/api/governance/analytics" {
+        load_rollups(dir) ?? RollupStore {}
+    } else {
+        RollupStore {}
+    }
+    render_governance_with_rollups(state, header, route, rollups)
 }
 
-priv fn render_governance(state: GatewayState, header: str, route: GovernancePath) -> str
+priv fn render_governance_with_rollups(state: GatewayState, header: str, route: GovernancePath, rollups: RollupStore) -> str
     needs { std.sys.Clock } {
     let .Some(actor) = principal(state, session_credential(header)) else { return unauthorized() }
     let audit = route.path == "/api/governance/audit-logs"
@@ -157,123 +1043,313 @@ priv fn render_governance(state: GatewayState, header: str, route: GovernancePat
         if detail > 0 && detail == log.id { return json_response("200 OK", std.json.encode(log)) }
         retained += 1
         if log.timestamp > 0 && (coverage == 0 || log.timestamp < coverage) { coverage = log.timestamp }
-        if matches_log(q, log) { rows.push(LogRow { index: i, timestamp: log.timestamp, id: log.id }) }
+        if matches_log(state, q, log) { rows.push(LogRow { index: i, timestamp: log.timestamp, id: log.id }) }
     }
-    if route.path == "/api/governance/timeseries" {
-        return timeseries(state.request_logs, rows, q.window, coverage, now_epoch_secs(), route.max_logs)
+    if route.path == "/api/governance/timeseries" || route.path == "/api/governance/analytics" {
+        return timeseries_with_rollups(state, actor, state.request_logs, rows, rollups, q, coverage, now_epoch_secs(), route.max_logs)
     }
     if route.path != "/api/governance/logs" { return json_error("404 Not Found", "not_found", "log not found") }
     render_page(state, move rows, q, retained, false, route.query.is_empty())
 }
 
-@derive(Copy, std.Json)
-priv struct TimeBucket {
-    timestamp: u64,
-    requests: u64 = 0,
-    errors: u64 = 0,
-    prompt_tokens: u64 = 0,
-    completion_tokens: u64 = 0,
-    total_tokens: u64 = 0,
-    latency_avg_ms: u64 = 0,
-    latency_samples: u64 = 0,
-}
-
-@derive(std.Json)
-priv struct ModelStats {
-    model: str,
-    requests: u64 = 0,
-    errors: u64 = 0,
-    total_tokens: u64 = 0,
-    latency_avg_ms: u64 = 0,
-    latency_samples: u64 = 0,
-}
-
-@derive(std.Json)
-priv struct Summary {
-    requests: u64 = 0,
-    errors: u64 = 0,
-    error_rate: f64 = 0.0,
-    prompt_tokens: u64 = 0,
-    completion_tokens: u64 = 0,
-    total_tokens: u64 = 0,
-    latency_avg_ms: u64 = 0,
-    latency_p50_ms: u64 = 0,
-    latency_p95_ms: u64 = 0,
-    failovers: u64 = 0,
-}
-
-@derive(std.Json)
-priv struct TimeSeries {
-    window: str,
-    bucket_seconds: u64,
-    coverage_start: u64,
-    retention_limit: u64 = LOG_RETENTION,
-    partial: bool,
-    summary: Summary = Summary {},
-    by_model: Vec<ModelStats> = [],
-    buckets: Vec<TimeBucket> = [],
-}
-
-priv fn timeseries(logs: Vec<RequestLog>, rows: Vec<LogRow>, window: str, coverage: u64, now: u64, limit: u64) -> str {
-    let (step, count) = if window == "1h" { (60u64, 60u64) }
-        else if window == "24h" { (3600u64, 24u64) }
-        else if window == "7d" { (21600u64, 28u64) }
-        else if window == "30d" { (86400u64, 30u64) }
-        else { return json_error("400 Bad Request", "invalid_window", "unknown time window") }
-    let start = if now >= step * count { now - step * count + 1 } else { 0u64 }
-    let series = TimeSeries {
-        window: window.clone(), retention_limit: limit, bucket_seconds: step, coverage_start: coverage,
-        partial: coverage == 0 || coverage > start,
+priv fn governance_test_state() -> GatewayState {
+    GatewayState {
+        users: [
+            User { id: 1, email: "admin@example.test", password_salt: "", password_hash: "", role: "admin" },
+            User { id: 2, email: "alice@example.test", password_salt: "", password_hash: "", role: "member" },
+            User { id: 3, email: "bob@example.test", password_salt: "", password_hash: "", role: "member" },
+        ],
+        sessions: [
+            Session { user_id: 1, token: "admin", expires_at: 4102444800 },
+            Session { user_id: 2, token: "team-admin", expires_at: 4102444800 },
+            Session { user_id: 3, token: "member", expires_at: 4102444800 },
+        ],
+        teams: [
+            Team {
+                id: 1, name: "Alpha", allowed_models: [],
+                members: [TeamMember { user_id: 2, role: "admin" }, TeamMember { user_id: 3, role: "member" }],
+            },
+            Team {
+                id: 2, name: "Beta", allowed_models: [],
+                members: [TeamMember { user_id: 3, role: "member" }],
+            },
+        ],
+        keys: [
+            VirtualKey {
+                id: 4, team_id: 1, owner_user_id: 2, name: "key-four", secret_hash: "hash", revoked: false,
+                key_prefix: "bfrost_four",
+            },
+            VirtualKey {
+                id: 5, team_id: 1, owner_user_id: 3, name: "key-five", secret_hash: "hash", revoked: false,
+                key_prefix: "bfrost_five",
+            },
+            VirtualKey {
+                id: 6, team_id: 2, owner_user_id: 3, name: "key-six", secret_hash: "hash", revoked: false,
+                key_prefix: "bfrost_six",
+            },
+        ],
+        audit_logs: [],
     }
-    for i in 0..count { series.buckets.push(TimeBucket { timestamp: start + i * step }) }
-    let samples: Vec<u64> = []
-    for row in rows {
-        if row.timestamp < start || row.timestamp > now || row.timestamp == 0 { continue }
-        let log = logs[row.index]
-        let b = (row.timestamp - start) / step
-        let m = for i in 0..series.by_model.len() {
-            if series.by_model[i].model == log.model { break i }
-        } else { series.by_model.len() }
-        if m == series.by_model.len() { series.by_model.push(ModelStats { model: log.model.clone() }) }
-        let err = if log.status >= 400 || (!log.outcome.is_empty() && log.outcome != "ok") { 1u64 } else { 0u64 }
-        series.summary.requests += 1
-        series.summary.errors += err
-        series.summary.failovers = saturating_add_u64(series.summary.failovers, log.failovers)
-        series.summary.prompt_tokens = saturating_add_u64(series.summary.prompt_tokens, log.prompt_tokens)
-        series.summary.completion_tokens = saturating_add_u64(series.summary.completion_tokens, log.completion_tokens)
-        series.summary.total_tokens = saturating_add_u64(series.summary.total_tokens, log.total_tokens)
-        series.buckets[b].requests += 1
-        series.buckets[b].errors += err
-        series.buckets[b].prompt_tokens = saturating_add_u64(series.buckets[b].prompt_tokens, log.prompt_tokens)
-        series.buckets[b].completion_tokens = saturating_add_u64(series.buckets[b].completion_tokens, log.completion_tokens)
-        series.buckets[b].total_tokens = saturating_add_u64(series.buckets[b].total_tokens, log.total_tokens)
-        series.by_model[m].requests += 1
-        series.by_model[m].errors += err
-        series.by_model[m].total_tokens = saturating_add_u64(series.by_model[m].total_tokens, log.total_tokens)
-        if log.metadata_version > 0 && log.outcome != "forbidden" && log.outcome != "rate_limited" {
-            samples.push(log.latency_ms)
-            series.summary.latency_avg_ms = saturating_add_u64(series.summary.latency_avg_ms, log.latency_ms)
-            series.buckets[b].latency_samples += 1
-            series.buckets[b].latency_avg_ms = saturating_add_u64(series.buckets[b].latency_avg_ms, log.latency_ms)
-            series.by_model[m].latency_samples += 1
-            series.by_model[m].latency_avg_ms = saturating_add_u64(series.by_model[m].latency_avg_ms, log.latency_ms)
+}
+
+priv fn governance_test_actor(id: u64, role: str) -> User {
+    User { id: id, email: "", password_salt: "", password_hash: "", role: role.clone() }
+}
+
+priv fn governance_test_logs() -> Vec<RequestLog> {
+    [
+        RequestLog {
+            id: 1, team_id: 1, key_id: 4, model: "chat", status: 200, timestamp: 99000,
+            provider: "openai", upstream: "up-a", outcome: "ok", cache_status: "hit",
+            metadata_version: 1, latency_ms: 50, prompt_tokens: 10, completion_tokens: 5,
+            total_tokens: 15, cost_microusd: 100,
+        },
+        RequestLog {
+            id: 2, team_id: 1, key_id: 5, model: "other", status: 429, timestamp: 98000,
+            provider: "anthropic", upstream: "up-b", outcome: "rate_limited", cache_status: "miss",
+            metadata_version: 1, latency_ms: 100, prompt_tokens: 2, completion_tokens: 3,
+            total_tokens: 5, cost_microusd: 50,
+        },
+        RequestLog {
+            id: 3, team_id: 2, key_id: 6, model: "chat", status: 502, timestamp: 97000,
+            provider: "openai", upstream: "", outcome: "upstream_error", cache_status: "bypass",
+            metadata_version: 1, latency_ms: 250, prompt_tokens: 7, completion_tokens: 1,
+            total_tokens: 8, cost_microusd: 25,
+        },
+        RequestLog {
+            id: 4, team_id: 1, key_id: 4, model: "chat", status: 200, timestamp: 96000,
+            provider: "openai", upstream: "up-a", outcome: "ok", cache_status: "miss",
+            metadata_version: 1, latency_ms: 500, prompt_tokens: 15, completion_tokens: 5,
+            total_tokens: 20, cost_microusd: 200,
+        },
+    ]
+}
+
+priv fn governance_test_rows(logs: Vec<RequestLog>) -> Vec<LogRow> {
+    let rows: Vec<LogRow> = []
+    for i in 0..logs.len() {
+        rows.push(LogRow { index: i, timestamp: logs[i].timestamp, id: logs[i].id })
+    }
+    rows
+}
+
+priv fn governance_test_series(response: str) -> TimeSeries {
+    std.json.decode(response.split("\r\n\r\n")[1]) ?? TimeSeries {
+        window: "", bucket_seconds: 0, coverage_start: 0, partial: false,
+    }
+}
+
+test "governance analytics exposes grouped dimensions filters and folding" {
+    let state = governance_test_state()
+    let admin = governance_test_actor(1, "admin")
+    let logs = governance_test_logs()
+    let rows = governance_test_rows(logs)
+    let q = LogQuery { window: "24h", group_by: "team", metric: "tokens", top: 6 }
+    let response = timeseries_with_rollups(state, admin, logs, rows, RollupStore {}, q, 96000, 100000, LOG_RETENTION)
+    let series = governance_test_series(response)
+    assert series.summary.requests == 4 && series.summary.errors == 2
+    assert series.summary.cost_microusd == 375 && series.summary.cache_hits == 1
+    assert series.summary.active_teams == 2 && series.summary.active_keys == 3 && series.summary.active_models == 2
+    assert series.summary.latency_p50_ms == 250 && series.summary.latency_p95_ms == 500 && series.summary.latency_p99_ms == 500
+    assert series.by_team.len() == 2 && series.by_key.len() == 3 && series.by_model.len() == 2
+    assert series.by_provider.len() == 2 && series.by_upstream.len() == 3
+    assert series.by_user.len() == 2 && series.by_outcome.len() == 3 && series.by_cache_status.len() == 3
+    assert series.by_team[0].label == "Alpha" && series.by_team[1].label == "Beta"
+    assert series.by_key[0].id == 4 && series.by_key[0].team_id == 1
+    assert series.by_key[0].label == "key-four" && series.by_key[0].sublabel == "bfrost_four"
+    assert series.by_provider[0].key == "openai" && series.by_upstream[0].key == "up-a"
+    assert series.by_user[0].label == "alice@example.test" && series.by_user[1].label == "bob@example.test"
+    assert series.by_outcome[0].key == "ok" && series.by_cache_status[0].key == "miss"
+    assert series.by_cache_status[1].key == "hit" && series.by_cache_status[2].key == "bypass"
+    assert series.buckets[22].latency_avg_ms == 500 && series.buckets[22].latency_p50_ms == 500
+    assert series.buckets[22].latency_p95_ms == 500 && series.buckets[22].cost_microusd == 200
+    assert series.buckets[23].latency_avg_ms == 150 && series.buckets[23].latency_samples == 2
+    assert series.buckets[23].latency_p50_ms == 50 && series.buckets[23].latency_p95_ms == 250
+    assert series.buckets[23].cache_hits == 1 && series.buckets[23].cost_microusd == 175
+
+    q.group_by = "team"
+    q.top = 1
+    let folded = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, RollupStore {}, q, 96000, 100000, LOG_RETENTION))
+    assert folded.grouped_series.len() == 2 && folded.grouped_series[0].label == "Alpha"
+    assert folded.grouped_series[1].is_other && folded.grouped_series[1].total_tokens == 8
+
+    q.group_by = "key"
+    q.top = 2
+    let by_key = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, RollupStore {}, q, 96000, 100000, LOG_RETENTION))
+    assert by_key.grouped_series.len() == 3 && by_key.grouped_series[2].is_other
+    assert by_key.grouped_series[2].total_tokens == 5
+
+    q.group_by = "model"
+    q.top = 1
+    let by_model = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, RollupStore {}, q, 96000, 100000, LOG_RETENTION))
+    assert by_model.grouped_series.len() == 2 && by_model.grouped_series[1].is_other
+    assert by_model.grouped_series[1].total_tokens == 5
+
+    q = LogQuery {
+        window: "24h", team_ids: [1, 2], key_ids: [4, 5], models: ["chat"],
+        provider: "openai", metric: "cost", group_by: "team",
+    }
+    let filtered = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, RollupStore {}, q, 96000, 100000, LOG_RETENTION))
+    assert filtered.summary.requests == 2 && filtered.summary.cost_microusd == 300
+    assert filtered.grouped_series[0].label == "Alpha"
+
+    q = LogQuery { window: "24h", has_user_id: true, user_id: 3 }
+    let owned = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, RollupStore {}, q, 96000, 100000, LOG_RETENTION))
+    assert owned.summary.requests == 2 && owned.summary.total_tokens == 13
+}
+
+test "governance query validation and analytics alias" {
+    assert log_query("team_ids=1,0").is_none()
+    assert log_query("key_ids=4,nope").is_none()
+    let system_keys = log_query("key_ids=0") ?? LogQuery {}
+    assert system_keys.key_ids.len() == 1 && system_keys.key_ids[0] == 0
+    assert log_query("models=chat,").is_none()
+    assert log_query("group_by=unknown").is_none()
+    assert log_query("metric=unknown").is_none()
+    assert (log_query("top=0") ?? LogQuery {}).top == 1
+    assert (log_query("top=99") ?? LogQuery {}).top == 12
+    let shared = log_query("user_id=0") ?? LogQuery {}
+    assert shared.has_user_id && shared.user_id == 0
+
+    provide { std.sys.Host } {
+        let state = governance_test_state()
+        let now = now_epoch_secs()
+        state.request_logs = [RequestLog {
+            id: 1, team_id: 1, key_id: 4, model: "chat", status: 200, timestamp: now - 10,
+            provider: "openai", outcome: "ok", cache_status: "hit", total_tokens: 4, cost_microusd: 9,
+        }]
+        let route = GovernancePath {
+            path: "/api/governance/analytics",
+            query: "provider=openai&metric=cost&group_by=team&top=2",
         }
+        let response = render_governance_with_rollups(state, "Authorization: Bearer admin", route, RollupStore {})
+        assert response.starts_with("HTTP/1.1 200 OK")
+        let series = governance_test_series(response)
+        assert series.summary.requests == 1 && series.summary.cost_microusd == 9
+        assert series.group_by == "team" && series.grouped_series.len() == 1
     }
-    for i in 0..count {
-        let n = series.buckets[i].latency_samples
-        if n > 0 { series.buckets[i].latency_avg_ms /= n }
+}
+
+test "governance analytics enforces team and owner privacy" {
+    let state = governance_test_state()
+    let logs = governance_test_logs()
+    let rows = governance_test_rows(logs)
+    let q = LogQuery { window: "24h", group_by: "user" }
+
+    let lead_response = timeseries_with_rollups(
+        state, governance_test_actor(2, "member"), logs, rows, RollupStore {}, q, 96000, 100000, LOG_RETENTION,
+    )
+    let lead = governance_test_series(lead_response)
+    assert lead.summary.requests == 3 && lead.summary.total_tokens == 40
+    assert lead.by_team.len() == 1 && lead.by_team[0].label == "Alpha"
+    assert lead.by_key.len() == 2 && lead.by_user.len() == 2
+    assert lead.by_user[0].label == "alice@example.test"
+    assert lead.by_user[1].label == "User #3"
+    assert lead.grouped_series.len() == 2 && lead.grouped_series[1].label == "User #3"
+    assert !lead_response.contains("bob@example.test")
+
+    let member_response = timeseries_with_rollups(
+        state, governance_test_actor(3, "member"), logs, rows, RollupStore {}, q, 96000, 100000, LOG_RETENTION,
+    )
+    let member = governance_test_series(member_response)
+    assert member.summary.requests == 2 && member.summary.total_tokens == 13
+    assert member.summary.cost_microusd == 75
+    assert member.by_key.len() == 2 && member.by_user.len() == 1
+    assert member.by_key[0].id == 6 && member.by_key[1].id == 5
+    assert member.by_user[0].id == 3 && member.by_user[0].label == "bob@example.test"
+    assert !member_response.contains("alice@example.test")
+}
+
+test "governance analytics merges older rollups without double counting" {
+    let state = governance_test_state()
+    let admin = governance_test_actor(1, "admin")
+    let logs: Vec<RequestLog> = [RequestLog {
+        id: 1, team_id: 1, key_id: 4, model: "chat", status: 200, timestamp: 500400,
+        provider: "openai", upstream: "up-a", outcome: "ok", cache_status: "miss",
+        metadata_version: 1, latency_ms: 500, prompt_tokens: 2, completion_tokens: 3,
+        total_tokens: 5, cost_microusd: 50,
+    }]
+    let rows = governance_test_rows(logs)
+    let rollups = RollupStore { entries: [
+        RollupEntry {
+            hour_ts: 100000, team_id: 1, key_id: 4, model: "chat",
+            requests: 7, total_tokens: 70, cost_microusd: 700,
+        },
+        RollupEntry {
+            hour_ts: 396000, team_id: 1, key_id: 4, model: "chat", outcome: "upstream_error",
+            requests: 2, errors: 1, prompt_tokens: 20, completion_tokens: 10,
+            total_tokens: 30, cost_microusd: 300, latency_sum_ms: 175, latency_samples: 2,
+            latency_hist: [1, 0, 1],
+        },
+        RollupEntry {
+            hour_ts: 500400, team_id: 1, key_id: 4, model: "chat",
+            requests: 100, total_tokens: 1000, cost_microusd: 1000,
+        },
+    ] }
+    let q = LogQuery { window: "7d", group_by: "team" }
+    let response = timeseries_with_rollups(state, admin, logs, rows, rollups, q, 500400, 1000000, LOG_RETENTION)
+    let series = governance_test_series(response)
+    assert series.summary.requests == 3 && series.summary.errors == 1
+    assert series.summary.total_tokens == 35 && series.summary.cost_microusd == 350
+    assert series.summary.rollup_backed && !series.partial
+    assert series.summary.latency_avg_ms == 225
+    assert series.summary.latency_p50_ms == 250 && series.summary.latency_p95_ms == 500
+    assert series.summary.latency_p99_ms == 500
+    assert series.buckets[0].requests == 2 && series.buckets[0].latency_p50_ms == 50
+    assert series.buckets[0].latency_p95_ms == 250
+    assert series.buckets[4].requests == 1 && series.buckets[4].cost_microusd == 50
+    assert series.buckets[4].latency_p50_ms == 500 && series.buckets[4].latency_p95_ms == 500
+}
+
+test "governance rollups handle pre-window hours old outliers raised retention and normalized filters" {
+    let state = governance_test_state()
+    let admin = governance_test_actor(1, "admin")
+    // Now = 1_000_000; 24h window starts at 1_000_000 - 86400 + 1 = 913_601.
+    // Hour 910_800 starts BEFORE window start and must not be folded into bucket 0.
+    // Hour 914_400 starts inside bucket 0 (914_400..917_200).
+    // One old imported raw log (id=50, ts=100_000) must not hide newer rollups!
+    // Boundary hour 997_200 has 1 retained raw log (id=51) while rollup has 10 (evicted history since min_id=50 > 1).
+    let logs: Vec<RequestLog> = [
+        RequestLog { id: 50, team_id: 1, key_id: 4, model: "chat", status: 200, timestamp: 100000, metadata_version: 1, total_tokens: 10 },
+        RequestLog { id: 51, team_id: 1, key_id: 999, model: "chat", status: 200, timestamp: 997500, metadata_version: 1, total_tokens: 5 },
+    ]
+    let rows = governance_test_rows(logs)
+    let rollups = RollupStore { entries: [
+        RollupEntry { hour_ts: 910800, team_id: 1, key_id: 4, model: "chat", requests: 10, total_tokens: 100 },
+        RollupEntry { hour_ts: 914400, team_id: 1, key_id: 4, model: "chat", requests: 10, total_tokens: 100 },
+        RollupEntry { hour_ts: 997200, team_id: 1, key_id: 4, model: "chat", requests: 10, total_tokens: 100 },
+    ] }
+    let q = LogQuery { window: "24h", group_by: "team" }
+    let series = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, rollups, q, 100000, 1000000, 5000))
+    assert series.buckets[0].requests == 10
+    assert series.summary.requests == 20 && series.summary.total_tokens == 200
+
+    // Normalized filter matching for unknown provider, (cache/local) upstream, none cache_status, legacy empty outcome, and deleted key user label.
+    let q_norm = LogQuery { window: "24h", provider: "unknown", upstream: "(cache/local)", cache_status: "none", outcome: "ok", group_by: "user" }
+    let raw_only = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, RollupStore {}, q_norm, 100000, 1000000, 5000))
+    assert raw_only.summary.requests == 1 && raw_only.by_user.len() == 1
+    assert raw_only.by_user[0].key == "deleted" && raw_only.by_user[0].label == "Deleted key"
+
+    // user_id=0 matches only shared keys, never deleted keys.
+    let q_shared = LogQuery { window: "24h", user_id: 0, has_user_id: true, group_by: "user" }
+    let shared_only = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, RollupStore {}, q_shared, 100000, 1000000, 5000))
+    assert shared_only.summary.requests == 0
+
+    // Mid-hour until cutoff excludes rollups whose hour extends past until.
+    let q_until = LogQuery { window: "24h", until: 997400, group_by: "team" }
+    let before_cutoff = governance_test_series(timeseries_with_rollups(state, admin, logs, rows, rollups, q_until, 100000, 1000000, 5000))
+    assert before_cutoff.summary.requests == 10
+
+    // Deleted journal restarted at id=1 still uses same-hour rollups when rollups.last_log_id > max_retained_id.
+    let reset_logs: Vec<RequestLog> = [
+        RequestLog { id: 1, team_id: 1, key_id: 4, model: "chat", status: 200, timestamp: 997500, metadata_version: 1, total_tokens: 5 },
+    ]
+    let reset_rollups = RollupStore {
+        last_log_id: 5,
+        entries: [RollupEntry { hour_ts: 997200, team_id: 1, key_id: 4, model: "chat", requests: 6, total_tokens: 60 }],
     }
-    for i in 0..series.by_model.len() {
-        let n = series.by_model[i].latency_samples
-        if n > 0 { series.by_model[i].latency_avg_ms /= n }
-    }
-    if series.summary.requests > 0 { series.summary.error_rate = series.summary.errors.to_f64() / series.summary.requests.to_f64() }
-    if !samples.is_empty() {
-        samples.sort()
-        let n = samples.len()
-        series.summary.latency_avg_ms /= n
-        series.summary.latency_p50_ms = samples[(n * 50 + 99) / 100 - 1]
-        series.summary.latency_p95_ms = samples[(n * 95 + 99) / 100 - 1]
-    }
-    json_response("200 OK", std.json.encode(series))
+    let after_delete = governance_test_series(timeseries_with_rollups(
+        state, admin, reset_logs, governance_test_rows(reset_logs), reset_rollups, LogQuery { window: "24h", group_by: "team" }, 997500, 1000000, 5000,
+    ))
+    assert after_delete.summary.requests == 6 && after_delete.summary.total_tokens == 60
 }

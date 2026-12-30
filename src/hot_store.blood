@@ -22,6 +22,7 @@ priv struct HotStore {
     draining: bool = false,
     workers: u64 = 0,
     pending: std.VecDeque<RequestLog>,
+    rollup_delta: RollupStore = RollupStore {},
     reservations: Vec<TokenReservation> = [],
     queued: u64 = 0,
     // Highest audit entry already handed to plugins.
@@ -85,6 +86,7 @@ priv fn merge_usage(mut state: GatewayState, local: GatewayState, base: Vec<Virt
         state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, counter_delta(key.prompt_tokens, prev.prompt_tokens))
         state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, counter_delta(key.completion_tokens, prev.completion_tokens))
         state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, counter_delta(key.total_tokens, prev.total_tokens))
+        state.keys[at].cost_microusd = sat_add_u64(state.keys[at].cost_microusd, counter_delta(key.cost_microusd, prev.cost_microusd))
         if key.last_used_at > state.keys[at].last_used_at { state.keys[at].last_used_at = key.last_used_at }
         if key.window_start > state.keys[at].window_start {
             state.keys[at].window_start = key.window_start
@@ -146,8 +148,8 @@ priv fn flush_usage(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStor
 }
 
 priv fn flush_all(dir: str, history: view std.sync.Shared<std.sync.Mutex<History>>,
-    store: view std.sync.Shared<std.sync.Mutex<HotStore>>, limit: u64) -> bool
-    needs { std.sys.Fs, std.sys.Stdio } {
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>, limit: u64, force_rollups: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let saved = true
     flush_usage(dir, store) catch {
         std.sys.IoError { .. } => {
@@ -161,12 +163,19 @@ priv fn flush_all(dir: str, history: view std.sync.Shared<std.sync.Mutex<History
             saved = false
         }
     }
+    flush_rollups(dir, history, force_rollups) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("warning: rollup flush failed, will retry")
+            saved = false
+        }
+    }
     saved
 }
 
 priv fn enqueue(mut hot: HotStore, move log: RequestLog) needs { std.sys.Clock } {
     log.timestamp = now_epoch_secs()
     log.metadata_version = 1
+    fold_log_entry(mut hot.rollup_delta, log)
     hot.queued = sat_add_u64(hot.queued, 1)
     if hot.pending.len() == hot.limit { let _ = hot.pending.pop_front() }
     hot.pending.push_back(move log)
@@ -313,13 +322,28 @@ priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
                 let batch = std.sync.Shared.with_mutex(store, { mut hot =>
                     LogBatch { entries: hot.pending.clone(), count: hot.queued }
                 })
-                merge_batch(mut records, move batch, limit)
+                merge_batch_from(mut records, move batch, limit, h.id_floor)
                 .Some(records)
             })
             let .Some(records) = recent else { return .Some(error) }
             state.request_logs = records
         }
-        return .Some(render_governance(state, header, GovernancePath { max_logs: limit, path: path, query: query }))
+        let rollups = if path == "/api/governance/timeseries" || path == "/api/governance/analytics" {
+            with_private_lock(rollups_lock(dir), .Shared, { =>
+                let loaded = read_rollups_file(rollups_path(dir))?
+                let (pending_history_rollups, staging_history_rollups) = std.sync.Shared.with_mutex(history, { mut h =>
+                    (h.pending_rollups.clone(), h.staging_rollups.clone())
+                })
+                let pending_hot_rollups = std.sync.Shared.with_mutex(store, { mut hot => hot.rollup_delta.clone() })
+                let _ = merge_rollup_store(mut loaded, pending_history_rollups)
+                let _ = merge_rollup_store(mut loaded, staging_history_rollups)
+                let _ = merge_rollup_store(mut loaded, pending_hot_rollups)
+                loaded
+            }) ?? RollupStore {}
+        } else {
+            RollupStore {}
+        }
+        return .Some(render_governance_with_rollups(state, header, GovernancePath { max_logs: limit, path: path, query: query }, rollups))
     }
     // Existing admin transactions keep their synchronous lock/rename/fsync
     // semantics. Their new inode invalidates the cache before next admission.
@@ -363,11 +387,12 @@ priv fn shared_directory(store: view std.sync.Shared<std.sync.Mutex<HotStore>>) 
 
 priv fn share_directory(lease: std.os.Fd, cfg: GatewayConfig, store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sync.Shared.with_mutex(store, { mut hot => hot.draining = true })
     defer std.sync.Shared.with_mutex(store, { mut hot => hot.draining = false })
     flush_usage(cfg.state_dir, store)?
     flush_history(cfg.state_dir, history, store, cfg.max_logs)?
+    flush_rollups(cfg.state_dir, history, true)?
     std.sys.Fs.lock(lease, .Shared)?
     std.sync.Shared.with_mutex(store, { mut hot => hot.shared_files = true })
 }

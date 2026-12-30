@@ -57,6 +57,7 @@ priv struct KeyLink {
 priv struct ImportResult {
     report: ImportReport,
     gateway_config: FileGatewayConfig,
+    rollup_logs: Vec<RequestLog> = [],
 }
 
 priv fn parse_import_cli(args: Vec<str>) -> Option<ImportCli> {
@@ -807,9 +808,10 @@ priv fn import_request_logs(
     max_logs: u64,
     mut state: GatewayState,
     mut report: ImportReport,
-) {
-    let .Some(logs) = root.get("request_logs") else { return }
-    if !logs.is_array() { return }
+) -> Vec<RequestLog> {
+    let untrimmed: Vec<RequestLog> = []
+    let .Some(logs) = root.get("request_logs") else { return untrimmed }
+    if !logs.is_array() { return untrimmed }
     let elems = logs.elems()
     loop {
         let .Some(entry) = elems.next(logs) else { break }
@@ -845,7 +847,7 @@ priv fn import_request_logs(
         }
 
         let log_id = alloc_state_id(mut state)
-        state.request_logs.push(RequestLog {
+        let entry = RequestLog {
             id: log_id,
             key_id: link.bloodfrost_id,
             team_id: link.bloodfrost_team_id,
@@ -855,7 +857,9 @@ priv fn import_request_logs(
             completion_tokens: completion_tokens,
             total_tokens: total_tokens,
             timestamp: timestamp,
-        })
+        }
+        untrimmed.push(entry.clone())
+        state.request_logs.push(move entry)
         report.imported.request_logs += 1
     }
 
@@ -874,6 +878,7 @@ priv fn import_request_logs(
             reason: "trimmed $trimmed_text oldest log entries to honor Bloodfrost $max_logs-entry retention cap",
         })
     }
+    untrimmed
 }
 
 priv fn import_audit_logs(root: std.json.DocNode, mut state: GatewayState, mut report: ImportReport) {
@@ -951,7 +956,7 @@ priv fn apply_bifrost_json(
     report_skipped_users(root, mut report)
     import_providers(root, mut cfg, mut report)
     let key_links = import_governance(root, mut state, mut report)
-    import_request_logs(root, key_links, max_logs, mut state, mut report)
+    let rollup_logs = import_request_logs(root, key_links, max_logs, mut state, mut report)
     import_audit_logs(root, mut state, mut report)
 
     if !dry_run && (report.imported.teams > 0 || report.imported.virtual_keys > 0 || report.imported.request_logs > 0 || report.imported.audit_logs > 0) {
@@ -971,6 +976,7 @@ priv fn apply_bifrost_json(
     ImportResult {
         report: report,
         gateway_config: cfg,
+        rollup_logs: rollup_logs,
     }
 }
 
@@ -1010,6 +1016,8 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
         let state = read_state_file(dir)?
         with_private_lock(journal_lock(dir), .Exclusive, { =>
             let records = journal_records(journal_path(dir))?
+            let rollup_floor = (load_rollups(dir) ?? RollupStore {}).last_log_id
+            if rollup_floor >= state.next_id { state.next_id = sat_add_u64(rollup_floor, 1) }
             for record in records {
                 if record.id >= state.next_id { state.next_id = record.id + 1 }
             }
@@ -1020,6 +1028,13 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
             }
             // Stage the import atomically for startup recovery before moving its logs.
             write_state_file(dir, state)?
+            if !applied.rollup_logs.is_empty() {
+                // Fold existing journal records together with all untrimmed imported logs
+                // before retention trimming drops older entries.
+                let all_for_rollups = records.clone()
+                for item in applied.rollup_logs { all_for_rollups.push(item.clone()) }
+                update_rollups(dir, all_for_rollups, now_epoch_secs())?
+            }
             if !state.request_logs.is_empty() { merge_journal(dir, mut state, mut records, cli.max_logs)? }
             out_report = applied.report
             out_cfg = applied.gateway_config
