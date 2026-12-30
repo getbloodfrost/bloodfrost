@@ -40,6 +40,17 @@ pub struct McpServerDef {
 }
 
 @derive(std.Json)
+pub struct StorageConfig {
+    pub driver: str = "",
+    pub path: str = "",
+    pub dsn_env: str = "",
+    pub log_retention_days: u64 = 365,
+    pub rollup_retention_days: u64 = 365,
+    pub pool_max_size: u64 = 16,
+    pub sqlite_readers: u64 = 4,
+}
+
+@derive(std.Json)
 pub struct FileGatewayConfig {
     pub listen: str = "127.0.0.1:0",
     pub state_dir: str = "",
@@ -54,6 +65,7 @@ pub struct FileGatewayConfig {
     pub cache_default_enabled: bool = false,
     pub metrics_labeled: bool = false,
     pub mcp_servers: Vec<McpServerDef> = [],
+    pub storage: StorageConfig = StorageConfig {},
 }
 
 pub struct ResolvedTarget {

@@ -66,11 +66,11 @@ priv fn identity_json(state: GatewayState, user: User, token: str) -> str needs 
 }
 
 priv fn start_impersonation(dir: str, headers: str, body: str) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: ImpersonationRequest = std.json.decode(body)?
     let original = session_credential(headers)
     let token = random_hex(24)?
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         let .Some(actor) = principal(state, original) else { return unauthorized() }
         if !is_admin(actor.role) { return forbidden() }
         let .Some(target) = session_user(state, request.user_id) else { return json_error("404 Not Found", "not_found", "user not found") }
@@ -95,11 +95,11 @@ priv fn start_impersonation(dir: str, headers: str, body: str) -> str
 }
 
 priv fn stop_impersonation(dir: str, headers: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let token = session_credential(headers)
     let original = session_cookie_value(headers, "bf_admin_session") ?? ""
     let secure = secure_request(headers)
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         let .Some(child) = impersonation(state, token) else { return forbidden() }
         let now_secs = now_epoch_secs()
         let parent_matches = false

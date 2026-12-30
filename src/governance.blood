@@ -774,13 +774,26 @@ priv fn grouped_from_acc(grouped: GroupedAccumulator, other: bool) -> GroupedSer
     }
 }
 
+priv fn window_step_and_count(window: str) -> Option<(u64, u64)> {
+    if window == "1h" { .Some((60u64, 60u64)) }
+    else if window == "24h" { .Some((3600u64, 24u64)) }
+    else if window == "7d" { .Some((21600u64, 28u64)) }
+    else if window == "30d" { .Some((86400u64, 30u64)) }
+    else if window == "90d" { .Some((86400u64, 90u64)) }
+    else if window == "365d" || window == "1y" { .Some((86400u64, 365u64)) }
+    else { .None }
+}
+
 priv fn timeseries_with_rollups(state: GatewayState, actor: User, logs: Vec<RequestLog>, rows: Vec<LogRow>,
     rollups: RollupStore, q: LogQuery, coverage: u64, now: u64, limit: u64) -> str {
-    let (step, count) = if q.window == "1h" { (60u64, 60u64) }
-        else if q.window == "24h" { (3600u64, 24u64) }
-        else if q.window == "7d" { (21600u64, 28u64) }
-        else if q.window == "30d" { (86400u64, 30u64) }
-        else { return json_error("400 Bad Request", "invalid_window", "unknown time window") }
+    timeseries_with_rollups_bounded(state, actor, logs, rows, rollups, q, coverage, now, limit, false)
+}
+
+priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: Vec<RequestLog>, rows: Vec<LogRow>,
+    rollups: RollupStore, q: LogQuery, coverage: u64, now: u64, limit: u64, raw_truncated: bool) -> str {
+    let .Some((step, count)) = window_step_and_count(q.window) else {
+        return json_error("400 Bad Request", "invalid_window", "unknown time window")
+    }
     let start = if now >= step * count { now - step * count + 1 } else { 0u64 }
     let summary = AnalyticsAccumulator {}
     let bucket_accs: Vec<AnalyticsAccumulator> = []
@@ -805,7 +818,7 @@ priv fn timeseries_with_rollups(state: GatewayState, actor: User, logs: Vec<Requ
             if log.id > max_retained_id { max_retained_id = log.id }
         }
     }
-    let has_evicted_history = min_retained_id > 1 || rollups.last_log_id > max_retained_id
+    let has_evicted_history = raw_truncated || min_retained_id > 1 || rollups.last_log_id > max_retained_id
     let raw_hour_counts = Map.new<u64, u64>()
     let rollup_hour_counts = Map.new<u64, u64>()
     let rollup_hours = Set.new<u64>()
@@ -888,12 +901,14 @@ priv fn timeseries_with_rollups(state: GatewayState, actor: User, logs: Vec<Requ
         }
     }
 
+    let first_hour = (start / 3600) * 3600
+    let raw_partial_truncation = raw_truncated && (!can_use_rollups || (start % 3600 != 0 && !rollup_hours.contains(first_hour)))
     let series = TimeSeries {
         window: q.window.clone(),
         bucket_seconds: step,
         coverage_start: effective_coverage,
         retention_limit: limit,
-        partial: effective_coverage == 0 || effective_coverage > start,
+        partial: effective_coverage == 0 || effective_coverage > start || raw_partial_truncation,
         group_by: q.group_by.clone(),
     }
     series.summary = summary_from_acc(summary)
@@ -1004,10 +1019,112 @@ priv struct GovernancePath {
     query: str,
 }
 
+priv fn render_sql_page_json(page: SqlLogPage, bare: bool) -> str {
+    let body = "{\"logs\":["
+    for i in 0..page.logs.len() {
+        if i > 0 { body.push(",") }
+        body.push(std.json.encode(page.logs[i]))
+    }
+    body.push("]")
+    if bare {
+        body.push(",\"retention_limit\":0")
+    } else {
+        body.push(",\"total_matched\":")
+        body.push_u64(page.total_matched)
+        body.push(",\"next_before_id\":")
+        if page.has_more && page.next_before_id is .Some(bid) {
+            body.push_u64(bid)
+            body.push(",\"has_more\":true")
+        } else {
+            body.push("null,\"has_more\":false")
+        }
+        body.push(",\"total_retained\":")
+        body.push_u64(page.total_retained)
+        body.push(",\"retention_limit\":0")
+    }
+    body.push("}")
+    json_response("200 OK", body)
+}
+
+priv fn render_governance_sql(state: GatewayState, header: str, route: GovernancePath) -> str
+    needs { Storage, std.sys.Clock } {
+    let .Some(actor) = principal(state, session_credential(header)) else { return unauthorized() }
+    let audit = route.path == "/api/governance/audit-logs"
+    if audit && !is_admin(actor.role) { return forbidden() }
+    let .Some(q) = log_query(route.query) else { return json_error("400 Bad Request", "invalid_query", "invalid log query") }
+    if audit {
+        let rows: Vec<LogRow> = []
+        for i in 0..state.audit_logs.len() {
+            let entry = state.audit_logs[i]
+            if !q.action.is_empty() && entry.action != q.action { continue }
+            if !q.search.is_empty() && !std.text.ascii_lower_str(std.json.encode(entry)).contains(q.search) { continue }
+            rows.push(LogRow { index: i, timestamp: entry.timestamp, id: entry.id })
+        }
+        return render_page(state, move rows, q, 0, true, route.query.is_empty())
+    }
+    let detail = id_after(route.path, "/api/governance/logs/") ?? 0
+    if detail > 0 {
+        let found = Storage.query_log_by_id(detail) catch {
+            StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) =>
+                return json_error("500 Internal Server Error", "storage_error", "storage unavailable")
+        }
+        let .Some(log) = found else { return json_error("404 Not Found", "not_found", "log not found") }
+        if !visible_log(state, actor, log) { return json_error("404 Not Found", "not_found", "log not found") }
+        return json_response("200 OK", std.json.encode(log))
+    }
+    if route.path == "/api/governance/timeseries" || route.path == "/api/governance/analytics" {
+        let now = now_epoch_secs()
+        let .Some((step, count)) = window_step_and_count(q.window) else {
+            return json_error("400 Bad Request", "invalid_window", "unknown time window")
+        }
+        let start = if now >= step * count { now - step * count + 1 } else { 0u64 }
+        let start_hour = (start / 3600) * 3600
+        let now_hour = (now / 3600) * 3600
+        let rbac = build_sql_rbac_scope(state, actor)
+        let rollups = Storage.query_rollups(rbac, start_hour, now_hour) catch {
+            StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) =>
+                return json_error("500 Internal Server Error", "storage_error", "storage unavailable")
+        }
+        let window_spec = SqlLogQuerySpec {
+            rbac: rbac.clone(),
+            query: q.clone(),
+            user_filter_keys: build_sql_user_filter_keys(state, q),
+            bare: false,
+        }
+        let (logs, truncated) = Storage.query_logs_window(window_spec, start, now, SQL_RAW_ANALYTICS_CAP) catch {
+            StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) =>
+                return json_error("500 Internal Server Error", "storage_error", "storage unavailable")
+        }
+        let coverage = Storage.oldest_log_timestamp(rbac) catch {
+            StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) => 0u64
+        }
+        let rows: Vec<LogRow> = Vec.with_capacity<LogRow>(logs.len())
+        for i in 0..logs.len() {
+            let log = logs[i]
+            if !visible_log(state, actor, log) { continue }
+            if matches_log(state, q, log) { rows.push(LogRow { index: i, timestamp: log.timestamp, id: log.id }) }
+        }
+        return timeseries_with_rollups_bounded(state, actor, logs, rows, rollups, q, coverage, now, 0, truncated)
+    }
+    if route.path != "/api/governance/logs" { return json_error("404 Not Found", "not_found", "log not found") }
+    let spec = SqlLogQuerySpec {
+        rbac: build_sql_rbac_scope(state, actor),
+        query: q,
+        user_filter_keys: build_sql_user_filter_keys(state, q),
+        bare: route.query.is_empty(),
+    }
+    let page = Storage.query_logs_page(spec) catch {
+        StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) =>
+            return json_error("500 Internal Server Error", "storage_error", "storage unavailable")
+    }
+    render_sql_page_json(page, route.query.is_empty())
+}
+
 priv fn governance_response(dir: str, header: str, route: GovernancePath) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     if principal(state, session_credential(header)).is_none() { return unauthorized() }
+    if Storage.is_sql() { return render_governance_sql(state, header, route) }
     if route.path != "/api/governance/audit-logs" { load_request_logs(dir, mut state, route.max_logs)? }
     let rollups = if route.path == "/api/governance/timeseries" || route.path == "/api/governance/analytics" {
         load_rollups(dir) ?? RollupStore {}
@@ -1211,7 +1328,7 @@ test "governance query validation and analytics alias" {
     let shared = log_query("user_id=0") ?? LogQuery {}
     assert shared.has_user_id && shared.user_id == 0
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         let state = governance_test_state()
         let now = now_epoch_secs()
         state.request_logs = [RequestLog {

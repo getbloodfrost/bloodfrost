@@ -1032,6 +1032,22 @@
         }
       }
     },
+    "/api/system/storage": {
+      "get": {
+        "tags": ["Management"],
+        "summary": "Get active persistence adapter and retention status as a global administrator",
+        "operationId": "getSystemStorage",
+        "security": [{"sessionAuth": []}, {"sessionCookie": []}],
+        "responses": {
+          "200": {
+            "description": "Active persistence adapter metadata and live retention stats",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StorageInfo"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
     "/api/system/updates": {
       "get": {
         "tags": ["Management"],
@@ -1151,7 +1167,7 @@
           {
             "name": "window",
             "in": "query",
-            "schema": {"type": "string", "enum": ["1h", "24h", "7d", "30d"], "default": "24h"}
+            "schema": {"type": "string", "enum": ["1h", "24h", "7d", "30d", "90d", "365d", "1y"], "default": "24h"}
           },
           {"name": "team_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
           {"name": "key_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
@@ -1200,7 +1216,7 @@
           {
             "name": "window",
             "in": "query",
-            "schema": {"type": "string", "enum": ["1h", "24h", "7d", "30d"], "default": "24h"}
+            "schema": {"type": "string", "enum": ["1h", "24h", "7d", "30d", "90d", "365d", "1y"], "default": "24h"}
           },
           {"name": "team_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
           {"name": "key_id", "in": "query", "schema": {"type": "integer", "minimum": 1}},
@@ -2044,7 +2060,7 @@
           "buckets"
         ],
         "properties": {
-          "window": {"type": "string", "enum": ["1h", "24h", "7d", "30d"]},
+          "window": {"type": "string", "enum": ["1h", "24h", "7d", "30d", "90d", "365d", "1y"]},
           "bucket_seconds": {"type": "integer", "minimum": 0},
           "coverage_start": {"type": "integer", "minimum": 0},
           "retention_limit": {"type": "integer", "minimum": 0},
@@ -2088,6 +2104,22 @@
         "required": ["enabled"],
         "properties": {
           "enabled": {"type": "boolean"}
+        }
+      },
+      "StorageInfo": {
+        "type": "object",
+        "required": ["driver", "location", "log_retention_days", "rollup_retention_days", "max_logs", "total_logs", "total_rollups", "oldest_log_at", "newest_log_at", "migrated_from_file"],
+        "properties": {
+          "driver": {"type": "string", "enum": ["sqlite", "postgres", "file"]},
+          "location": {"type": "string"},
+          "log_retention_days": {"type": "integer", "minimum": 0},
+          "rollup_retention_days": {"type": "integer", "minimum": 0},
+          "max_logs": {"type": "integer", "minimum": 0},
+          "total_logs": {"type": "integer", "minimum": 0},
+          "total_rollups": {"type": "integer", "minimum": 0},
+          "oldest_log_at": {"type": "integer", "minimum": 0},
+          "newest_log_at": {"type": "integer", "minimum": 0},
+          "migrated_from_file": {"type": "boolean"}
         }
       },
       "UpdateStatus": {

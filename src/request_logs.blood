@@ -97,7 +97,7 @@ priv fn prepare_journal(dir: str, limit: u64) -> (HotStore, History)
         })?
         let hot = HotStore {
             audit_seen: latest_audit_id(state),
-            stamp: std.sys.Fs.stat(state_file(dir))?, limit: limit,
+            stamp: .Some(std.sys.Fs.stat(state_file(dir))?), limit: limit,
             base: state.keys.clone(), state: state, pending: std.VecDeque.new<RequestLog>(),
         }
         (hot, history)
@@ -209,6 +209,8 @@ priv const ROLLUP_FLUSH_INTERVAL_SECS: u64 = 15
 // never waits for this mutex. At most one retention window can be pending.
 priv struct History {
     records: Vec<RequestLog> = [],
+    pending_sql_logs: Vec<RequestLog> = [],
+    last_prune_at: u64 = 0,
     id_floor: u64 = 0,
     staging_rollups: RollupStore = RollupStore {},
     pending_rollups: RollupStore = RollupStore {},

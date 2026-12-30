@@ -415,6 +415,7 @@ pub fn is_reserved_oss_route(path: str) -> bool {
         || clean.starts_with("/api/virtual-keys/")
         || clean == "/api/providers"
         || clean == "/api/system/info"
+        || clean == "/api/system/storage"
         || clean == "/api/system/updates"
         || clean == "/api/system/updates/check"
         || clean == "/api/auth/bootstrap"

@@ -1,0 +1,733 @@
+namespace mini_proxy
+
+priv service Storage {
+    fn driver() -> str
+    fn is_sql() -> bool
+    fn lock_state_sync() -> bool
+    fn unlock_state_sync()
+    fn lock_telemetry_sync() -> bool
+    fn unlock_telemetry_sync()
+    fn try_acquire_db_slot() -> bool
+    fn release_db_slot()
+    fn load_state_snapshot() -> (GatewayState, u64) fails { StorageError }
+    fn state_version() -> u64 fails { StorageError }
+    fn begin_state_tx() -> (u64, GatewayState, u64) fails { StorageError }
+    fn commit_state_tx(tx_id: u64, state: GatewayState) -> u64 fails { StorageError }
+    fn rollback_state_tx(tx_id: u64)
+    fn append_telemetry_batch(logs: Vec<RequestLog>, rollup_delta: RollupStore) -> u64 fails { StorageError }
+    fn import_explicit_telemetry(logs: Vec<RequestLog>, rollups: RollupStore, mark_migrated: bool) -> u64 fails { StorageError }
+    fn query_log_by_id(id: u64) -> Option<RequestLog> fails { StorageError }
+    fn query_logs_page(spec: SqlLogQuerySpec) -> SqlLogPage fails { StorageError }
+    fn query_logs_window(spec: SqlLogQuerySpec, since: u64, until: u64, cap: u64) -> (Vec<RequestLog>, bool) fails { StorageError }
+    fn query_rollups(rbac: SqlRbacScope, since_hour: u64, until_hour: u64) -> RollupStore fails { StorageError }
+    fn oldest_log_timestamp(rbac: SqlRbacScope) -> u64 fails { StorageError }
+    fn prune_expired(now_secs: u64) -> (u64, u64) fails { StorageError }
+    fn storage_info() -> StorageInfo fails { StorageError }
+}
+
+priv layer FileStorage: Storage {
+    fn driver() -> str { "file" }
+    fn is_sql() -> bool { false }
+    fn lock_state_sync() -> bool { true }
+    fn unlock_state_sync() {}
+    fn lock_telemetry_sync() -> bool { true }
+    fn unlock_telemetry_sync() {}
+    fn try_acquire_db_slot() -> bool { true }
+    fn release_db_slot() {}
+    fn load_state_snapshot() -> (GatewayState, u64) fails { StorageError } {
+        fail StorageError.Config("file storage uses filesystem state helpers")
+    }
+    fn state_version() -> u64 fails { StorageError } {
+        fail StorageError.Config("file storage uses filesystem stat")
+    }
+    fn begin_state_tx() -> (u64, GatewayState, u64) fails { StorageError } {
+        fail StorageError.Config("file storage uses flock transactions")
+    }
+    fn commit_state_tx(_tx_id: u64, _state: GatewayState) -> u64 fails { StorageError } {
+        fail StorageError.Config("file storage uses flock transactions")
+    }
+    fn rollback_state_tx(_tx_id: u64) {}
+    fn append_telemetry_batch(_logs: Vec<RequestLog>, _rollup_delta: RollupStore) -> u64 fails { StorageError } {
+        fail StorageError.Config("file storage uses jsonl journal")
+    }
+    fn import_explicit_telemetry(_logs: Vec<RequestLog>, _rollups: RollupStore, _mark_migrated: bool) -> u64 fails { StorageError } {
+        fail StorageError.Config("file storage uses jsonl journal")
+    }
+    fn query_log_by_id(_id: u64) -> Option<RequestLog> fails { StorageError } {
+        fail StorageError.Config("file storage uses in-memory history")
+    }
+    fn query_logs_page(_spec: SqlLogQuerySpec) -> SqlLogPage fails { StorageError } {
+        fail StorageError.Config("file storage uses in-memory history")
+    }
+    fn query_logs_window(_spec: SqlLogQuerySpec, _since: u64, _until: u64, _cap: u64) -> (Vec<RequestLog>, bool) fails { StorageError } {
+        fail StorageError.Config("file storage uses in-memory history")
+    }
+    fn query_rollups(_rbac: SqlRbacScope, _since_hour: u64, _until_hour: u64) -> RollupStore fails { StorageError } {
+        fail StorageError.Config("file storage uses json rollups")
+    }
+    fn oldest_log_timestamp(_rbac: SqlRbacScope) -> u64 fails { StorageError } {
+        fail StorageError.Config("file storage uses in-memory history")
+    }
+    fn prune_expired(_now_secs: u64) -> (u64, u64) fails { StorageError } { (0, 0) }
+    fn storage_info() -> StorageInfo fails { StorageError } {
+        StorageInfo { driver: "file", location: "state_dir", max_logs: LOG_RETENTION }
+    }
+}
+
+priv struct SqlRuntime {
+    sync_gate: std.sync.Channel<u8>,
+    telemetry_gate: std.sync.Channel<u8>,
+    db_slots: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+priv fn open_sql_runtime() -> SqlRuntime {
+    let ch = std.sync.Channel.new<u8>(1)
+    let _ = std.sync.Channel.send(ch, 1u8)
+    let tch = std.sync.Channel.new<u8>(1)
+    let _ = std.sync.Channel.send(tch, 1u8)
+    SqlRuntime {
+        sync_gate: ch,
+        telemetry_gate: tch,
+        db_slots: std.sync.Shared.new_mutex(0u64),
+    }
+}
+
+priv fn close_sql_runtime(move rt: SqlRuntime) {
+    let sync_gate = rt.sync_gate
+    let telemetry_gate = rt.telemetry_gate
+    let db_slots = rt.db_slots
+    std.sync.Channel.close(sync_gate)
+    let _ = std.sync.Channel.into_vec(move sync_gate)
+    std.sync.Channel.close(telemetry_gate)
+    let _ = std.sync.Channel.into_vec(move telemetry_gate)
+    std.sync.Shared.release_mutex(move db_slots)
+}
+
+priv layer SqlStorage(cfg: SqlStorageConfig): Storage needs { sql.Db, std.sys.Clock } {
+    let rt: SqlRuntime = open_sql_runtime()
+    defer close_sql_runtime(move rt)
+
+    fn driver() -> str { cfg.driver.clone() }
+    fn is_sql() -> bool { true }
+    fn lock_state_sync() -> bool {
+        (try std.sync.Channel.recv(rt.sync_gate)) is .Ok(_)
+    }
+    fn unlock_state_sync() {
+        let _ = std.sync.Channel.send(rt.sync_gate, 1u8)
+    }
+    fn lock_telemetry_sync() -> bool {
+        (try std.sync.Channel.recv(rt.telemetry_gate)) is .Ok(_)
+    }
+    fn unlock_telemetry_sync() {
+        let _ = std.sync.Channel.send(rt.telemetry_gate, 1u8)
+    }
+    fn try_acquire_db_slot() -> bool {
+        std.sync.Shared.with_mutex(rt.db_slots, { mut active =>
+            if active >= DB_CONCURRENCY_SLOTS { return false }
+            active += 1
+            true
+        })
+    }
+    fn release_db_slot() {
+        std.sync.Shared.with_mutex(rt.db_slots, { mut active =>
+            if active > 0 { active -= 1 }
+        })
+    }
+    fn load_state_snapshot() -> (GatewayState, u64) fails { StorageError } {
+        sql_load_state_snapshot()?
+    }
+    fn state_version() -> u64 fails { StorageError } {
+        sql_state_version()?
+    }
+    fn begin_state_tx() -> (u64, GatewayState, u64) fails { StorageError } {
+        sql_begin_state_tx()?
+    }
+    fn commit_state_tx(tx_id: u64, state: GatewayState) -> u64 fails { StorageError } {
+        sql_commit_state_tx(tx_id, state, now_epoch_secs())?
+    }
+    fn rollback_state_tx(tx_id: u64) {
+        sql_rollback_state_tx(tx_id)
+    }
+    fn append_telemetry_batch(logs: Vec<RequestLog>, rollup_delta: RollupStore) -> u64 fails { StorageError } {
+        sql_append_telemetry_batch(logs, rollup_delta)?
+    }
+    fn import_explicit_telemetry(logs: Vec<RequestLog>, rollups: RollupStore, mark_migrated: bool) -> u64 fails { StorageError } {
+        sql_import_explicit_telemetry(logs, rollups, mark_migrated)?
+    }
+    fn query_log_by_id(id: u64) -> Option<RequestLog> fails { StorageError } {
+        sql_query_log_by_id(id)?
+    }
+    fn query_logs_page(spec: SqlLogQuerySpec) -> SqlLogPage fails { StorageError } {
+        sql_query_logs_page(spec)?
+    }
+    fn query_logs_window(spec: SqlLogQuerySpec, since: u64, until: u64, cap: u64) -> (Vec<RequestLog>, bool) fails { StorageError } {
+        sql_query_logs_window(spec, since, until, cap)?
+    }
+    fn query_rollups(rbac: SqlRbacScope, since_hour: u64, until_hour: u64) -> RollupStore fails { StorageError } {
+        sql_query_rollups(rbac, since_hour, until_hour)?
+    }
+    fn oldest_log_timestamp(rbac: SqlRbacScope) -> u64 fails { StorageError } {
+        sql_oldest_log_timestamp(rbac)?
+    }
+    fn prune_expired(now_secs: u64) -> (u64, u64) fails { StorageError } {
+        sql_prune_expired(cfg, now_secs)?
+    }
+    fn storage_info() -> StorageInfo fails { StorageError } {
+        sql_storage_info(cfg)?
+    }
+}
+
+priv fn storage_err_to_io(err: StorageError) -> std.sys.IoError {
+    match err {
+        .Io(io) => io.clone(),
+        .Sql(_) => std.sys.io(.Invalid, "storage.sql"),
+        .Decode(_) => std.sys.io(.Invalid, "storage.decode"),
+        .Config(_) => std.sys.io(.Invalid, "storage.config"),
+    }
+}
+
+priv fn storage_load_state(dir: str) -> GatewayState
+    needs { Storage, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !Storage.is_sql() { return load_state(dir)? }
+    let (state, _) = Storage.load_state_snapshot() catch {
+        err => fail storage_err_to_io(err)
+    }
+    state
+}
+
+priv fn storage_transact(dir: str, f: (mut GatewayState) -> str from { f }) -> str
+    needs { Storage, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !Storage.is_sql() { return transact(dir, f)? }
+    let (tx_id, state, _) = Storage.begin_state_tx() catch {
+        err => fail storage_err_to_io(err)
+    }
+    let before = std.json.encode(state)
+    let response = f(mut state)
+    if std.json.encode(state) != before {
+        let _ = Storage.commit_state_tx(tx_id, state) catch {
+            err => {
+                Storage.rollback_state_tx(tx_id)
+                fail storage_err_to_io(err)
+            }
+        }
+    } else {
+        Storage.rollback_state_tx(tx_id)
+    }
+    response
+}
+
+priv fn normalize_storage_driver(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    if std.text.eq_ignore_ascii_case(trimmed, "sqlite") || std.text.eq_ignore_ascii_case(trimmed, "sqlite3") {
+        return "sqlite"
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "postgres") || std.text.eq_ignore_ascii_case(trimmed, "postgresql") || std.text.eq_ignore_ascii_case(trimmed, "pg") {
+        return "postgres"
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "file") || std.text.eq_ignore_ascii_case(trimmed, "json") {
+        return "file"
+    }
+    "invalid"
+}
+
+priv fn sanitize_pg_location(dsn: str) -> str {
+    let parsed = try pg.Config.from_url(dsn)
+    match parsed {
+        .Ok(cfg) => "postgres://${cfg.host}:${cfg.port}/${cfg.database}",
+        .Err(_) => "postgres://<configured>",
+    }
+}
+
+priv fn sqlite_display_location(path: str) -> str {
+    let slash: Option<u64> = try path.rfind("/")
+    match slash {
+        .Some(idx) => {
+            if idx + 1 < path.len() { path[idx + 1..].clone() } else { "bloodfrost.db" }
+        }
+        .None => if path.is_empty() { "bloodfrost.db" } else { path.clone() }
+    }
+}
+
+priv fn ensure_private_sqlite_file(db_path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let slash: Option<u64> = try db_path.rfind("/")
+    if slash is .Some(idx) {
+        if idx > 0 {
+            let parent = db_path[0..idx].clone()
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    if !std.sys.Fs.exists(db_path)? {
+        let fd = private_open(db_path, .ReadWriteCreateNoFollow)?
+        std.sys.Fs.close_quiet(move fd)
+    } else if !is_private(std.sys.Fs.stat(db_path)?) {
+        match try std.sys.Fs.open(db_path, .ReadWriteNoFollow) {
+            .Ok(fd) => {
+                secure_existing(fd)
+                std.sys.Fs.close_quiet(move fd)
+            }
+            .Err(_) => {}
+        }
+    }
+    if !is_private(std.sys.Fs.stat(db_path)?) {
+        std.sys.Stdio.eprintln("warning: sqlite database file does not have owner-only permissions")
+    }
+}
+
+priv fn sqlite_parent_dir(db_path: str, fallback_dir: str) -> str {
+    let slash: Option<u64> = try db_path.rfind("/")
+    if slash is .Some(idx) {
+        if idx > 0 { return db_path[0..idx].clone() }
+        return "/"
+    }
+    fallback_dir.clone()
+}
+
+priv fn check_file_mode_not_migrated(dir: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let db_path = std.path.join(dir, "bloodfrost.db")
+    let bak_path = "${state_file(dir)}.pre-sqlite.bak"
+    let has_db = std.sys.Fs.exists(db_path)?
+    let has_bak = std.sys.Fs.exists(bak_path)?
+    let has_state = std.sys.Fs.exists(state_file(dir))?
+    if !has_state && (has_db || has_bak) {
+        std.sys.Stdio.eprintln("bloodfrost: state directory '$dir' was already migrated to SQL storage (found bloodfrost.db or state.json.pre-sqlite.bak without state.json); omit --storage file or restore state.json.pre-sqlite.bak explicitly")
+        return false
+    }
+    true
+}
+
+priv fn check_sqlite_not_migrated_elsewhere(dir: str, db_path: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if dir.is_empty() { return true }
+    let has_db = std.sys.Fs.exists(db_path)?
+    let has_state = std.sys.Fs.exists(state_file(dir))?
+    let has_bak = std.sys.Fs.exists("${state_file(dir)}.pre-sqlite.bak")?
+    if !has_db && !has_state && has_bak {
+        std.sys.Stdio.eprintln("bloodfrost: state directory '$dir' contains state.json.pre-sqlite.bak but '$db_path' does not exist (likely migrated to a custom --storage-path or PostgreSQL); pass the original --storage-path/--storage or restore state.json.pre-sqlite.bak explicitly")
+        return false
+    }
+    true
+}
+
+priv fn backup_legacy_file(path: str)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let base = "${path}.pre-sqlite.bak"
+    if !(std.sys.Fs.exists(base) ?? true) {
+        std.sys.Fs.rename(path, base) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to rename legacy file $path")
+        }
+        return
+    }
+    for seq in 1u64..1000u64 {
+        let candidate = "${base}.${seq}"
+        if !(std.sys.Fs.exists(candidate) ?? true) {
+            std.sys.Fs.rename(path, candidate) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to rename legacy file $path")
+            }
+            return
+        }
+    }
+}
+
+priv fn sql_state_is_uninitialized() -> bool
+    needs { sql.Db } fails { StorageError } {
+    if !sql_has_control_state_row()? { return true }
+    let (st, ver) = sql_load_state_snapshot()?
+    ver <= 1 && st.users.is_empty() && st.teams.is_empty() && st.keys.is_empty() && st.sessions.is_empty()
+}
+
+// Atomically import legacy file-based state (state.json, request_logs.jsonl,
+// analytics_rollups.json) into a freshly initialized SQL database. Runs once
+// when gateway_control_state is empty/uninitialized; acquires state.lock to
+// interlock with any file-mode writer, and renames legacy files to
+// *.pre-sqlite.bak only after the SQL transaction commits.
+priv fn migrate_legacy_files_to_sql(dir: str, now_secs: u64) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { StorageError } {
+    if dir.is_empty() { return false }
+    let s_path = state_file(dir)
+    let j_path = journal_path(dir)
+    let r_path = rollups_path(dir)
+    let has_any = (std.sys.Fs.exists(s_path) catch { e => fail StorageError.Io(e) })
+        || (std.sys.Fs.exists(j_path) catch { e => fail StorageError.Io(e) })
+        || (std.sys.Fs.exists(r_path) catch { e => fail StorageError.Io(e) })
+    if !has_any { return false }
+
+    // Hold exclusive state.lock across eligibility check, SQL commit, and
+    // backup renames so two concurrent startups can never double-migrate.
+    with_private_lock(lock_file(dir), .Exclusive, { =>
+        let has_state = std.sys.Fs.exists(s_path) catch { e => fail StorageError.Io(e) }
+        let has_journal = std.sys.Fs.exists(j_path) catch { e => fail StorageError.Io(e) }
+        let has_rollups = std.sys.Fs.exists(r_path) catch { e => fail StorageError.Io(e) }
+        if !has_state && !has_journal && !has_rollups { return false }
+        if sql_meta_i64("migrated_from_file")? > 0 || !sql_state_is_uninitialized()? { return false }
+
+        // Refuse to migrate out from under a live file-mode gateway holding server.lock.
+        let server_lock_path = std.path.join(dir, "server.lock")
+        if std.sys.Fs.exists(server_lock_path) catch { e => fail StorageError.Io(e) } {
+            let probe = private_open(server_lock_path, .ReadWriteNoFollow) catch { e => fail StorageError.Io(e) }
+            let locked = try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)
+            std.sys.Fs.close_quiet(move probe)
+            if locked is .Err(_) {
+                std.sys.Stdio.eprintln("bloodfrost: cannot migrate legacy files while another gateway holds server.lock in '$dir'")
+                fail StorageError.Config("legacy file gateway is still running")
+            }
+        }
+
+        let state = if has_state {
+            read_state_file(dir) catch {
+                std.sys.IoError { .. } => fail StorageError.Decode("failed to read legacy state.json"),
+                std.Malformed { .. } => fail StorageError.Decode("invalid UTF-8 in legacy state.json"),
+                std.json.Bad { .. } => fail StorageError.Decode("invalid JSON in legacy state.json"),
+            }
+        } else {
+            empty_state()
+        }
+        let records = if has_journal {
+            let (parsed, skipped) = read_journal(j_path) catch { e => fail StorageError.Io(e) }
+            if skipped > 0 {
+                std.sys.Stdio.eprintln("warning: skipped $skipped malformed legacy request_logs.jsonl records during migration")
+            }
+            parsed
+        } else {
+            []
+        }
+        if !state.request_logs.is_empty() {
+            let seen = Set.new<u64>()
+            for item in records { let _ = seen.insert(item.id) }
+            for item in state.request_logs {
+                if !seen.contains(item.id) { records.push(item.clone()) }
+            }
+            records.sort_by({ a, b =>
+                if a.id < b.id { Ordering.Less } else if a.id == b.id { Ordering.Equal } else { Ordering.Greater }
+            })
+            state.request_logs = []
+        }
+        let rollups = if has_rollups {
+            read_rollups_file(r_path) catch { e => fail StorageError.Io(e) }
+        } else {
+            RollupStore {}
+        }
+        let max_id = rollups.last_log_id
+        for item in records {
+            if item.id > max_id { max_id = item.id }
+            if item.id > rollups.last_log_id {
+                fold_log_entry(mut rollups, item)
+            }
+        }
+        rollups.last_log_id = max_id
+
+        let mode = if sql.Db.dialect() is .Sqlite { sql.TxMode.Immediate } else { sql.TxMode.Deferred }
+        let tx_id = sql.Db.begin(mode) catch { e => fail StorageError.Sql(e) }
+        let res = try {
+            provide { sql.InTx(tx_id) } {
+                // Serialize cross-host Postgres migrations by locking control state
+                // and next_log_id in canonical order before re-checking eligibility.
+                let cur_ver_i64: Option<i64> = if sql.Db.dialect() is .Postgres {
+                    sql"SELECT version FROM gateway_control_state WHERE id = 1 FOR UPDATE".scalar_opt<i64>() catch {
+                        e => fail StorageError.Sql(e)
+                    }
+                } else {
+                    sql"SELECT version FROM gateway_control_state WHERE id = 1".scalar_opt<i64>() catch {
+                        e => fail StorageError.Sql(e)
+                    }
+                }
+                let cur_next_i64: Option<i64> = if sql.Db.dialect() is .Postgres {
+                    sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id' FOR UPDATE".scalar_opt<i64>() catch {
+                        e => fail StorageError.Sql(e)
+                    }
+                } else {
+                    sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id'".scalar_opt<i64>() catch {
+                        e => fail StorageError.Sql(e)
+                    }
+                }
+                if sql_meta_i64("migrated_from_file")? > 0 || !sql_state_is_uninitialized()? {
+                    false
+                } else {
+                    let cur_ver = match cur_ver_i64 { .Some(v) => sql_i64_to_u64(v), .None => 0u64 }
+                    let new_ver = sat_add_u64(cur_ver, 1)
+                    if new_ver < 2 { new_ver = 2 }
+                    let new_ver_i = u64_to_sql_i64(new_ver)
+                    let cur_next = match cur_next_i64 { .Some(v) => sql_i64_to_u64(v), .None => 0u64 }
+                    if cur_next > max_id { max_id = cur_next }
+                    let encoded = std.json.encode(state)
+                    let now_i = u64_to_sql_i64(now_secs)
+                    let _ = sql"INSERT INTO gateway_control_state (id, version, state_json, updated_at) VALUES (1, $new_ver_i, $encoded, $now_i) ON CONFLICT (id) DO UPDATE SET version = excluded.version, state_json = excluded.state_json, updated_at = excluded.updated_at".exec() catch {
+                        e => fail StorageError.Sql(e)
+                    }
+                    for i in 0..records.len() {
+                        let rec = records[i].clone()
+                        if rec.id == 0 {
+                            max_id = sat_add_u64(max_id, 1)
+                            rec.id = max_id
+                        }
+                        if rec.request_id.is_empty() { rec.request_id = "req_${rec.id}" }
+                        sql_insert_request_log(rec, true)?
+                    }
+                    for i in 0..rollups.entries.len() {
+                        sql_upsert_rollup_entry(rollups.entries[i])?
+                    }
+                    sql_set_meta_i64("next_log_id", max_id)?
+                    let prev_rollup_id = sql_meta_i64("last_rollup_log_id")?
+                    let new_rollup_id = if max_id > prev_rollup_id { max_id } else { prev_rollup_id }
+                    sql_set_meta_i64("last_rollup_log_id", new_rollup_id)?
+                    sql_set_meta_i64("migrated_from_file", 1)?
+                    true
+                }
+            }
+        }
+        let did_migrate = match res {
+            .Ok(migrated) => {
+                if migrated {
+                    sql.Db.commit(tx_id) catch {
+                        e => {
+                            sql.Db.rollback(tx_id) ?? ()
+                            fail StorageError.Sql(e)
+                        }
+                    }
+                } else {
+                    sql.Db.rollback(tx_id) ?? ()
+                }
+                migrated
+            }
+            .Err(err) => {
+                sql.Db.rollback(tx_id) ?? ()
+                fail err
+            }
+        }
+        if !did_migrate { return false }
+
+        backup_legacy_file(s_path)
+        backup_legacy_file(j_path)
+        backup_legacy_file(r_path)
+        std.sys.Stdio.eprintln("bloodfrost: migrated legacy file state (${records.len()} logs, ${rollups.entries.len()} rollups) to sql storage")
+        true
+    }) catch {
+        std.sys.IoError { kind, path } => fail StorageError.Io(std.sys.io(kind, path)),
+        StorageError.Io(e) => fail StorageError.Io(e),
+        StorageError.Sql(e) => fail StorageError.Sql(e),
+        StorageError.Decode(m) => fail StorageError.Decode(m),
+        StorageError.Config(m) => fail StorageError.Config(m),
+    }
+}
+
+priv fn prepare_sql_storage(dir: str, sql_cfg: SqlStorageConfig, limit: u64) -> (HotStore, History)
+    needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StorageError } {
+    sql_run_migrations()?
+    let now = now_epoch_secs()
+    sql_ensure_meta_rows(now)?
+    let _ = migrate_legacy_files_to_sql(dir, now)?
+    let _ = sql_prune_expired(sql_cfg, now)?
+    let (state, version) = sql_load_state_snapshot()?
+    let id_floor = sql_meta_i64("next_log_id")?
+    let hot = HotStore {
+        audit_seen: latest_audit_id(state),
+        stamp: .None,
+        state_version: version,
+        limit: if limit > 50000 { limit } else { 50000u64 },
+        base: state.keys.clone(),
+        state: state,
+        pending: std.VecDeque.new<RequestLog>(),
+    }
+    let history = History {
+        id_floor: id_floor,
+        last_prune_at: now,
+    }
+    (hot, history)
+}
+
+priv fn build_sql_rbac_scope(state: GatewayState, actor: User) -> SqlRbacScope {
+    if is_admin(actor.role) {
+        return SqlRbacScope { admin_all: true }
+    }
+    let team_ids: Vec<u64> = []
+    let member_teams: Vec<u64> = []
+    for team in state.teams {
+        if team_member_role(team, actor.id) is .Some(role) {
+            if is_team_admin_role(role) {
+                team_ids.push(team.id)
+            } else {
+                member_teams.push(team.id)
+            }
+        }
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for key in state.keys {
+        if key.owner_user_id == actor.id && member_teams.contains(key.team_id) {
+            pairs.push((key.team_id, key.id))
+        }
+    }
+    SqlRbacScope { admin_all: false, team_ids: team_ids, team_key_pairs: pairs }
+}
+
+priv fn build_sql_user_filter_keys(state: GatewayState, q: LogQuery) -> Option<Vec<u64>> {
+    if !q.has_user_id { return .None }
+    let keys: Vec<u64> = []
+    if q.user_id == 0 {
+        keys.push(0u64)
+        for key in state.keys {
+            if key.owner_user_id == 0 { keys.push(key.id) }
+        }
+    } else {
+        for key in state.keys {
+            if key.owner_user_id == q.user_id { keys.push(key.id) }
+        }
+    }
+    .Some(keys)
+}
+
+priv fn system_storage_get(
+    dir: str,
+    header_block: str,
+    max_logs: u64,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    history: view std.sync.Shared<std.sync.Mutex<History>>,
+) -> str
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
+    let state = storage_load_state(dir) catch {
+        std.sys.IoError { .. } => return json_error("500 Internal Server Error", "state_error", "state unavailable"),
+        std.Malformed { .. } => return json_error("500 Internal Server Error", "state_error", "state unavailable"),
+        std.json.Bad { .. } => return json_error("500 Internal Server Error", "state_error", "state unavailable"),
+    }
+    let token = session_credential(header_block)
+    let .Some(actor) = principal(state, token) else { return unauthorized() }
+    if !is_admin(actor.role) { return forbidden() }
+    if Storage.is_sql() {
+        let info = Storage.storage_info() catch {
+            StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) =>
+                return json_error("500 Internal Server Error", "storage_error", "storage info unavailable")
+        }
+        let (pending_count, pending_newest) = std.sync.Shared.with_mutex(store, { mut hot =>
+            let newest = 0u64
+            for i in 0..hot.pending.len() {
+                if hot.pending.get(i) is .Some(item) {
+                    if item.timestamp > newest { newest = item.timestamp }
+                }
+            }
+            (hot.pending.len(), newest)
+        })
+        let (hist_pending_count, hist_newest) = std.sync.Shared.with_mutex(history, { mut h =>
+            let newest = 0u64
+            for item in h.pending_sql_logs {
+                if item.timestamp > newest { newest = item.timestamp }
+            }
+            (h.pending_sql_logs.len(), newest)
+        })
+        info.total_logs = sat_add_u64(info.total_logs, sat_add_u64(pending_count, hist_pending_count))
+        if pending_newest > info.newest_log_at { info.newest_log_at = pending_newest }
+        if hist_newest > info.newest_log_at { info.newest_log_at = hist_newest }
+        return json_response("200 OK", std.json.encode(info))
+    }
+    let records = std.sync.Shared.with_mutex(history, { mut h =>
+        let recs = h.records.clone()
+        let batch = std.sync.Shared.with_mutex(store, { mut hot =>
+            LogBatch { entries: hot.pending.clone(), count: hot.queued }
+        })
+        merge_batch_from(mut recs, move batch, max_logs, h.id_floor)
+        recs
+    })
+    let oldest = 0u64
+    let newest = 0u64
+    for r in records {
+        if r.timestamp > 0 {
+            if oldest == 0 || r.timestamp < oldest { oldest = r.timestamp }
+            if r.timestamp > newest { newest = r.timestamp }
+        }
+    }
+    let rollups = load_rollups(dir) ?? RollupStore {}
+    let info = StorageInfo {
+        driver: "file",
+        location: sqlite_display_location(dir),
+        log_retention_days: 0,
+        rollup_retention_days: ROLLUP_RETENTION_SECS / 86400,
+        max_logs: max_logs,
+        total_logs: records.len(),
+        total_rollups: rollups.entries.len(),
+        oldest_log_at: oldest,
+        newest_log_at: newest,
+        migrated_from_file: false,
+    }
+    json_response("200 OK", std.json.encode(info))
+}
+
+test "legacy file state, logs, and rollups migrate atomically to sqlite without data loss" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("sqlite_legacy_migration", { dir =>
+            let now = now_epoch_secs()
+            let base_ts = ((now - 7200) / 3600) * 3600
+            let state = GatewayState {
+                users: [User { id: 1, email: "admin@example.test", password_salt: "s", password_hash: "h", role: "admin" }],
+                sessions: [],
+                teams: [Team { id: 2, name: "alpha", allowed_models: ["chat"], members: [TeamMember { user_id: 1, role: "admin" }] }],
+                keys: [VirtualKey { id: 3, team_id: 2, owner_user_id: 1, name: "k1", secret_hash: "sh", revoked: false, requests: 2, total_tokens: 300 }],
+                audit_logs: [AuditEntry { id: 4, actor: "admin@example.test", action: "team.create", target: "team:2", detail: "alpha", timestamp: base_ts }],
+                next_id: 5,
+            }
+            save_state(dir, state)?
+            let log1 = RequestLog {
+                id: 1, metadata_version: 1, request_id: "req_1", key_id: 3, team_id: 2, model: "chat",
+                provider: "openai", upstream: "u1", status: 200, outcome: "ok", latency_ms: 100,
+                prompt_tokens: 80, completion_tokens: 20, total_tokens: 100, cost_microusd: 250, timestamp: base_ts, usage_known: true,
+            }
+            let log2 = RequestLog {
+                id: 2, metadata_version: 1, request_id: "req_2", key_id: 3, team_id: 2, model: "chat",
+                provider: "openai", upstream: "u1", status: 200, outcome: "ok", latency_ms: 150,
+                prompt_tokens: 150, completion_tokens: 50, total_tokens: 200, cost_microusd: 500, timestamp: base_ts + 60, usage_known: true,
+            }
+            replace_journal(journal_path(dir), [log1.clone(), log2])?
+            // Only log1 was rolled up before upgrade; migration must fold log2 without double-counting log1.
+            let partial_rollups = RollupStore { last_log_id: 1 }
+            fold_log_entry(mut partial_rollups, log1)
+            write_rollups_file(rollups_path(dir), partial_rollups)?
+
+            let db_path = std.path.join(dir, "bloodfrost.db")
+            ensure_private_sqlite_file(db_path)?
+            let sql_cfg = SqlStorageConfig { driver: "sqlite", location: "bloodfrost.db" }
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { readers: 2, busy_ms: 2000 }) } {
+                let (hot, history) = prepare_sql_storage(dir, sql_cfg, 5000)?
+                assert hot.state.users.len() == 1 && hot.state.teams.len() == 1 && hot.state.keys.len() == 1
+                assert history.id_floor == 2
+                let info = sql_storage_info(sql_cfg)?
+                assert info.total_logs == 2 && info.total_rollups == 1 && info.migrated_from_file
+                let rollups = sql_query_rollups(SqlRbacScope { admin_all: true }, 0, now + 3600)?
+                assert rollups.last_log_id == 2 && rollups.entries.len() == 1
+                assert rollups.entries[0].requests == 2 && rollups.entries[0].total_tokens == 300
+                // Legacy files were moved to *.pre-sqlite.bak and originals removed.
+                assert !std.sys.Fs.exists(state_file(dir))?
+                assert std.sys.Fs.exists("${state_file(dir)}.pre-sqlite.bak")?
+                assert std.sys.Fs.exists("${journal_path(dir)}.pre-sqlite.bak")?
+                assert std.sys.Fs.exists("${rollups_path(dir)}.pre-sqlite.bak")?
+            }
+        })?
+    }
+}
+
+test "postgres dsn sanitizer never leaks credentials or query params" {
+    assert sanitize_pg_location("postgres://secretuser:supersecret@db.internal:5433/bloodfrost?sslmode=require") == "postgres://db.internal:5433/bloodfrost"
+    assert sanitize_pg_location("postgresql://user@localhost/mydb") == "postgres://localhost:5432/mydb"
+    assert !sanitize_pg_location("postgres://alice:supersecret@host/db").contains("supersecret")
+    assert !sanitize_pg_location("postgres://alice:supersecret@host/db").contains("alice")
+}
+
+test "file rollback guard and existing sqlite permission tightening" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("sqlite_guards", { dir =>
+            let db_path = std.path.join(dir, "bloodfrost.db")
+            std.sys.Fs.write(db_path, std.bytes.of_str(""))?
+            ensure_private_sqlite_file(db_path)?
+            assert is_private(std.sys.Fs.stat(db_path)?)
+            // bloodfrost.db present without state.json -> file mode must refuse open bootstrap.
+            assert !check_file_mode_not_migrated(dir)?
+            // Custom-path migration leaves state.json.pre-sqlite.bak without bloodfrost.db -> must also refuse both file and default sqlite.
+            std.sys.Fs.remove(db_path)?
+            std.sys.Fs.write("${state_file(dir)}.pre-sqlite.bak", std.bytes.of_str("{}"))?
+            assert !check_file_mode_not_migrated(dir)?
+            assert !check_sqlite_not_migrated_elsewhere(dir, db_path)?
+            save_state(dir, empty_state())?
+            assert check_file_mode_not_migrated(dir)?
+            assert check_sqlite_not_migrated_elsewhere(dir, db_path)?
+        })?
+    }
+}

@@ -17,7 +17,7 @@ priv fn console_fixture() -> GatewayState {
 }
 
 test "console protects the last enabled admin and refuses revoked rotation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("console_auth", { dir =>
             let state = console_fixture()
             state.keys[0].revoked = true
@@ -33,7 +33,7 @@ test "console protects the last enabled admin and refuses revoked rotation" {
 }
 
 test "console denies disabled owners and removed members" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("console_owner", { dir =>
             let state = console_fixture()
             state.users[1].disabled = true
@@ -98,7 +98,7 @@ test "console cache namespaces include both team and key identifiers" {
 }
 
 test "console admission logs model and quota rejections without charging" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("console_budgets", { dir =>
             let state = console_fixture()
             state.keys[0].allowed_models = ["chat", "outside"]
@@ -137,7 +137,7 @@ test "console admission logs model and quota rejections without charging" {
 }
 
 test "console key PATCH limits policy to administrators and preserves live usage" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("console_patch", { dir =>
             let state = console_fixture()
             state.keys[0].requests = 10
@@ -163,7 +163,7 @@ test "console key PATCH limits policy to administrators and preserves live usage
 }
 
 test "console playground accepts streaming and nonstreaming owner requests and rejects impersonation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         let state = console_fixture()
         let member = "Authorization: Bearer member"
         let admin = "Authorization: Bearer admin"
@@ -187,7 +187,7 @@ test "console playground accepts streaming and nonstreaming owner requests and r
 }
 
 test "console log pages sort by timestamp and id and hide other owners before totals" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("console_logs", { dir =>
             let state = console_fixture()
             state.keys.push(make_virtual_key(8, 3, "service", "shared"))
@@ -275,7 +275,7 @@ test "console model selection rejects duplicate aliases before admission" {
 }
 
 test "console MCP grants intersect key and team policies before charging" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         let state = console_fixture()
         let server = McpServerDef { name: "docs", addr: "localhost:8080" }
         let request = mcp_admission([server], r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"docs__search"}}"#)
@@ -293,7 +293,7 @@ test "console MCP grants intersect key and team policies before charging" {
 }
 
 test "console reserves management paths with queries and checks config targets" {
-    for path in ["/api/providers/health", "/api/playground/chat", "/api/system/info", "/api/system/updates", "/api/system/updates/check", "/api/virtual-keys/42", "/api/governance/logs/9", "/api/governance/timeseries?window=1h", "/mcp"] {
+    for path in ["/api/providers/health", "/api/playground/chat", "/api/system/info", "/api/system/storage", "/api/system/updates", "/api/system/updates/check", "/api/virtual-keys/42", "/api/governance/logs/9", "/api/governance/timeseries?window=1h", "/mcp"] {
         assert is_reserved_oss_route(path)
     }
     let cfg = FileGatewayConfig {
@@ -306,7 +306,7 @@ test "console reserves management paths with queries and checks config targets" 
 }
 
 test "system info endpoint is restricted to global administrators" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("system_info", { dir =>
             let state = console_fixture()
             let future = now_epoch_secs() + 3600
@@ -328,7 +328,7 @@ test "system info endpoint is restricted to global administrators" {
 }
 
 test "impersonation never confers a newly promoted role or restores another session" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("impersonation", { dir =>
             let state = console_fixture()
             state.sessions.push(Session { token: "other", user_id: 1 })
@@ -355,7 +355,7 @@ test "impersonation never confers a newly promoted role or restores another sess
 }
 
 test "journal migration retries without duplicates and repairs a partial tail" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("journal_restart", { dir =>
             let state = console_fixture()
             let log = RequestLog { id: 100, key_id: 4, team_id: 3, model: "chat", status: 200 }
@@ -378,7 +378,7 @@ test "journal migration retries without duplicates and repairs a partial tail" {
 }
 
 test "journal skips a corrupt middle line and keeps neighboring entries" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("journal_corruption", { dir =>
             let path = journal_path(dir)
             let item = RequestLog { id: 1, key_id: 2, team_id: 3, model: "chat", status: 200 }
@@ -397,7 +397,7 @@ test "journal skips a corrupt middle line and keeps neighboring entries" {
 }
 
 test "state and journal and their locks are owner only" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("private_files", { dir =>
             save_state(dir, console_fixture())?
             let _ = prepare_journal(dir, 10)?
@@ -409,7 +409,7 @@ test "state and journal and their locks are owner only" {
 }
 
 test "stop impersonation restores the matching parent session" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("impersonation_stop", { dir =>
             let state = console_fixture()
             state.sessions = [make_session(1, "stop-parent", now_epoch_secs() + 3600)]
@@ -431,7 +431,7 @@ test "stop impersonation restores the matching parent session" {
 }
 
 test "logout during impersonation revokes parent and child sessions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("impersonation_logout", { dir =>
             let future = now_epoch_secs() + 3600
             let state = GatewayState {
@@ -461,7 +461,7 @@ test "logout during impersonation revokes parent and child sessions" {
 }
 
 test "impersonated key mutations record admin attribution" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("impersonation_audit", { dir =>
             let state = console_fixture()
             state.sessions = [make_session(1, "audit-parent", now_epoch_secs() + 3600)]
@@ -488,7 +488,7 @@ test "impersonated key mutations record admin attribution" {
 }
 
 test "legacy sessions authenticate and expired sessions are pruned on login" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("session_pruning", { dir =>
             let future = now_epoch_secs() + 3600
             let user = make_user(1, NewUser {
@@ -520,7 +520,7 @@ test "legacy sessions authenticate and expired sessions are pruned on login" {
 }
 
 priv fn exercise_store(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStore>>) -> u64
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
     let count = 0u64
     for _ in 0..50u64 {
         let request = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat" }
@@ -538,7 +538,7 @@ priv fn exercise_store(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotS
 }
 
 test "parallel admissions and flushes preserve exact budgets and retained IDs" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, FileStorage, std.tasks.PoolTasks } {
         std.test.with_temp_dir("parallel_store", { dir =>
             let state = console_fixture()
             state.keys[0].max_requests = 125

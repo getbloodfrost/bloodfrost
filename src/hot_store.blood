@@ -8,13 +8,24 @@ priv struct TokenReservation {
     amount: u64,
 }
 
+@derive(Copy)
+priv struct PendingUsageDelta {
+    key_id: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    cost_microusd: u64,
+    last_used_at: u64,
+}
+
 // One mutex per listener. Never hold it across upstream I/O, journal encoding,
 // fsync, or waiting for a file lock. Only the publisher owns state.lock.
 // The baseline is the last published set of counters, not an auth snapshot.
 priv struct HotStore {
     state: GatewayState,
     base: Vec<VirtualKey>,
-    stamp: std.sys.Stat,
+    stamp: Option<std.sys.Stat> = .None,
+    state_version: u64 = 0,
     publishing: bool = false,
     dirty: bool = false,
     stopping: bool = false,
@@ -24,6 +35,7 @@ priv struct HotStore {
     pending: std.VecDeque<RequestLog>,
     rollup_delta: RollupStore = RollupStore {},
     reservations: Vec<TokenReservation> = [],
+    pending_usage: Vec<PendingUsageDelta> = [],
     queued: u64 = 0,
     // Highest audit entry already handed to plugins.
     audit_seen: u64 = 0,
@@ -42,7 +54,20 @@ priv fn latest_audit_id(state: GatewayState) -> u64 {
 // the mutex, so concurrent requests never hand out the same entry twice. On a
 // read failure it stays put and the next call picks the entries up.
 priv fn take_new_audits(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str) -> Vec<AuditEntry>
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
+    if Storage.is_sql() {
+        refresh_store_sql(store) ?? ()
+        return std.sync.Shared.with_mutex(store, { mut hot =>
+            let fresh: Vec<AuditEntry> = []
+            let seen = hot.audit_seen
+            for entry in hot.state.audit_logs {
+                if entry.id <= seen { continue }
+                if entry.id > hot.audit_seen { hot.audit_seen = entry.id }
+                fresh.push(entry.clone())
+            }
+            fresh
+        })
+    }
     let peer_state: Option<GatewayState> = if shared_directory(store) {
         .Some(load_state(dir) ?? return [])
     } else {
@@ -71,17 +96,27 @@ priv fn counter_delta(current: u64, previous: u64) -> u64 {
     if current > previous { current - previous } else { 0 }
 }
 
+priv fn base_key_by_id(base: Vec<VirtualKey>, id: u64, hint: u64) -> Option<VirtualKey> {
+    if hint < base.len() && base[hint].id == id {
+        return .Some(base[hint].clone())
+    }
+    for i in 0..base.len() {
+        if base[i].id == id { return .Some(base[i].clone()) }
+    }
+    .None
+}
+
 // Rebase only locally earned usage. Disk owns every policy field, including
 // revocation and key rotation. Never resurrect a removed key or an old window.
 priv fn merge_usage(mut state: GatewayState, local: GatewayState, base: Vec<VirtualKey>) {
     for i in 0..local.keys.len() {
         let key = local.keys[i]
-        let prev = base[i]
         let at = if i < state.keys.len() && state.keys[i].id == key.id {
             i
         } else {
             key_index(state, key.id) ?? continue
         }
+        let prev = base_key_by_id(base, key.id, i) ?? VirtualKey { id: key.id, team_id: key.team_id, name: "", secret_hash: "", revoked: false }
         state.keys[at].requests = sat_add_u64(state.keys[at].requests, counter_delta(key.requests, prev.requests))
         state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, counter_delta(key.prompt_tokens, prev.prompt_tokens))
         state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, counter_delta(key.completion_tokens, prev.completion_tokens))
@@ -103,7 +138,7 @@ priv fn refresh_store(dir: str, mut hot: HotStore)
     if hot.publishing { return }
     let path = state_file(dir)
     let stamp = std.sys.Fs.stat(path)?
-    if !changed(stamp, hot.stamp) { return }
+    if hot.stamp is .Some(prev) && !changed(stamp, prev) { return }
     // A rename between stat and read must never tag an old snapshot as new.
     loop {
         let state = read_state_file(dir)?
@@ -113,13 +148,197 @@ priv fn refresh_store(dir: str, mut hot: HotStore)
         if hot.dirty { merge_usage(mut state, hot.state, hot.base) }
         hot.state = state
         hot.base = base
-        hot.stamp = after
+        hot.stamp = .Some(after)
         return
     }
 }
 
+priv fn refresh_store_sql(store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
+    needs { Storage } fails { std.sys.IoError } {
+    if !Storage.lock_state_sync() { fail std.sys.io(.Invalid, "storage.sync") }
+    defer Storage.unlock_state_sync()
+    refresh_store_sql_locked(store)?
+}
+
+priv fn refresh_store_sql_locked(store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
+    needs { Storage } fails { std.sys.IoError } {
+    let current_ver = std.sync.Shared.with_mutex(store, { mut hot => hot.state_version })
+    let latest_ver = Storage.state_version() catch { err => fail storage_err_to_io(err) }
+    if latest_ver <= current_ver { return }
+    let (db_state, new_ver) = Storage.load_state_snapshot() catch { err => fail storage_err_to_io(err) }
+    std.sync.Shared.with_mutex(store, { mut hot =>
+        if new_ver <= hot.state_version { return }
+        let base = db_state.keys.clone()
+        let merged = db_state.clone()
+        if hot.dirty { merge_usage(mut merged, hot.state, hot.base) }
+        hot.state = merged
+        hot.base = base
+        hot.state_version = new_ver
+    })
+}
+
+priv fn apply_pending_usage_deltas(mut state: GatewayState, deltas: Vec<PendingUsageDelta>) {
+    for d in deltas {
+        if key_index(state, d.key_id) is .Some(at) {
+            state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, d.prompt_tokens)
+            state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, d.completion_tokens)
+            state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, d.total_tokens)
+            state.keys[at].cost_microusd = sat_add_u64(state.keys[at].cost_microusd, d.cost_microusd)
+            if d.last_used_at > state.keys[at].last_used_at {
+                state.keys[at].last_used_at = d.last_used_at
+            }
+        }
+    }
+}
+
+priv fn sql_flush_usage(store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
+    needs { Storage } fails { std.sys.IoError } {
+    if !Storage.lock_state_sync() { fail std.sys.io(.Invalid, "storage.sync") }
+    defer Storage.unlock_state_sync()
+    let need_flush = std.sync.Shared.with_mutex(store, { mut hot => hot.dirty || !hot.pending_usage.is_empty() })
+    if !need_flush {
+        refresh_store_sql_locked(store)?
+        return
+    }
+    let (tx_id, db_state, _) = Storage.begin_state_tx() catch { err => fail storage_err_to_io(err) }
+    let snap: Option<(GatewayState, Vec<VirtualKey>, Vec<PendingUsageDelta>)> = std.sync.Shared.with_mutex(store, { mut hot =>
+        if !hot.dirty && hot.pending_usage.is_empty() { return .None }
+        hot.publishing = true
+        hot.dirty = false
+        let queued_deltas: Vec<PendingUsageDelta> = []
+        std.mem.swap(mut queued_deltas, mut hot.pending_usage)
+        .Some((hot.state.clone(), hot.base.clone(), queued_deltas))
+    })
+    let .Some((local_state, local_base, queued_deltas)) = snap else {
+        Storage.rollback_state_tx(tx_id)
+        return
+    }
+    merge_usage(mut db_state, local_state, local_base)
+    apply_pending_usage_deltas(mut db_state, queued_deltas)
+    let committed = try Storage.commit_state_tx(tx_id, db_state)
+    match committed {
+        .Ok(new_ver) => {
+            std.sync.Shared.with_mutex(store, { mut hot =>
+                hot.publishing = false
+                let merged = db_state.clone()
+                if hot.dirty { merge_usage(mut merged, hot.state, local_state.keys) }
+                hot.state = merged
+                hot.base = db_state.keys.clone()
+                if new_ver > hot.state_version { hot.state_version = new_ver }
+            })
+        }
+        .Err(err) => {
+            Storage.rollback_state_tx(tx_id)
+            std.sync.Shared.with_mutex(store, { mut hot =>
+                hot.publishing = false
+                hot.dirty = true
+                let restored: Vec<PendingUsageDelta> = queued_deltas
+                for newer in hot.pending_usage { restored.push(newer) }
+                hot.pending_usage = restored
+            })
+            fail storage_err_to_io(err)
+        }
+    }
+}
+
+priv fn bound_pending_sql_logs(mut logs: Vec<RequestLog>) {
+    if logs.len() > MAX_PENDING_SQL_LOGS {
+        logs.drop_front(logs.len() - MAX_PENDING_SQL_LOGS)
+    }
+}
+
+priv fn sql_flush_telemetry(
+    history: view std.sync.Shared<std.sync.Mutex<History>>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+) needs { Storage } fails { std.sys.IoError } {
+    // Serialize telemetry flushes without holding history mutex across SQL I/O,
+    // so concurrent readers wait for in-flight commits instead of missing pending rows.
+    if !Storage.lock_telemetry_sync() { fail std.sys.io(.Invalid, "storage.telemetry_sync") }
+    defer Storage.unlock_telemetry_sync()
+    let taken: Option<(Vec<RequestLog>, RollupStore)> = std.sync.Shared.with_mutex(history, { mut h =>
+        let batch = std.sync.Shared.with_mutex(store, { mut hot => take_batch(mut hot) })
+        loop {
+            let .Some(item) = batch.entries.pop_front() else { break }
+            h.pending_sql_logs.push(move item)
+        }
+        bound_pending_sql_logs(mut h.pending_sql_logs)
+        if !batch.rollup_delta.entries.is_empty() {
+            let _ = merge_rollup_store(mut h.pending_rollups, batch.rollup_delta)
+        }
+        if h.pending_sql_logs.is_empty() && h.pending_rollups.entries.is_empty() {
+            return .None
+        }
+        let logs: Vec<RequestLog> = []
+        std.mem.swap(mut logs, mut h.pending_sql_logs)
+        let rollups = RollupStore {}
+        std.mem.swap(mut rollups, mut h.pending_rollups)
+        .Some((logs, rollups))
+    })
+    let .Some((logs, rollups)) = taken else { return }
+    let written = try Storage.append_telemetry_batch(logs, rollups)
+    match written {
+        .Ok(last_id) => {
+            std.sync.Shared.with_mutex(history, { mut h =>
+                if last_id > h.id_floor { h.id_floor = last_id }
+            })
+        }
+        .Err(err) => {
+            if !is_transient_storage_err(err) {
+                // Non-transient data error: isolate valid rows individually so one
+                // poisoned record cannot wedge telemetry persistence forever.
+                let last_ok = 0u64
+                for item in logs {
+                    let single_delta = RollupStore {}
+                    fold_log_entry(mut single_delta, item)
+                    if (try Storage.append_telemetry_batch([item.clone()], single_delta)) is .Ok(id) {
+                        if id > last_ok { last_ok = id }
+                    }
+                }
+                std.sync.Shared.with_mutex(history, { mut h =>
+                    if last_ok > h.id_floor { h.id_floor = last_ok }
+                })
+                return
+            }
+            std.sync.Shared.with_mutex(history, { mut h =>
+                // Re-queue failed batch ahead of any newer entries, bounded to prevent OOM.
+                let combined: Vec<RequestLog> = logs
+                for newer in h.pending_sql_logs { combined.push(newer.clone()) }
+                bound_pending_sql_logs(mut combined)
+                h.pending_sql_logs = combined
+                let _ = merge_rollup_store(mut h.pending_rollups, rollups)
+            })
+            fail storage_err_to_io(err)
+        }
+    }
+}
+
+priv const SQL_PRUNE_INTERVAL_SECS: u64 = 3600
+
+priv fn sql_maybe_prune(history: view std.sync.Shared<std.sync.Mutex<History>>)
+    needs { Storage, std.sys.Clock, std.sys.Stdio } {
+    let now = now_epoch_secs()
+    let due = std.sync.Shared.with_mutex(history, { mut h =>
+        if h.last_prune_at > 0 && now >= h.last_prune_at && now - h.last_prune_at < SQL_PRUNE_INTERVAL_SECS {
+            return false
+        }
+        h.last_prune_at = now
+        true
+    })
+    if !due { return }
+    let _ = Storage.prune_expired(now) catch {
+        StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) => {
+            std.sys.Stdio.eprintln("warning: periodic sql retention prune failed, will retry")
+            return
+        }
+    }
+}
+
 priv fn flush_usage(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { Storage, std.sys.Fs } fails { std.sys.IoError } {
+    if Storage.is_sql() {
+        sql_flush_usage(store)?
+        return
+    }
     if !std.sync.Shared.with_mutex(store, { mut hot => hot.dirty || hot.publishing }) { return }
     with_private_lock(lock_file(dir), .Exclusive, { =>
         let copy: Option<GatewayState> = std.sync.Shared.with_mutex(store, { mut hot =>
@@ -136,9 +355,9 @@ priv fn flush_usage(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStor
             if result is .Err(_) { hot.dirty = true }
             // Directory sync can fail after rename. Count a published snapshot
             // exactly once even if we must retry its durability barrier.
-            if stamp is .Ok(current) && changed(current, hot.stamp) {
+            if stamp is .Ok(current) && (hot.stamp is .None || (hot.stamp is .Some(prev) && changed(current, prev))) {
                 hot.base = snapshot.keys.clone()
-                hot.stamp = current
+                hot.stamp = .Some(current)
             } else if result is .Ok(_) {
                 hot.base = snapshot.keys.clone()
             }
@@ -149,8 +368,24 @@ priv fn flush_usage(dir: str, store: view std.sync.Shared<std.sync.Mutex<HotStor
 
 priv fn flush_all(dir: str, history: view std.sync.Shared<std.sync.Mutex<History>>,
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>, limit: u64, force_rollups: bool) -> bool
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let saved = true
+    if Storage.is_sql() {
+        sql_flush_usage(store) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warning: sql usage flush failed, will retry")
+                saved = false
+            }
+        }
+        sql_flush_telemetry(history, store) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warning: sql telemetry flush failed, will retry")
+                saved = false
+            }
+        }
+        sql_maybe_prune(history)
+        return saved
+    }
     flush_usage(dir, store) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("warning: usage flush failed, will retry")
@@ -175,6 +410,11 @@ priv fn flush_all(dir: str, history: view std.sync.Shared<std.sync.Mutex<History
 priv fn enqueue(mut hot: HotStore, move log: RequestLog) needs { std.sys.Clock } {
     log.timestamp = now_epoch_secs()
     log.metadata_version = 1
+    log.prompt_tokens = clamp_ingest_u64(log.prompt_tokens)
+    log.completion_tokens = clamp_ingest_u64(log.completion_tokens)
+    log.total_tokens = clamp_ingest_u64(log.total_tokens)
+    log.cost_microusd = clamp_ingest_u64(log.cost_microusd)
+    log.latency_ms = clamp_ingest_u64(log.latency_ms)
     fold_log_entry(mut hot.rollup_delta, log)
     hot.queued = sat_add_u64(hot.queued, 1)
     if hot.pending.len() == hot.limit { let _ = hot.pending.pop_front() }
@@ -207,13 +447,16 @@ priv fn hot_release(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, key_i
 }
 
 priv fn hot_admit(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, header: str, request: AdmissionRequest) -> Admission
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
+    let is_sql = Storage.is_sql()
     let timer = std.time.Timer.start()
     loop {
         let last = timer.elapsed_ms() >= RESERVATION_GRACE_MS
         let result: Option<Admission> = std.sync.Shared.with_mutex(store, { mut hot =>
             if hot.draining || hot.shared_files { return .None }
-            refresh_store(dir, mut hot) ?? return .Some(Admission { status: 500 })
+            if !is_sql {
+                refresh_store(dir, mut hot) ?? return .Some(Admission { status: 500 })
+            }
             let attempt = request.clone()
             attempt.in_flight = hot.reservations.clone()
             let access = authenticate_request(mut hot.state, header, attempt)
@@ -234,11 +477,55 @@ priv fn hot_admit(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: st
     }
 }
 
-// Several gateways share the directory. The file lock serializes them and the
-// published counters; reservations stay local to this process, so they bound
-// its own concurrency but not a peer's requests that are still in flight.
+priv fn shared_admit_sql(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, header: str, request: AdmissionRequest) -> Admission
+    needs { Storage, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    loop {
+        let last = timer.elapsed_ms() >= RESERVATION_GRACE_MS
+        let access = try {
+            let (tx_id, state, _) = Storage.begin_state_tx()?
+            let attempt = request.clone()
+            attempt.in_flight = std.sync.Shared.with_mutex(store, { mut hot => hot.reservations.clone() })
+            let result = authenticate_request(mut state, header, attempt)
+            if result.status == 200 {
+                let _ = Storage.commit_state_tx(tx_id, state) catch {
+                    err => {
+                        Storage.rollback_state_tx(tx_id)
+                        fail err
+                    }
+                }
+                std.sync.Shared.with_mutex(store, { mut hot => hold_reservation(mut hot, result) })
+            } else {
+                Storage.rollback_state_tx(tx_id)
+            }
+            result
+        } catch {
+            StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) => Admission { status: 500 },
+        }
+        if access.contended && !last {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        if access.rejection is .Some(raw_log) {
+            let log = sanitize_log_for_sql(raw_log)
+            log.timestamp = now_epoch_secs()
+            log.metadata_version = 1
+            let delta = RollupStore {}
+            fold_log_entry(mut delta, log)
+            let _ = Storage.append_telemetry_batch([log], delta) catch {
+                StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) => return Admission { status: 500 },
+            }
+        }
+        return access
+    }
+}
+
+// Several gateways share the directory. The file lock (or SQLite transaction)
+// serializes them and the published counters; reservations stay local to this
+// process, so they bound its own concurrency but not a peer's in-flight calls.
 priv fn shared_admit(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, header: str, request: AdmissionRequest) -> Admission
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
+    if Storage.is_sql() { return shared_admit_sql(store, header, request) }
     let timer = std.time.Timer.start()
     loop {
         let last = timer.elapsed_ms() >= RESERVATION_GRACE_MS
@@ -273,14 +560,83 @@ priv fn shared_admit(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
     }
 }
 
+priv fn persist_log_sql(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, raw_entry: RequestLog, usage: Option<TokenUsage>)
+    needs { Storage, std.sys.Clock } {
+    let entry = sanitize_log_for_sql(raw_entry)
+    entry.timestamp = now_epoch_secs()
+    entry.metadata_version = 1
+    if usage is .Some(tokens) {
+        let clamped = TokenUsage {
+            prompt_tokens: clamp_ingest_u64(tokens.prompt_tokens),
+            completion_tokens: clamp_ingest_u64(tokens.completion_tokens),
+            total_tokens: clamp_ingest_u64(tokens.total_tokens),
+        }
+        let saved_usage = for attempt in 0u64..3u64 {
+            if attempt > 0 { std.sys.Clock.sleep(std.time.millis(100)) }
+            let tx_res = try Storage.begin_state_tx()
+            if tx_res is .Ok((tx_id, state, _)) {
+                let candidate = entry.clone()
+                apply_usage(mut state, mut candidate, clamped)
+                let committed = try Storage.commit_state_tx(tx_id, state)
+                if committed is .Ok(_) {
+                    entry = candidate
+                    break true
+                }
+                Storage.rollback_state_tx(tx_id)
+            }
+        } else {
+            false
+        }
+        if !saved_usage {
+            // Preserve the token/cost charge so background flush commits it once
+            // write contention clears instead of dropping usage silently.
+            entry.usage_known = true
+            entry.prompt_tokens = clamped.prompt_tokens
+            entry.completion_tokens = clamped.completion_tokens
+            entry.total_tokens = clamped.total_tokens
+            if entry.key_id > 0 {
+                let delta = PendingUsageDelta {
+                    key_id: entry.key_id,
+                    prompt_tokens: clamped.prompt_tokens,
+                    completion_tokens: clamped.completion_tokens,
+                    total_tokens: clamped.total_tokens,
+                    cost_microusd: entry.cost_microusd,
+                    last_used_at: entry.timestamp,
+                }
+                std.sync.Shared.with_mutex(store, { mut hot =>
+                    hot.pending_usage.push(delta)
+                    hot.dirty = true
+                })
+            }
+        }
+    }
+    let delta = RollupStore {}
+    fold_log_entry(mut delta, entry)
+    let logged = try Storage.append_telemetry_batch([entry.clone()], delta)
+    if logged is .Err(_) {
+        // Queue for background telemetry flush if the DB was busy.
+        std.sync.Shared.with_mutex(store, { mut hot =>
+            fold_log_entry(mut hot.rollup_delta, entry)
+            hot.queued = sat_add_u64(hot.queued, 1)
+            if hot.pending.len() == hot.limit { let _ = hot.pending.pop_front() }
+            hot.pending.push_back(move entry)
+        })
+    }
+}
+
 priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, move log: RequestLog, usage: Option<TokenUsage>)
-    needs { std.sys.Clock, std.sys.Fs } {
+    needs { Storage, std.sys.Clock, std.sys.Fs } {
     loop {
         let done = std.sync.Shared.with_mutex(store, { mut hot =>
             if hot.draining || hot.shared_files { return false }
             let entry = log.clone()
             if usage is .Some(tokens) {
-                apply_usage(mut hot.state, mut entry, tokens)
+                let clamped = TokenUsage {
+                    prompt_tokens: clamp_ingest_u64(tokens.prompt_tokens),
+                    completion_tokens: clamp_ingest_u64(tokens.completion_tokens),
+                    total_tokens: clamp_ingest_u64(tokens.total_tokens),
+                }
+                apply_usage(mut hot.state, mut entry, clamped)
                 hot.dirty = true
             }
             enqueue(mut hot, move entry)
@@ -288,7 +644,11 @@ priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
         })
         if done { return }
         if shared_directory(store) {
-            let _ = persist_log(dir, log, usage)
+            if Storage.is_sql() {
+                persist_log_sql(store, log, usage)
+            } else {
+                let _ = persist_log(dir, log, usage)
+            }
             return
         }
     }
@@ -296,15 +656,26 @@ priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
 
 priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>, dir: str, move request: ManagementRequest) -> Option<str>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    if shared_directory(store) { return management_response(dir, move request) }
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if Storage.is_sql() {
+        if !Storage.try_acquire_db_slot() {
+            return .Some(json_error("503 Service Unavailable", "storage_busy", "storage backend busy"))
+        }
+    }
+    defer if Storage.is_sql() { Storage.release_db_slot() }
+    if !Storage.is_sql() && shared_directory(store) { return management_response(dir, move request) }
     let .Some((method, raw)) = request_method_and_path(request.request_line) else { return .None }
     let (path, query) = split_path_query(raw)
     let header = request.header_block
     let error = json_error("500 Internal Server Error", "state_error", "state unavailable")
     if method == "GET" && (path == "/api/virtual-keys" || path.starts_with("/api/governance/")) {
+        if Storage.is_sql() {
+            refresh_store_sql(store) ?? return .Some(error)
+        }
         let snapshot: Option<GatewayState> = std.sync.Shared.with_mutex(store, { mut hot =>
-            refresh_store(dir, mut hot) ?? return .None
+            if !Storage.is_sql() {
+                refresh_store(dir, mut hot) ?? return .None
+            }
             .Some(hot.state.clone())
         })
         let .Some(state) = snapshot else { return .Some(error) }
@@ -312,6 +683,12 @@ priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
             return .Some(key_list(state, header, path == "/api/governance/usage"))
         }
         if principal(state, session_credential(header)).is_none() { return .Some(unauthorized()) }
+        if Storage.is_sql() {
+            if path != "/api/governance/audit-logs" {
+                sql_flush_telemetry(history, store) ?? return .Some(error)
+            }
+            return .Some(render_governance_sql(state, header, GovernancePath { max_logs: 0, path: path, query: query }))
+        }
         let limit = request.max_logs
         if path != "/api/governance/audit-logs" {
             let recent: Option<Vec<RequestLog>> = std.sync.Shared.with_mutex(history, { mut h =>
@@ -352,9 +729,18 @@ priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     }
     let response = management_response(dir, move request)
     if method != "GET" {
-        // Warm the new policy snapshot before returning to the administrator.
-        // On read failure the stamp remains stale and admission fails closed.
-        std.sync.Shared.with_mutex(store, { mut hot => refresh_store(dir, mut hot) ?? () })
+        if Storage.is_sql() {
+            if (try refresh_store_sql(store)) is .Err(_) {
+                std.sys.Clock.sleep(std.time.millis(50))
+                if (try refresh_store_sql(store)) is .Err(_) {
+                    return .Some(json_error("503 Service Unavailable", "storage_refresh_failed", "mutation committed but local policy cache refresh failed"))
+                }
+            }
+        } else {
+            // Warm the new policy snapshot before returning to the administrator.
+            // On read failure the stamp remains stale and admission fails closed.
+            std.sync.Shared.with_mutex(store, { mut hot => refresh_store(dir, mut hot) ?? () })
+        }
     }
     response
 }
@@ -387,12 +773,17 @@ priv fn shared_directory(store: view std.sync.Shared<std.sync.Mutex<HotStore>>) 
 
 priv fn share_directory(lease: std.os.Fd, cfg: GatewayConfig, store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>)
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sync.Shared.with_mutex(store, { mut hot => hot.draining = true })
     defer std.sync.Shared.with_mutex(store, { mut hot => hot.draining = false })
-    flush_usage(cfg.state_dir, store)?
-    flush_history(cfg.state_dir, history, store, cfg.max_logs)?
-    flush_rollups(cfg.state_dir, history, true)?
+    if Storage.is_sql() {
+        sql_flush_usage(store)?
+        sql_flush_telemetry(history, store)?
+    } else {
+        flush_usage(cfg.state_dir, store)?
+        flush_history(cfg.state_dir, history, store, cfg.max_logs)?
+        flush_rollups(cfg.state_dir, history, true)?
+    }
     std.sys.Fs.lock(lease, .Shared)?
     std.sync.Shared.with_mutex(store, { mut hot => hot.shared_files = true })
 }
@@ -409,19 +800,19 @@ priv fn reservation_fixture(dir: str, limit: u64) -> HotStore
     save_state(dir, state)?
     let base = state.keys.clone()
     HotStore {
-        state: state, base: base, stamp: std.sys.Fs.stat(state_file(dir))?,
+        state: state, base: base, stamp: .Some(std.sys.Fs.stat(state_file(dir))?),
         limit: 32, pending: std.VecDeque.new<RequestLog>(),
     }
 }
 
 priv fn finish_fixture(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, access: Admission, usage: Option<TokenUsage>)
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } {
     hot_complete(store, dir, RequestLog { id: 0, key_id: 4, team_id: 3, model: "chat", status: 200 }, usage)
     hot_release(store, access.key_id, access.reserved)
 }
 
 test "capped keys cannot overspend while requests are in flight" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("hot_token_reservations", { dir =>
             let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 10)?)
             defer std.sync.Shared.release_mutex(move store)
@@ -442,7 +833,7 @@ test "capped keys cannot overspend while requests are in flight" {
 }
 
 test "uncapped keys keep reservation tracking at zero" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("hot_uncapped_reservations", { dir =>
             let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 0)?)
             defer std.sync.Shared.release_mutex(move store)
@@ -457,7 +848,7 @@ test "uncapped keys keep reservation tracking at zero" {
 }
 
 test "generous caps admit concurrent requests and releases pair with admissions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("hot_generous_reservations", { dir =>
             let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 1000000)?)
             defer std.sync.Shared.release_mutex(move store)
@@ -484,7 +875,7 @@ test "generous caps admit concurrent requests and releases pair with admissions"
 }
 
 test "directories shared by several gateways still reserve locally" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("shared_reservations", { dir =>
             let hot = reservation_fixture(dir, 10)?
             hot.shared_files = true

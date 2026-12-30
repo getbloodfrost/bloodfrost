@@ -25,8 +25,8 @@ priv fn passkey_error() -> str {
 }
 
 priv fn list_passkeys(dir: str, headers: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state = load_state(dir)?
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = storage_load_state(dir)?
     let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
     let items: Vec<PasskeyInfo> = []
     for key in state.passkeys {
@@ -36,14 +36,14 @@ priv fn list_passkeys(dir: str, headers: str) -> str
 }
 
 priv fn edit_passkey(dir: str, headers: str, id: u64, remove: bool, body: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { Storage, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let name = ""
     if !remove {
         let doc = std.json.Doc.parse(body)?
         name = web_field(doc.root(), "name").trim()
         if name.is_empty() || name.len() > 128 { return passkey_error() }
     }
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         let .Some(actor) = principal(state, session_credential(headers)) else { return unauthorized() }
         for i in 0..state.passkeys.len() {
             if state.passkeys[i].id != id { continue }
@@ -110,7 +110,7 @@ priv fn evict_oldest_authenticate(mut state: GatewayState) -> bool {
 }
 
 priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let .Some(rp) = web_rp(headers) else {
         return json_error("400 Bad Request", "insecure_origin", "Passkeys require HTTPS or localhost.")
     }
@@ -121,13 +121,13 @@ priv fn passkey_options(dir: str, headers: str, body: str, register: bool) -> st
     }
     // Reject an unauthenticated registration before transact can rewrite state.
     if register {
-        let state = load_state(dir)?
+        let state = storage_load_state(dir)?
         if principal(state, session_credential(headers)).is_none() { return unauthorized() }
     }
     let nonce = b64url(std.sys.Random.bytes(32)?)
     let id = random_hex(16)?
     let handle = if register { b64url(std.sys.Random.bytes(32)?) } else { "" }
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         let now = now_epoch_secs()
         state.webauthn_challenges.retain({ c => c.expires_at > now })
         let user_id = 0u64
@@ -288,16 +288,16 @@ priv fn authenticate_passkey(mut state: GatewayState, challenge: WebAuthnChallen
 }
 
 priv fn verify_passkey(dir: str, headers: str, body: str, register: bool) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let doc = std.json.Doc.parse(body)?
     // Registration proofs also require authentication before consuming a challenge.
     if register {
-        let state = load_state(dir)?
+        let state = storage_load_state(dir)?
         if principal(state, session_credential(headers)).is_none() { return unauthorized() }
     }
     let id = web_field(doc.root(), "challenge_id")
     let token = if register { "" } else { random_hex(24)? }
-    transact(dir, { mut state =>
+    storage_transact(dir, { mut state =>
         // Errors returned below still commit consumption, including malformed proofs.
         let .Some(challenge) = take_challenge(mut state, id, now_epoch_secs()) else { return passkey_error() }
         if challenge.origin != request_origin(headers) || web_rp(headers) != .Some(challenge.rp_id.clone()) {
@@ -330,7 +330,7 @@ priv fn allow_login_options(window: view std.sync.Shared<std.sync.Mutex<LoginWin
 }
 
 test "unauthenticated registration options do not rewrite state" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("passkey_auth_before_transact", { dir =>
             save_state(dir, empty_state())?
             let before = std.sys.Fs.read_text(state_file(dir))?
@@ -342,7 +342,7 @@ test "unauthenticated registration options do not rewrite state" {
 }
 
 test "registration challenges have a per-user pending limit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FileStorage } {
         std.test.with_temp_dir("passkey_user_challenge_limit", { dir =>
             let future = now_epoch_secs() + 3600
             let state = GatewayState {

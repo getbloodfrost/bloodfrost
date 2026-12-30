@@ -1,0 +1,1357 @@
+namespace mini_proxy
+
+priv const DEFAULT_LOG_RETENTION_DAYS: u64 = 365
+priv const DEFAULT_ROLLUP_RETENTION_DAYS: u64 = 365
+priv const DEFAULT_SQL_POOL_MAX_SIZE: u64 = 16
+priv const DEFAULT_SQLITE_READERS: u64 = 4
+priv const SQL_RAW_ANALYTICS_CAP: u64 = 25000
+priv const SQL_BARE_LOG_LIMIT: u64 = 5000
+priv const MAX_INGEST_COUNTER: u64 = 1_000_000_000_000
+priv const MAX_PENDING_SQL_LOGS: u64 = 50000
+priv const DB_CONCURRENCY_SLOTS: u64 = 8
+
+priv enum StorageError {
+    Io(std.sys.IoError),
+    Sql(sql.Error),
+    Decode(str),
+    Config(str),
+}
+
+@derive(std.Json)
+pub struct StorageInfo {
+    pub driver: str,
+    pub location: str,
+    pub log_retention_days: u64 = 0,
+    pub rollup_retention_days: u64 = 0,
+    pub max_logs: u64 = 0,
+    pub total_logs: u64 = 0,
+    pub total_rollups: u64 = 0,
+    pub oldest_log_at: u64 = 0,
+    pub newest_log_at: u64 = 0,
+    pub migrated_from_file: bool = false,
+}
+
+priv struct SqlStorageConfig {
+    driver: str,
+    location: str,
+    log_retention_days: u64 = DEFAULT_LOG_RETENTION_DAYS,
+    rollup_retention_days: u64 = DEFAULT_ROLLUP_RETENTION_DAYS,
+}
+
+priv struct SqlRbacScope {
+    admin_all: bool = false,
+    team_ids: Vec<u64> = [],
+    team_key_pairs: Vec<(u64, u64)> = [],
+}
+
+priv struct SqlLogQuerySpec {
+    rbac: SqlRbacScope,
+    query: LogQuery,
+    user_filter_keys: Option<Vec<u64>> = .None,
+    bare: bool = false,
+}
+
+priv struct SqlLogPage {
+    logs: Vec<RequestLog> = [],
+    total_matched: u64 = 0,
+    total_retained: u64 = 0,
+    has_more: bool = false,
+    next_before_id: Option<u64> = .None,
+}
+
+@derive(sql.Row)
+priv struct SqlControlStateRow {
+    state_json: str,
+    version: i64,
+}
+
+@derive(sql.Row)
+priv struct SqlRequestLogRow {
+    id: i64,
+    metadata_version: i64,
+    request_id: str,
+    endpoint: str,
+    upstream: str,
+    upstream_model: str,
+    provider: str,
+    latency_ms: i64,
+    stream: i64,
+    attempts: i64,
+    failovers: i64,
+    cache_status: str,
+    usage_known: i64,
+    error_code: str,
+    outcome: str,
+    key_id: i64,
+    team_id: i64,
+    model: str,
+    status: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+    cost_microusd: i64,
+    timestamp: i64,
+}
+
+@derive(sql.Row)
+priv struct SqlRollupRow {
+    hour_ts: i64,
+    team_id: i64,
+    key_id: i64,
+    model: str,
+    upstream: str,
+    provider: str,
+    outcome: str,
+    cache_status: str,
+    requests: i64,
+    errors: i64,
+    failovers: i64,
+    cache_hits: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+    cost_microusd: i64,
+    latency_sum_ms: i64,
+    latency_samples: i64,
+    hist_0: i64,
+    hist_1: i64,
+    hist_2: i64,
+    hist_3: i64,
+    hist_4: i64,
+    hist_5: i64,
+    hist_6: i64,
+    hist_7: i64,
+    hist_8: i64,
+    hist_9: i64,
+    hist_10: i64,
+    hist_11: i64,
+}
+
+@derive(Copy, sql.Row)
+priv struct SqlCursorRow {
+    timestamp: i64,
+    id: i64,
+}
+
+priv fn strip_nul(s: str) -> str {
+    if s.contains("\0") { s.replace("\0", "") } else { s.clone() }
+}
+
+priv fn clamp_ingest_u64(v: u64) -> u64 {
+    if v > MAX_INGEST_COUNTER { MAX_INGEST_COUNTER } else { v }
+}
+
+priv fn sanitize_log_for_sql(log: RequestLog) -> RequestLog {
+    let clean = log.clone()
+    clean.request_id = strip_nul(clean.request_id)
+    clean.endpoint = strip_nul(clean.endpoint)
+    clean.upstream = strip_nul(clean.upstream)
+    clean.upstream_model = strip_nul(clean.upstream_model)
+    clean.provider = strip_nul(clean.provider)
+    clean.cache_status = strip_nul(clean.cache_status)
+    clean.error_code = strip_nul(clean.error_code)
+    clean.outcome = strip_nul(clean.outcome)
+    clean.model = strip_nul(clean.model)
+    clean.prompt_tokens = clamp_ingest_u64(clean.prompt_tokens)
+    clean.completion_tokens = clamp_ingest_u64(clean.completion_tokens)
+    clean.total_tokens = clamp_ingest_u64(clean.total_tokens)
+    clean.cost_microusd = clamp_ingest_u64(clean.cost_microusd)
+    clean.latency_ms = clamp_ingest_u64(clean.latency_ms)
+    clean.attempts = clamp_ingest_u64(clean.attempts)
+    clean.failovers = clamp_ingest_u64(clean.failovers)
+    clean
+}
+
+priv fn is_transient_storage_err(err: StorageError) -> bool {
+    match err {
+        StorageError.Io(_) => true,
+        StorageError.Decode(_) | StorageError.Config(_) => false,
+        StorageError.Sql(e) => match e {
+            sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.Transaction
+            | sql.Error.Internal => true,
+            sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage => false,
+        }
+    }
+}
+
+priv fn format_storage_error(err: StorageError) -> str {
+    match err {
+        StorageError.Io(_) => "filesystem or I/O error",
+        StorageError.Decode(msg) => msg.clone(),
+        StorageError.Config(msg) => msg.clone(),
+        StorageError.Sql(e) => match e {
+            sql.Error.Connection => "database connection failed",
+            sql.Error.Busy => "database busy",
+            sql.Error.Timeout => "database request timed out",
+            sql.Error.UniqueViolation => "database unique constraint violation",
+            sql.Error.ForeignKeyViolation => "database foreign key constraint violation",
+            sql.Error.Constraint => "database constraint violation",
+            sql.Error.Syntax { .. } => "database SQL syntax error",
+            sql.Error.NotFound => "database record not found",
+            sql.Error.Decode => "database row decode error",
+            sql.Error.Transaction => "database transaction error",
+            sql.Error.MigrationMismatch { .. } => "database schema migration mismatch",
+            sql.Error.Usage => "invalid database query usage",
+            sql.Error.Internal => "internal database driver error",
+        }
+    }
+}
+
+priv fn u64_to_sql_i64(v: u64) -> i64 {
+    let max_u64 = std.i64.MAX.to_u64()
+    if v > max_u64 { std.i64.MAX } else { v.to_i64() }
+}
+
+priv fn sql_i64_to_u64(v: i64) -> u64 {
+    if v <= 0 { 0u64 } else { v.to_u64() }
+}
+
+priv fn sql_row_to_request_log(row: SqlRequestLogRow) -> RequestLog {
+    RequestLog {
+        metadata_version: sql_i64_to_u64(row.metadata_version),
+        request_id: row.request_id.clone(),
+        endpoint: row.endpoint.clone(),
+        upstream: row.upstream.clone(),
+        upstream_model: row.upstream_model.clone(),
+        provider: row.provider.clone(),
+        latency_ms: sql_i64_to_u64(row.latency_ms),
+        stream: row.stream != 0,
+        attempts: sql_i64_to_u64(row.attempts),
+        failovers: sql_i64_to_u64(row.failovers),
+        cache_status: row.cache_status.clone(),
+        usage_known: row.usage_known != 0,
+        error_code: row.error_code.clone(),
+        outcome: row.outcome.clone(),
+        id: sql_i64_to_u64(row.id),
+        key_id: sql_i64_to_u64(row.key_id),
+        team_id: sql_i64_to_u64(row.team_id),
+        model: row.model.clone(),
+        status: sql_i64_to_u64(row.status),
+        prompt_tokens: sql_i64_to_u64(row.prompt_tokens),
+        completion_tokens: sql_i64_to_u64(row.completion_tokens),
+        total_tokens: sql_i64_to_u64(row.total_tokens),
+        cost_microusd: sql_i64_to_u64(row.cost_microusd),
+        timestamp: sql_i64_to_u64(row.timestamp),
+    }
+}
+
+priv fn sql_row_to_rollup_entry(row: SqlRollupRow) -> RollupEntry {
+    RollupEntry {
+        hour_ts: sql_i64_to_u64(row.hour_ts),
+        team_id: sql_i64_to_u64(row.team_id),
+        key_id: sql_i64_to_u64(row.key_id),
+        model: row.model.clone(),
+        upstream: row.upstream.clone(),
+        provider: row.provider.clone(),
+        outcome: row.outcome.clone(),
+        cache_status: row.cache_status.clone(),
+        requests: sql_i64_to_u64(row.requests),
+        errors: sql_i64_to_u64(row.errors),
+        failovers: sql_i64_to_u64(row.failovers),
+        cache_hits: sql_i64_to_u64(row.cache_hits),
+        prompt_tokens: sql_i64_to_u64(row.prompt_tokens),
+        completion_tokens: sql_i64_to_u64(row.completion_tokens),
+        total_tokens: sql_i64_to_u64(row.total_tokens),
+        cost_microusd: sql_i64_to_u64(row.cost_microusd),
+        latency_sum_ms: sql_i64_to_u64(row.latency_sum_ms),
+        latency_samples: sql_i64_to_u64(row.latency_samples),
+        latency_hist: [
+            sql_i64_to_u64(row.hist_0),
+            sql_i64_to_u64(row.hist_1),
+            sql_i64_to_u64(row.hist_2),
+            sql_i64_to_u64(row.hist_3),
+            sql_i64_to_u64(row.hist_4),
+            sql_i64_to_u64(row.hist_5),
+            sql_i64_to_u64(row.hist_6),
+            sql_i64_to_u64(row.hist_7),
+            sql_i64_to_u64(row.hist_8),
+            sql_i64_to_u64(row.hist_9),
+            sql_i64_to_u64(row.hist_10),
+            sql_i64_to_u64(row.hist_11),
+        ],
+    }
+}
+
+priv fn hist_slot(hist: Vec<u64>, idx: u64) -> i64 {
+    if idx < hist.len() { u64_to_sql_i64(hist[idx]) } else { 0i64 }
+}
+
+priv fn bloodfrost_sql_migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "init_bloodfrost_storage",
+            up: r##"
+CREATE TABLE IF NOT EXISTS storage_meta (
+    key TEXT PRIMARY KEY,
+    value_i64 BIGINT NOT NULL DEFAULT 0,
+    value_text TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS gateway_control_state (
+    id INTEGER PRIMARY KEY,
+    version BIGINT NOT NULL DEFAULT 1,
+    state_json TEXT NOT NULL,
+    updated_at BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS request_logs (
+    id BIGINT PRIMARY KEY,
+    metadata_version BIGINT NOT NULL DEFAULT 1,
+    request_id TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    upstream TEXT NOT NULL DEFAULT '',
+    upstream_model TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    latency_ms BIGINT NOT NULL DEFAULT 0,
+    stream INTEGER NOT NULL DEFAULT 0,
+    attempts BIGINT NOT NULL DEFAULT 0,
+    failovers BIGINT NOT NULL DEFAULT 0,
+    cache_status TEXT NOT NULL DEFAULT '',
+    usage_known INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    key_id BIGINT NOT NULL DEFAULT 0,
+    team_id BIGINT NOT NULL DEFAULT 0,
+    model TEXT NOT NULL DEFAULT '',
+    status BIGINT NOT NULL DEFAULT 0,
+    prompt_tokens BIGINT NOT NULL DEFAULT 0,
+    completion_tokens BIGINT NOT NULL DEFAULT 0,
+    total_tokens BIGINT NOT NULL DEFAULT 0,
+    cost_microusd BIGINT NOT NULL DEFAULT 0,
+    timestamp BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs (timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_team_ts ON request_logs (team_id, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_key_ts ON request_logs (key_id, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_model_ts ON request_logs (model, timestamp DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS analytics_rollups (
+    hour_ts BIGINT NOT NULL,
+    team_id BIGINT NOT NULL,
+    key_id BIGINT NOT NULL,
+    model TEXT NOT NULL,
+    upstream TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    cache_status TEXT NOT NULL,
+    requests BIGINT NOT NULL DEFAULT 0,
+    errors BIGINT NOT NULL DEFAULT 0,
+    failovers BIGINT NOT NULL DEFAULT 0,
+    cache_hits BIGINT NOT NULL DEFAULT 0,
+    prompt_tokens BIGINT NOT NULL DEFAULT 0,
+    completion_tokens BIGINT NOT NULL DEFAULT 0,
+    total_tokens BIGINT NOT NULL DEFAULT 0,
+    cost_microusd BIGINT NOT NULL DEFAULT 0,
+    latency_sum_ms BIGINT NOT NULL DEFAULT 0,
+    latency_samples BIGINT NOT NULL DEFAULT 0,
+    hist_0 BIGINT NOT NULL DEFAULT 0,
+    hist_1 BIGINT NOT NULL DEFAULT 0,
+    hist_2 BIGINT NOT NULL DEFAULT 0,
+    hist_3 BIGINT NOT NULL DEFAULT 0,
+    hist_4 BIGINT NOT NULL DEFAULT 0,
+    hist_5 BIGINT NOT NULL DEFAULT 0,
+    hist_6 BIGINT NOT NULL DEFAULT 0,
+    hist_7 BIGINT NOT NULL DEFAULT 0,
+    hist_8 BIGINT NOT NULL DEFAULT 0,
+    hist_9 BIGINT NOT NULL DEFAULT 0,
+    hist_10 BIGINT NOT NULL DEFAULT 0,
+    hist_11 BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour_ts, team_id, key_id, model, upstream, provider, outcome, cache_status)
+);
+
+CREATE INDEX IF NOT EXISTS idx_analytics_rollups_hour ON analytics_rollups (hour_ts);
+CREATE INDEX IF NOT EXISTS idx_analytics_rollups_team_hour ON analytics_rollups (team_id, hour_ts);
+"##,
+        },
+    ]
+}
+
+priv fn sql_run_migrations()
+    needs { sql.Db, std.sys.Clock } fails { StorageError } {
+    let migrations = bloodfrost_sql_migrations()
+    for attempt in 0u64..6u64 {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(100)) }
+        match try sql.migrate(migrations.view_of()) {
+            .Ok(_) => return,
+            .Err(e) => {
+                let retryable = match e {
+                    sql.Error.UniqueViolation
+                    | sql.Error.Busy
+                    | sql.Error.Transaction
+                    | sql.Error.Internal => true,
+                    _ => false,
+                }
+                if !retryable || attempt == 5 {
+                    fail StorageError.Sql(e)
+                }
+            }
+        }
+    }
+}
+
+priv fn sql_ensure_meta_rows(now_secs: u64)
+    needs { sql.Db } fails { StorageError } {
+    let now_i = u64_to_sql_i64(now_secs)
+    let empty_json = std.json.encode(empty_state())
+    let _ = sql"INSERT INTO storage_meta (key, value_i64, value_text) VALUES ('next_log_id', 0, '') ON CONFLICT (key) DO NOTHING".exec() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let _ = sql"INSERT INTO storage_meta (key, value_i64, value_text) VALUES ('last_rollup_log_id', 0, '') ON CONFLICT (key) DO NOTHING".exec() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let _ = sql"INSERT INTO storage_meta (key, value_i64, value_text) VALUES ('migrated_from_file', 0, '') ON CONFLICT (key) DO NOTHING".exec() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let _ = sql"INSERT INTO gateway_control_state (id, version, state_json, updated_at) VALUES (1, 1, $empty_json, $now_i) ON CONFLICT (id) DO NOTHING".exec() catch {
+        e => fail StorageError.Sql(e)
+    }
+}
+
+priv fn sql_has_control_state_row() -> bool
+    needs { sql.Db } fails { StorageError } {
+    let count: i64 = sql"SELECT COUNT(*) FROM gateway_control_state WHERE id = 1".scalar<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    count > 0
+}
+
+priv fn sql_meta_i64(key: str) -> u64
+    needs { sql.Db } fails { StorageError } {
+    let val: Option<i64> = sql"SELECT value_i64 FROM storage_meta WHERE key = $key".scalar_opt<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    match val {
+        .Some(n) => sql_i64_to_u64(n),
+        .None => 0u64,
+    }
+}
+
+priv fn sql_set_meta_i64(key: str, value: u64)
+    needs { sql.Db } fails { StorageError } {
+    let v = u64_to_sql_i64(value)
+    let _ = sql"INSERT INTO storage_meta (key, value_i64, value_text) VALUES ($key, $v, '') ON CONFLICT (key) DO UPDATE SET value_i64 = excluded.value_i64".exec() catch {
+        e => fail StorageError.Sql(e)
+    }
+}
+
+priv fn sql_decode_state_json(raw: str) -> GatewayState fails { StorageError } {
+    let state: GatewayState = std.json.decode(raw) catch {
+        std.json.Bad { .. } => fail StorageError.Decode("invalid control state json")
+    }
+    state
+}
+
+priv fn sql_load_state_snapshot() -> (GatewayState, u64)
+    needs { sql.Db } fails { StorageError } {
+    let row: Option<SqlControlStateRow> = sql"SELECT state_json, version FROM gateway_control_state WHERE id = 1".query_opt<SqlControlStateRow>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let .Some(found) = row else { return (empty_state(), 0u64) }
+    let state = sql_decode_state_json(found.state_json)?
+    (state, sql_i64_to_u64(found.version))
+}
+
+priv fn sql_state_version() -> u64
+    needs { sql.Db } fails { StorageError } {
+    let row: Option<i64> = sql"SELECT version FROM gateway_control_state WHERE id = 1".scalar_opt<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    match row {
+        .Some(v) => sql_i64_to_u64(v),
+        .None => 0u64,
+    }
+}
+
+priv fn sql_begin_state_tx() -> (u64, GatewayState, u64)
+    needs { sql.Db } fails { StorageError } {
+    let mode = if sql.Db.dialect() is .Sqlite { sql.TxMode.Immediate } else { sql.TxMode.Deferred }
+    let tx_id = sql.Db.begin(mode) catch {
+        e => fail StorageError.Sql(e)
+    }
+    let loaded = try {
+        provide { sql.InTx(tx_id) } {
+            let row: Option<SqlControlStateRow> = if sql.Db.dialect() is .Postgres {
+                sql"SELECT state_json, version FROM gateway_control_state WHERE id = 1 FOR UPDATE".query_opt<SqlControlStateRow>() catch {
+                    e => fail StorageError.Sql(e)
+                }
+            } else {
+                sql"SELECT state_json, version FROM gateway_control_state WHERE id = 1".query_opt<SqlControlStateRow>() catch {
+                    e => fail StorageError.Sql(e)
+                }
+            }
+            match row {
+                .Some(found) => (sql_decode_state_json(found.state_json)?, sql_i64_to_u64(found.version)),
+                .None => (empty_state(), 0u64),
+            }
+        }
+    }
+    match loaded {
+        .Ok((state, ver)) => (tx_id, state, ver),
+        .Err(err) => {
+            sql.Db.rollback(tx_id) ?? ()
+            fail err
+        }
+    }
+}
+
+priv fn sql_commit_state_tx(tx_id: u64, state: GatewayState, now_secs: u64) -> u64
+    needs { sql.Db } fails { StorageError } {
+    let clean = state.clone()
+    clean.request_logs = []
+    let encoded = std.json.encode(clean)
+    let now_i = u64_to_sql_i64(now_secs)
+    let next_ver = try {
+        provide { sql.InTx(tx_id) } {
+            let cur: Option<i64> = sql"SELECT version FROM gateway_control_state WHERE id = 1".scalar_opt<i64>() catch {
+                e => fail StorageError.Sql(e)
+            }
+            let ver = match cur {
+                .Some(v) => sat_add_u64(sql_i64_to_u64(v), 1),
+                .None => 1u64,
+            }
+            let ver_i = u64_to_sql_i64(ver)
+            let _ = sql"INSERT INTO gateway_control_state (id, version, state_json, updated_at) VALUES (1, $ver_i, $encoded, $now_i) ON CONFLICT (id) DO UPDATE SET version = excluded.version, state_json = excluded.state_json, updated_at = excluded.updated_at".exec() catch {
+                e => fail StorageError.Sql(e)
+            }
+            ver
+        }
+    }
+    match next_ver {
+        .Ok(v) => {
+            sql.Db.commit(tx_id) catch {
+                e => {
+                    sql.Db.rollback(tx_id) ?? ()
+                    fail StorageError.Sql(e)
+                }
+            }
+            v
+        }
+        .Err(err) => {
+            sql.Db.rollback(tx_id) ?? ()
+            fail err
+        }
+    }
+}
+
+priv fn sql_rollback_state_tx(tx_id: u64)
+    needs { sql.Db } {
+    sql.Db.rollback(tx_id) ?? ()
+}
+
+priv fn sql_insert_request_log(raw_log: RequestLog, ignore_conflict: bool)
+    needs { sql.Db } fails { StorageError } {
+    let log = sanitize_log_for_sql(raw_log)
+    let id = u64_to_sql_i64(log.id)
+    let mv = u64_to_sql_i64(log.metadata_version)
+    let req_id = log.request_id.clone()
+    let endpoint = log.endpoint.clone()
+    let upstream = log.upstream.clone()
+    let upstream_model = log.upstream_model.clone()
+    let provider = log.provider.clone()
+    let latency = u64_to_sql_i64(log.latency_ms)
+    let stream_i = if log.stream { 1i64 } else { 0i64 }
+    let attempts = u64_to_sql_i64(log.attempts)
+    let failovers = u64_to_sql_i64(log.failovers)
+    let cache_status = log.cache_status.clone()
+    let usage_known = if log.usage_known { 1i64 } else { 0i64 }
+    let error_code = log.error_code.clone()
+    let outcome = log.outcome.clone()
+    let key_id = u64_to_sql_i64(log.key_id)
+    let team_id = u64_to_sql_i64(log.team_id)
+    let model = log.model.clone()
+    let status = u64_to_sql_i64(log.status)
+    let pt = u64_to_sql_i64(log.prompt_tokens)
+    let ct = u64_to_sql_i64(log.completion_tokens)
+    let tt = u64_to_sql_i64(log.total_tokens)
+    let cost = u64_to_sql_i64(log.cost_microusd)
+    let ts = u64_to_sql_i64(log.timestamp)
+    if ignore_conflict {
+        let _ = sql"INSERT INTO request_logs (id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp) VALUES ($id, $mv, $req_id, $endpoint, $upstream, $upstream_model, $provider, $latency, $stream_i, $attempts, $failovers, $cache_status, $usage_known, $error_code, $outcome, $key_id, $team_id, $model, $status, $pt, $ct, $tt, $cost, $ts) ON CONFLICT (id) DO NOTHING".exec() catch {
+            e => fail StorageError.Sql(e)
+        }
+    } else {
+        let _ = sql"INSERT INTO request_logs (id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp) VALUES ($id, $mv, $req_id, $endpoint, $upstream, $upstream_model, $provider, $latency, $stream_i, $attempts, $failovers, $cache_status, $usage_known, $error_code, $outcome, $key_id, $team_id, $model, $status, $pt, $ct, $tt, $cost, $ts)".exec() catch {
+            e => fail StorageError.Sql(e)
+        }
+    }
+}
+
+priv fn sql_upsert_rollup_entry(entry: RollupEntry)
+    needs { sql.Db } fails { StorageError } {
+    let hour_ts = u64_to_sql_i64(entry.hour_ts)
+    let team_id = u64_to_sql_i64(entry.team_id)
+    let key_id = u64_to_sql_i64(entry.key_id)
+    let model = strip_nul(entry.model)
+    let upstream = strip_nul(entry.upstream)
+    let provider = strip_nul(entry.provider)
+    let outcome = strip_nul(entry.outcome)
+    let cache_status = strip_nul(entry.cache_status)
+    let requests = u64_to_sql_i64(entry.requests)
+    let errors = u64_to_sql_i64(entry.errors)
+    let failovers = u64_to_sql_i64(entry.failovers)
+    let cache_hits = u64_to_sql_i64(entry.cache_hits)
+    let pt = u64_to_sql_i64(entry.prompt_tokens)
+    let ct = u64_to_sql_i64(entry.completion_tokens)
+    let tt = u64_to_sql_i64(entry.total_tokens)
+    let cost = u64_to_sql_i64(entry.cost_microusd)
+    let lsum = u64_to_sql_i64(entry.latency_sum_ms)
+    let lsamp = u64_to_sql_i64(entry.latency_samples)
+    let h0 = hist_slot(entry.latency_hist, 0)
+    let h1 = hist_slot(entry.latency_hist, 1)
+    let h2 = hist_slot(entry.latency_hist, 2)
+    let h3 = hist_slot(entry.latency_hist, 3)
+    let h4 = hist_slot(entry.latency_hist, 4)
+    let h5 = hist_slot(entry.latency_hist, 5)
+    let h6 = hist_slot(entry.latency_hist, 6)
+    let h7 = hist_slot(entry.latency_hist, 7)
+    let h8 = hist_slot(entry.latency_hist, 8)
+    let h9 = hist_slot(entry.latency_hist, 9)
+    let h10 = hist_slot(entry.latency_hist, 10)
+    let h11 = hist_slot(entry.latency_hist, 11)
+    let _ = sql"INSERT INTO analytics_rollups (hour_ts, team_id, key_id, model, upstream, provider, outcome, cache_status, requests, errors, failovers, cache_hits, prompt_tokens, completion_tokens, total_tokens, cost_microusd, latency_sum_ms, latency_samples, hist_0, hist_1, hist_2, hist_3, hist_4, hist_5, hist_6, hist_7, hist_8, hist_9, hist_10, hist_11) VALUES ($hour_ts, $team_id, $key_id, $model, $upstream, $provider, $outcome, $cache_status, $requests, $errors, $failovers, $cache_hits, $pt, $ct, $tt, $cost, $lsum, $lsamp, $h0, $h1, $h2, $h3, $h4, $h5, $h6, $h7, $h8, $h9, $h10, $h11) ON CONFLICT (hour_ts, team_id, key_id, model, upstream, provider, outcome, cache_status) DO UPDATE SET requests = CASE WHEN analytics_rollups.requests > 9223372036854775807 - excluded.requests THEN 9223372036854775807 ELSE analytics_rollups.requests + excluded.requests END, errors = CASE WHEN analytics_rollups.errors > 9223372036854775807 - excluded.errors THEN 9223372036854775807 ELSE analytics_rollups.errors + excluded.errors END, failovers = CASE WHEN analytics_rollups.failovers > 9223372036854775807 - excluded.failovers THEN 9223372036854775807 ELSE analytics_rollups.failovers + excluded.failovers END, cache_hits = CASE WHEN analytics_rollups.cache_hits > 9223372036854775807 - excluded.cache_hits THEN 9223372036854775807 ELSE analytics_rollups.cache_hits + excluded.cache_hits END, prompt_tokens = CASE WHEN analytics_rollups.prompt_tokens > 9223372036854775807 - excluded.prompt_tokens THEN 9223372036854775807 ELSE analytics_rollups.prompt_tokens + excluded.prompt_tokens END, completion_tokens = CASE WHEN analytics_rollups.completion_tokens > 9223372036854775807 - excluded.completion_tokens THEN 9223372036854775807 ELSE analytics_rollups.completion_tokens + excluded.completion_tokens END, total_tokens = CASE WHEN analytics_rollups.total_tokens > 9223372036854775807 - excluded.total_tokens THEN 9223372036854775807 ELSE analytics_rollups.total_tokens + excluded.total_tokens END, cost_microusd = CASE WHEN analytics_rollups.cost_microusd > 9223372036854775807 - excluded.cost_microusd THEN 9223372036854775807 ELSE analytics_rollups.cost_microusd + excluded.cost_microusd END, latency_sum_ms = CASE WHEN analytics_rollups.latency_sum_ms > 9223372036854775807 - excluded.latency_sum_ms THEN 9223372036854775807 ELSE analytics_rollups.latency_sum_ms + excluded.latency_sum_ms END, latency_samples = CASE WHEN analytics_rollups.latency_samples > 9223372036854775807 - excluded.latency_samples THEN 9223372036854775807 ELSE analytics_rollups.latency_samples + excluded.latency_samples END, hist_0 = CASE WHEN analytics_rollups.hist_0 > 9223372036854775807 - excluded.hist_0 THEN 9223372036854775807 ELSE analytics_rollups.hist_0 + excluded.hist_0 END, hist_1 = CASE WHEN analytics_rollups.hist_1 > 9223372036854775807 - excluded.hist_1 THEN 9223372036854775807 ELSE analytics_rollups.hist_1 + excluded.hist_1 END, hist_2 = CASE WHEN analytics_rollups.hist_2 > 9223372036854775807 - excluded.hist_2 THEN 9223372036854775807 ELSE analytics_rollups.hist_2 + excluded.hist_2 END, hist_3 = CASE WHEN analytics_rollups.hist_3 > 9223372036854775807 - excluded.hist_3 THEN 9223372036854775807 ELSE analytics_rollups.hist_3 + excluded.hist_3 END, hist_4 = CASE WHEN analytics_rollups.hist_4 > 9223372036854775807 - excluded.hist_4 THEN 9223372036854775807 ELSE analytics_rollups.hist_4 + excluded.hist_4 END, hist_5 = CASE WHEN analytics_rollups.hist_5 > 9223372036854775807 - excluded.hist_5 THEN 9223372036854775807 ELSE analytics_rollups.hist_5 + excluded.hist_5 END, hist_6 = CASE WHEN analytics_rollups.hist_6 > 9223372036854775807 - excluded.hist_6 THEN 9223372036854775807 ELSE analytics_rollups.hist_6 + excluded.hist_6 END, hist_7 = CASE WHEN analytics_rollups.hist_7 > 9223372036854775807 - excluded.hist_7 THEN 9223372036854775807 ELSE analytics_rollups.hist_7 + excluded.hist_7 END, hist_8 = CASE WHEN analytics_rollups.hist_8 > 9223372036854775807 - excluded.hist_8 THEN 9223372036854775807 ELSE analytics_rollups.hist_8 + excluded.hist_8 END, hist_9 = CASE WHEN analytics_rollups.hist_9 > 9223372036854775807 - excluded.hist_9 THEN 9223372036854775807 ELSE analytics_rollups.hist_9 + excluded.hist_9 END, hist_10 = CASE WHEN analytics_rollups.hist_10 > 9223372036854775807 - excluded.hist_10 THEN 9223372036854775807 ELSE analytics_rollups.hist_10 + excluded.hist_10 END, hist_11 = CASE WHEN analytics_rollups.hist_11 > 9223372036854775807 - excluded.hist_11 THEN 9223372036854775807 ELSE analytics_rollups.hist_11 + excluded.hist_11 END".exec() catch {
+        e => fail StorageError.Sql(e)
+    }
+}
+
+priv fn sql_append_telemetry_batch(logs: Vec<RequestLog>, rollup_delta: RollupStore) -> u64
+    needs { sql.Db } fails { StorageError } {
+    if logs.is_empty() && rollup_delta.entries.is_empty() { return sql_meta_i64("next_log_id")? }
+    let mode = if sql.Db.dialect() is .Sqlite { sql.TxMode.Immediate } else { sql.TxMode.Deferred }
+    let tx_id = sql.Db.begin(mode) catch {
+        e => fail StorageError.Sql(e)
+    }
+    let result = try {
+        provide { sql.InTx(tx_id) } {
+            let cur_i64: Option<i64> = if sql.Db.dialect() is .Postgres {
+                sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id' FOR UPDATE".scalar_opt<i64>() catch {
+                    e => fail StorageError.Sql(e)
+                }
+            } else {
+                sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id'".scalar_opt<i64>() catch {
+                    e => fail StorageError.Sql(e)
+                }
+            }
+            let next_id = match cur_i64 {
+                .Some(n) => sql_i64_to_u64(n),
+                .None => 0u64,
+            }
+            for i in 0..logs.len() {
+                next_id = sat_add_u64(next_id, 1)
+                let entry = logs[i].clone()
+                entry.id = next_id
+                entry.request_id = "req_$next_id"
+                sql_insert_request_log(entry, false)?
+            }
+            for i in 0..rollup_delta.entries.len() {
+                sql_upsert_rollup_entry(rollup_delta.entries[i])?
+            }
+            sql_set_meta_i64("next_log_id", next_id)?
+            sql_set_meta_i64("last_rollup_log_id", next_id)?
+            next_id
+        }
+    }
+    match result {
+        .Ok(last_id) => {
+            sql.Db.commit(tx_id) catch {
+                e => {
+                    sql.Db.rollback(tx_id) ?? ()
+                    fail StorageError.Sql(e)
+                }
+            }
+            last_id
+        }
+        .Err(err) => {
+            sql.Db.rollback(tx_id) ?? ()
+            fail err
+        }
+    }
+}
+
+priv fn sql_import_explicit_telemetry(logs: Vec<RequestLog>, rollups: RollupStore, mark_migrated: bool) -> u64
+    needs { sql.Db } fails { StorageError } {
+    let mode = if sql.Db.dialect() is .Sqlite { sql.TxMode.Immediate } else { sql.TxMode.Deferred }
+    let tx_id = sql.Db.begin(mode) catch {
+        e => fail StorageError.Sql(e)
+    }
+    let result = try {
+        provide { sql.InTx(tx_id) } {
+            let max_id = sql_meta_i64("next_log_id")?
+            if rollups.last_log_id > max_id { max_id = rollups.last_log_id }
+            for i in 0..logs.len() {
+                let entry = logs[i].clone()
+                if entry.id == 0 {
+                    max_id = sat_add_u64(max_id, 1)
+                    entry.id = max_id
+                } else if entry.id > max_id {
+                    max_id = entry.id
+                }
+                if entry.request_id.is_empty() { entry.request_id = "req_${entry.id}" }
+                sql_insert_request_log(entry, true)?
+            }
+            for i in 0..rollups.entries.len() {
+                sql_upsert_rollup_entry(rollups.entries[i])?
+            }
+            sql_set_meta_i64("next_log_id", max_id)?
+            let prev_rollup_id = sql_meta_i64("last_rollup_log_id")?
+            let new_rollup_id = if max_id > prev_rollup_id { max_id } else { prev_rollup_id }
+            sql_set_meta_i64("last_rollup_log_id", new_rollup_id)?
+            if mark_migrated { sql_set_meta_i64("migrated_from_file", 1)? }
+            max_id
+        }
+    }
+    match result {
+        .Ok(last_id) => {
+            sql.Db.commit(tx_id) catch {
+                e => {
+                    sql.Db.rollback(tx_id) ?? ()
+                    fail StorageError.Sql(e)
+                }
+            }
+            last_id
+        }
+        .Err(err) => {
+            sql.Db.rollback(tx_id) ?? ()
+            fail err
+        }
+    }
+}
+
+priv fn sql_lock_next_log_id(tx_id: u64) -> u64
+    needs { sql.Db } fails { StorageError } {
+    provide { sql.InTx(tx_id) } {
+        let cur_i64: Option<i64> = if sql.Db.dialect() is .Postgres {
+            sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id' FOR UPDATE".scalar_opt<i64>() catch {
+                e => fail StorageError.Sql(e)
+            }
+        } else {
+            sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id'".scalar_opt<i64>() catch {
+                e => fail StorageError.Sql(e)
+            }
+        }
+        match cur_i64 {
+            .Some(n) => sql_i64_to_u64(n),
+            .None => 0u64,
+        }
+    }
+}
+
+priv fn sql_commit_import_atomic(tx_id: u64, state: GatewayState, logs: Vec<RequestLog>, rollups: RollupStore, now_secs: u64) -> u64
+    needs { sql.Db } fails { StorageError } {
+    let clean = state.clone()
+    clean.request_logs = []
+    let encoded = std.json.encode(clean)
+    let now_i = u64_to_sql_i64(now_secs)
+    let result = try {
+        provide { sql.InTx(tx_id) } {
+            let cur: Option<i64> = sql"SELECT version FROM gateway_control_state WHERE id = 1".scalar_opt<i64>() catch {
+                e => fail StorageError.Sql(e)
+            }
+            let ver = match cur {
+                .Some(v) => sat_add_u64(sql_i64_to_u64(v), 1),
+                .None => 1u64,
+            }
+            let ver_i = u64_to_sql_i64(ver)
+            let _ = sql"INSERT INTO gateway_control_state (id, version, state_json, updated_at) VALUES (1, $ver_i, $encoded, $now_i) ON CONFLICT (id) DO UPDATE SET version = excluded.version, state_json = excluded.state_json, updated_at = excluded.updated_at".exec() catch {
+                e => fail StorageError.Sql(e)
+            }
+            if logs.is_empty() && rollups.entries.is_empty() {
+                0u64
+            } else {
+                let cur_next_i64: Option<i64> = if sql.Db.dialect() is .Postgres {
+                    sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id' FOR UPDATE".scalar_opt<i64>() catch {
+                        e => fail StorageError.Sql(e)
+                    }
+                } else {
+                    sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id'".scalar_opt<i64>() catch {
+                        e => fail StorageError.Sql(e)
+                    }
+                }
+                let max_id = match cur_next_i64 {
+                    .Some(n) => sql_i64_to_u64(n),
+                    .None => 0u64,
+                }
+                if rollups.last_log_id > max_id { max_id = rollups.last_log_id }
+                for i in 0..logs.len() {
+                    let entry = logs[i].clone()
+                    if entry.id == 0 {
+                        max_id = sat_add_u64(max_id, 1)
+                        entry.id = max_id
+                    } else if entry.id > max_id {
+                        max_id = entry.id
+                    }
+                    if entry.request_id.is_empty() { entry.request_id = "req_${entry.id}" }
+                    sql_insert_request_log(entry, true)?
+                }
+                for i in 0..rollups.entries.len() {
+                    sql_upsert_rollup_entry(rollups.entries[i])?
+                }
+                sql_set_meta_i64("next_log_id", max_id)?
+                let prev_rollup_id = sql_meta_i64("last_rollup_log_id")?
+                let new_rollup_id = if max_id > prev_rollup_id { max_id } else { prev_rollup_id }
+                sql_set_meta_i64("last_rollup_log_id", new_rollup_id)?
+                max_id
+            }
+        }
+    }
+    match result {
+        .Ok(last_id) => {
+            sql.Db.commit(tx_id) catch {
+                e => {
+                    sql.Db.rollback(tx_id) ?? ()
+                    fail StorageError.Sql(e)
+                }
+            }
+            last_id
+        }
+        .Err(err) => {
+            sql.Db.rollback(tx_id) ?? ()
+            fail err
+        }
+    }
+}
+
+priv fn contains_nul_byte(raw: str) -> bool {
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn escape_like_pattern(raw: str) -> str {
+    let escaped = raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%$escaped%"
+}
+
+priv fn sql_rbac_clause(rbac: SqlRbacScope) -> Option<sql.Query> {
+    if rbac.admin_all { return .None }
+    let parts: Vec<sql.Query> = []
+    if !rbac.team_ids.is_empty() {
+        let ids: Vec<i64> = []
+        for id in rbac.team_ids { ids.push(u64_to_sql_i64(id)) }
+        parts.push(sql.in_list(sql.ident("team_id"), ids.view_of()))
+    }
+    for pair in rbac.team_key_pairs {
+        let tid = u64_to_sql_i64(pair.0)
+        let kid = u64_to_sql_i64(pair.1)
+        parts.push(sql"(team_id = $tid AND key_id = $kid)")
+    }
+    if parts.is_empty() {
+        return .Some(sql"1 = 0")
+    }
+    .Some(sql.or_all(parts.view_of()))
+}
+
+priv fn sql_filter_clauses(spec: SqlLogQuerySpec) -> Vec<sql.Query> {
+    let parts: Vec<sql.Query> = []
+    if sql_rbac_clause(spec.rbac) is .Some(rc) { parts.push(rc) }
+    let q = spec.query
+    if q.team_id > 0 {
+        let v = u64_to_sql_i64(q.team_id)
+        parts.push(sql"team_id = $v")
+    }
+    if q.key_id > 0 {
+        let v = u64_to_sql_i64(q.key_id)
+        parts.push(sql"key_id = $v")
+    }
+    if !q.model.is_empty() {
+        let v = q.model.clone()
+        parts.push(sql"model = $v")
+    }
+    if q.status > 0 {
+        let v = u64_to_sql_i64(q.status)
+        parts.push(sql"status = $v")
+    }
+    if !q.outcome.is_empty() {
+        if q.outcome == "ok" {
+            parts.push(sql"(outcome = 'ok' OR (outcome = '' AND status < 400))")
+        } else if q.outcome == "upstream_error" {
+            parts.push(sql"(outcome = 'upstream_error' OR (outcome = '' AND status >= 500))")
+        } else if q.outcome == "forbidden" {
+            parts.push(sql"(outcome = 'forbidden' OR (outcome = '' AND status = 403))")
+        } else if q.outcome == "rate_limited" {
+            parts.push(sql"(outcome = 'rate_limited' OR (outcome = '' AND status = 429))")
+        } else if q.outcome == "error" {
+            parts.push(sql"(outcome = 'error' OR (outcome = '' AND status >= 400 AND status < 500 AND status != 403 AND status != 429))")
+        } else {
+            let v = q.outcome.clone()
+            parts.push(sql"outcome = $v")
+        }
+    }
+    if !q.provider.is_empty() {
+        if q.provider == "unknown" {
+            parts.push(sql"provider = ''")
+        } else {
+            let v = q.provider.clone()
+            parts.push(sql"provider = $v")
+        }
+    }
+    if !q.upstream.is_empty() {
+        if q.upstream == "(cache/local)" {
+            parts.push(sql"upstream = ''")
+        } else {
+            let v = q.upstream.clone()
+            parts.push(sql"upstream = $v")
+        }
+    }
+    if !q.cache_status.is_empty() {
+        if q.cache_status == "none" {
+            parts.push(sql"cache_status = ''")
+        } else {
+            let v = q.cache_status.clone()
+            parts.push(sql"cache_status = $v")
+        }
+    }
+    if !q.team_ids.is_empty() {
+        let ids: Vec<i64> = []
+        for id in q.team_ids { ids.push(u64_to_sql_i64(id)) }
+        parts.push(sql.in_list(sql.ident("team_id"), ids.view_of()))
+    }
+    if !q.key_ids.is_empty() {
+        let ids: Vec<i64> = []
+        for id in q.key_ids { ids.push(u64_to_sql_i64(id)) }
+        parts.push(sql.in_list(sql.ident("key_id"), ids.view_of()))
+    }
+    if !q.models.is_empty() {
+        parts.push(sql.in_list(sql.ident("model"), q.models.view_of()))
+    }
+    if spec.user_filter_keys is .Some(ukeys) {
+        if ukeys.is_empty() {
+            parts.push(sql"1 = 0")
+        } else {
+            let ids: Vec<i64> = []
+            for id in ukeys { ids.push(u64_to_sql_i64(id)) }
+            parts.push(sql.in_list(sql.ident("key_id"), ids.view_of()))
+        }
+    }
+    if q.since > 0 {
+        let v = u64_to_sql_i64(q.since)
+        parts.push(sql"timestamp >= $v")
+    }
+    if q.until < std.u64.MAX {
+        let v = u64_to_sql_i64(q.until)
+        parts.push(sql"timestamp <= $v")
+    }
+    if !q.search.is_empty() {
+        if contains_nul_byte(q.search) {
+            parts.push(sql"1 = 0")
+        } else {
+            let pat = escape_like_pattern(q.search)
+            parts.push(sql"(LOWER(model) LIKE $pat ESCAPE '\\' OR LOWER(upstream) LIKE $pat ESCAPE '\\' OR LOWER(upstream_model) LIKE $pat ESCAPE '\\' OR LOWER(provider) LIKE $pat ESCAPE '\\' OR LOWER(endpoint) LIKE $pat ESCAPE '\\' OR LOWER(request_id) LIKE $pat ESCAPE '\\' OR LOWER(error_code) LIKE $pat ESCAPE '\\' OR LOWER(outcome) LIKE $pat ESCAPE '\\' OR LOWER(cache_status) LIKE $pat ESCAPE '\\')")
+        }
+    }
+    parts
+}
+
+priv fn sql_query_log_by_id(id: u64) -> Option<RequestLog>
+    needs { sql.Db } fails { StorageError } {
+    let id_i = u64_to_sql_i64(id)
+    let row: Option<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs WHERE id = $id_i".query_opt<SqlRequestLogRow>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    match row {
+        .Some(r) => .Some(sql_row_to_request_log(r)),
+        .None => .None,
+    }
+}
+
+priv fn sql_query_logs_page(spec: SqlLogQuerySpec) -> SqlLogPage
+    needs { sql.Db } fails { StorageError } {
+    let rbac_where = match sql_rbac_clause(spec.rbac) {
+        .Some(c) => sql.where_clause(c),
+        .None => sql"",
+    }
+    let total_retained_i: i64 = sql"SELECT COUNT(*) FROM request_logs $rbac_where".scalar<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let filter_parts = sql_filter_clauses(spec)
+    let full_where = sql.where_all(filter_parts.view_of())
+    let total_matched_i: i64 = sql"SELECT COUNT(*) FROM request_logs $full_where".scalar<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let page_parts = filter_parts.clone()
+    if spec.query.before_id > 0 {
+        let bid = u64_to_sql_i64(spec.query.before_id)
+        let cursor_parts = filter_parts.clone()
+        cursor_parts.push(sql"id = $bid")
+        let cursor_where = sql.where_all(cursor_parts.view_of())
+        let cursor_opt: Option<SqlCursorRow> = sql"SELECT timestamp, id FROM request_logs $cursor_where".query_opt<SqlCursorRow>() catch {
+            e => fail StorageError.Sql(e)
+        }
+        if cursor_opt is .Some(cursor) {
+            let cts = cursor.timestamp
+            let cid = cursor.id
+            page_parts.push(sql"(timestamp < $cts OR (timestamp = $cts AND id < $cid))")
+        } else {
+            return SqlLogPage {
+                logs: [],
+                total_matched: sql_i64_to_u64(total_matched_i),
+                total_retained: sql_i64_to_u64(total_retained_i),
+                has_more: false,
+                next_before_id: .None,
+            }
+        }
+    }
+    let page_where = sql.where_all(page_parts.view_of())
+    let limit = if spec.bare { SQL_BARE_LOG_LIMIT } else { spec.query.limit }
+    let fetch_limit = u64_to_sql_i64(sat_add_u64(limit, 1))
+    let rows: Vec<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs $page_where ORDER BY timestamp DESC, id DESC LIMIT $fetch_limit".query_as<SqlRequestLogRow>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let has_more = !spec.bare && rows.len() > limit
+    let take = if rows.len() > limit { limit } else { rows.len() }
+    let logs: Vec<RequestLog> = Vec.with_capacity<RequestLog>(take)
+    for i in 0..take {
+        logs.push(sql_row_to_request_log(rows[i]))
+    }
+    let next_before: Option<u64> = if has_more && !logs.is_empty() {
+        .Some(logs[logs.len() - 1].id)
+    } else {
+        .None
+    }
+    SqlLogPage {
+        logs: logs,
+        total_matched: sql_i64_to_u64(total_matched_i),
+        total_retained: sql_i64_to_u64(total_retained_i),
+        has_more: has_more,
+        next_before_id: next_before,
+    }
+}
+
+priv fn sql_query_logs_window(spec: SqlLogQuerySpec, since: u64, until: u64, cap: u64) -> (Vec<RequestLog>, bool)
+    needs { sql.Db } fails { StorageError } {
+    let since_i = u64_to_sql_i64(since)
+    let until_i = u64_to_sql_i64(until)
+    let fetch = u64_to_sql_i64(sat_add_u64(cap, 1))
+    let parts = sql_filter_clauses(spec)
+    parts.push(sql"timestamp >= $since_i")
+    parts.push(sql"timestamp <= $until_i")
+    let where_q = sql.where_all(parts.view_of())
+    let rows: Vec<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs $where_q ORDER BY id DESC LIMIT $fetch".query_as<SqlRequestLogRow>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let truncated = rows.len() > cap
+    let take = if rows.len() > cap { cap } else { rows.len() }
+    let out: Vec<RequestLog> = Vec.with_capacity<RequestLog>(take)
+    // Reverse into ascending ID order so downstream analytics matches journal order.
+    let i = take
+    while i > 0 {
+        i -= 1
+        out.push(sql_row_to_request_log(rows[i]))
+    }
+    (out, truncated)
+}
+
+priv fn sql_query_rollups(rbac: SqlRbacScope, since_hour: u64, until_hour: u64) -> RollupStore
+    needs { sql.Db } fails { StorageError } {
+    let since_i = u64_to_sql_i64(since_hour)
+    let until_i = u64_to_sql_i64(until_hour)
+    let parts: Vec<sql.Query> = [sql"hour_ts >= $since_i", sql"hour_ts <= $until_i"]
+    if sql_rbac_clause(rbac) is .Some(rc) { parts.push(rc) }
+    let where_q = sql.where_all(parts.view_of())
+    let rows: Vec<SqlRollupRow> = sql"SELECT hour_ts, team_id, key_id, model, upstream, provider, outcome, cache_status, requests, errors, failovers, cache_hits, prompt_tokens, completion_tokens, total_tokens, cost_microusd, latency_sum_ms, latency_samples, hist_0, hist_1, hist_2, hist_3, hist_4, hist_5, hist_6, hist_7, hist_8, hist_9, hist_10, hist_11 FROM analytics_rollups $where_q ORDER BY hour_ts ASC".query_as<SqlRollupRow>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let entries: Vec<RollupEntry> = Vec.with_capacity<RollupEntry>(rows.len())
+    for i in 0..rows.len() {
+        entries.push(sql_row_to_rollup_entry(rows[i]))
+    }
+    let last_id = sql_meta_i64("last_rollup_log_id")?
+    RollupStore { version: 1, last_log_id: last_id, entries: entries }
+}
+
+priv fn sql_oldest_log_timestamp(rbac: SqlRbacScope) -> u64
+    needs { sql.Db } fails { StorageError } {
+    let log_parts: Vec<sql.Query> = [sql"timestamp > 0"]
+    let rollup_parts: Vec<sql.Query> = [sql"hour_ts > 0"]
+    if sql_rbac_clause(rbac) is .Some(rc) {
+        log_parts.push(rc.clone())
+        rollup_parts.push(rc)
+    }
+    let log_where = sql.where_all(log_parts.view_of())
+    let rollup_where = sql.where_all(rollup_parts.view_of())
+    let min_log: Option<i64> = sql"SELECT MIN(timestamp) FROM request_logs $log_where".scalar_opt<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let min_rollup: Option<i64> = sql"SELECT MIN(hour_ts) FROM analytics_rollups $rollup_where".scalar_opt<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let a = match min_log { .Some(v) => sql_i64_to_u64(v), .None => 0u64 }
+    let b = match min_rollup { .Some(v) => sql_i64_to_u64(v), .None => 0u64 }
+    if a == 0 { b } else if b == 0 { a } else if a < b { a } else { b }
+}
+
+priv fn sql_prune_expired(cfg: SqlStorageConfig, now_secs: u64) -> (u64, u64)
+    needs { sql.Db } fails { StorageError } {
+    let pruned_logs = 0u64
+    let pruned_rollups = 0u64
+    let max_days = now_secs / 86400
+    if cfg.log_retention_days > 0 && cfg.log_retention_days <= max_days {
+        let span = cfg.log_retention_days * 86400
+        if now_secs > span {
+            let cutoff = u64_to_sql_i64(now_secs - span)
+            let n = sql"DELETE FROM request_logs WHERE timestamp > 0 AND timestamp < $cutoff".exec() catch {
+                e => fail StorageError.Sql(e)
+            }
+            pruned_logs = sql_i64_to_u64(n)
+        }
+    }
+    if cfg.rollup_retention_days > 0 && cfg.rollup_retention_days <= max_days {
+        let span = cfg.rollup_retention_days * 86400
+        if now_secs > span {
+            let cutoff = u64_to_sql_i64(((now_secs - span) / 3600) * 3600)
+            let n = sql"DELETE FROM analytics_rollups WHERE hour_ts > 0 AND hour_ts < $cutoff".exec() catch {
+                e => fail StorageError.Sql(e)
+            }
+            pruned_rollups = sql_i64_to_u64(n)
+        }
+    }
+    (pruned_logs, pruned_rollups)
+}
+
+priv fn sql_storage_info(cfg: SqlStorageConfig) -> StorageInfo
+    needs { sql.Db } fails { StorageError } {
+    let total_logs_i: i64 = sql"SELECT COUNT(*) FROM request_logs".scalar<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let total_rollups_i: i64 = sql"SELECT COUNT(*) FROM analytics_rollups".scalar<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let oldest_i: Option<i64> = sql"SELECT MIN(timestamp) FROM request_logs WHERE timestamp > 0".scalar_opt<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let newest_i: Option<i64> = sql"SELECT MAX(timestamp) FROM request_logs WHERE timestamp > 0".scalar_opt<i64>() catch {
+        e => fail StorageError.Sql(e)
+    }
+    let migrated = sql_meta_i64("migrated_from_file")? > 0
+    StorageInfo {
+        driver: cfg.driver.clone(),
+        location: cfg.location.clone(),
+        log_retention_days: cfg.log_retention_days,
+        rollup_retention_days: cfg.rollup_retention_days,
+        max_logs: 0,
+        total_logs: sql_i64_to_u64(total_logs_i),
+        total_rollups: sql_i64_to_u64(total_rollups_i),
+        oldest_log_at: match oldest_i { .Some(v) => sql_i64_to_u64(v), .None => 0u64 },
+        newest_log_at: match newest_i { .Some(v) => sql_i64_to_u64(v), .None => 0u64 },
+        migrated_from_file: migrated,
+    }
+}
+
+test "sql storage migrations, control transactions, atomic telemetry, upsert rollups, and pruning" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql_run_migrations()?
+            sql_ensure_meta_rows(10000)?
+            assert sql_has_control_state_row()?
+
+            // Control state transaction bumps version atomically.
+            let (tx_id, st, ver) = sql_begin_state_tx()?
+            assert ver == 1
+            st.teams.push(Team { id: 1, name: "alpha", allowed_models: ["chat"], members: [] })
+            let next_ver = sql_commit_state_tx(tx_id, st, 10001)?
+            assert next_ver == 2
+            let (loaded, ver2) = sql_load_state_snapshot()?
+            assert ver2 == 2 && loaded.teams.len() == 1 && loaded.teams[0].name == "alpha"
+
+            // Rollback leaves state untouched.
+            let (tx2, st2, _) = sql_begin_state_tx()?
+            st2.teams.push(Team { id: 2, name: "rolled-back", allowed_models: [], members: [] })
+            sql_rollback_state_tx(tx2)
+            assert sql_load_state_snapshot()?.0.teams.len() == 1
+
+            // Append two batches into the same rollup hour and verify UPSERT accumulation.
+            let log1 = RequestLog {
+                id: 0, metadata_version: 1, key_id: 10, team_id: 1, model: "chat", provider: "openai", upstream: "u1",
+                status: 200, outcome: "ok", latency_ms: 120, prompt_tokens: 100, completion_tokens: 50,
+                total_tokens: 150, cost_microusd: 500, timestamp: 100000, usage_known: true,
+            }
+            let log2 = RequestLog {
+                id: 0, metadata_version: 1, key_id: 10, team_id: 1, model: "chat", provider: "openai", upstream: "u1",
+                status: 200, outcome: "ok", latency_ms: 80, prompt_tokens: 200, completion_tokens: 100,
+                total_tokens: 300, cost_microusd: 1000, timestamp: 100100, usage_known: true,
+            }
+            let delta1 = RollupStore {}
+            fold_log_entry(mut delta1, log1)
+            let last1 = sql_append_telemetry_batch([log1], delta1)?
+            assert last1 == 1
+
+            let delta2 = RollupStore {}
+            fold_log_entry(mut delta2, log2)
+            let last2 = sql_append_telemetry_batch([log2], delta2)?
+            assert last2 == 2
+
+            let rollups = sql_query_rollups(SqlRbacScope { admin_all: true }, 0, 200000)?
+            assert rollups.last_log_id == 2
+            assert rollups.entries.len() == 1
+            assert rollups.entries[0].requests == 2
+            assert rollups.entries[0].total_tokens == 450
+            assert rollups.entries[0].cost_microusd == 1500
+            assert rollups.entries[0].latency_sum_ms == 200
+
+            // Indexed log query + cursor pagination + search.
+            let page = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: SqlRbacScope { admin_all: true },
+                query: LogQuery { limit: 1, model: "chat" },
+            })?
+            assert page.total_retained == 2 && page.total_matched == 2
+            assert page.logs.len() == 1 && page.logs[0].id == 2 && page.has_more
+            assert page.next_before_id == .Some(2)
+
+            let page2 = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: SqlRbacScope { admin_all: true },
+                query: LogQuery { limit: 1, model: "chat", before_id: 2 },
+            })?
+            assert page2.logs.len() == 1 && page2.logs[0].id == 1 && !page2.has_more
+
+            // Pruning respects retention days (365 days default).
+            let cfg = SqlStorageConfig {
+                driver: "sqlite", location: ":memory:",
+                log_retention_days: 365, rollup_retention_days: 365,
+            }
+            let (p_logs_0, p_rollups_0) = sql_prune_expired(cfg, 100100 + 364 * 86400)?
+            assert p_logs_0 == 0 && p_rollups_0 == 0
+            let (p_logs_1, p_rollups_1) = sql_prune_expired(cfg, 100100 + 366 * 86400)?
+            assert p_logs_1 == 2 && p_rollups_1 == 1
+        }
+    }
+}
+
+test "sqlite open accepts pre-created owner-only 0600 database file" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("sqlite_0600", { dir =>
+            let db_path = std.path.join(dir, "bloodfrost.db")
+            let fd = private_open(db_path, .ReadWriteCreateNoFollow)?
+            std.sys.Fs.close_quiet(move fd)
+            assert is_private(std.sys.Fs.stat(db_path)?)
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { readers: 2, busy_ms: 2000 }) } {
+                sql_run_migrations()?
+                sql_ensure_meta_rows(5000)?
+                assert sql_storage_info(SqlStorageConfig { driver: "sqlite", location: "bloodfrost.db" })?.total_logs == 0
+            }
+            assert is_private(std.sys.Fs.stat(db_path)?)
+        })?
+    }
+}
+
+test "sql hardening: oversized counters, rbac cursor/oldest, utf8/nul search, legacy outcomes, retention overflow" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sql_run_migrations()?
+            sql_ensure_meta_rows(10000)?
+
+            // Oversized token counters clamp cleanly and never overflow rollups.
+            let huge = RequestLog {
+                id: 0, metadata_version: 1, key_id: 1, team_id: 1, model: "münchen", provider: "openai", upstream: "u1",
+                status: 200, outcome: "", latency_ms: std.u64.MAX, prompt_tokens: std.u64.MAX, completion_tokens: std.u64.MAX,
+                total_tokens: std.u64.MAX, cost_microusd: std.u64.MAX, timestamp: 100000, usage_known: true,
+            }
+            let delta = RollupStore {}
+            fold_log_entry(mut delta, sanitize_log_for_sql(huge))
+            let _ = sql_append_telemetry_batch([huge], delta)?
+
+            // Legacy blank outcome with status 403 belongs to team 2.
+            let legacy_403 = RequestLog {
+                id: 0, metadata_version: 0, key_id: 2, team_id: 2, model: "chat", provider: "", upstream: "",
+                status: 403, outcome: "", timestamp: 90000,
+            }
+            let delta2 = RollupStore {}
+            fold_log_entry(mut delta2, legacy_403)
+            let _ = sql_append_telemetry_batch([legacy_403], delta2)?
+
+            // RBAC oldest_log_timestamp never leaks another team's timestamp (takes min of raw + rollup hour).
+            let none_scope = SqlRbacScope { admin_all: false, team_ids: [], team_key_pairs: [] }
+            let team1_scope = SqlRbacScope { admin_all: false, team_ids: [1], team_key_pairs: [] }
+            let admin_scope = SqlRbacScope { admin_all: true }
+            assert sql_oldest_log_timestamp(none_scope)? == 0
+            assert sql_oldest_log_timestamp(team1_scope)? == 97200
+            assert sql_oldest_log_timestamp(admin_scope)? == 90000
+
+            // Cross-team before_id cursor returns empty page.
+            let cross_cursor = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: team1_scope.clone(),
+                query: LogQuery { limit: 10, before_id: 2 },
+            })?
+            assert cross_cursor.logs.is_empty()
+
+            // UTF-8 search matches accurately and NUL search matches nothing.
+            let utf8_hit = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: admin_scope.clone(),
+                query: LogQuery { limit: 10, search: "ü" },
+            })?
+            assert utf8_hit.total_matched == 1 && utf8_hit.logs[0].model == "münchen"
+            let nul_hit = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: admin_scope.clone(),
+                query: LogQuery { limit: 10, search: "\0" },
+            })?
+            assert nul_hit.total_matched == 0 && nul_hit.logs.is_empty()
+
+            // Blank legacy outcome maps 403 -> forbidden (not client_error).
+            let forb = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: admin_scope.clone(),
+                query: LogQuery { limit: 10, outcome: "forbidden" },
+            })?
+            assert forb.total_matched == 1 && forb.logs[0].status == 403
+            let ce = sql_query_logs_page(SqlLogQuerySpec {
+                rbac: admin_scope,
+                query: LogQuery { limit: 10, outcome: "client_error" },
+            })?
+            assert ce.total_matched == 0
+
+            // Huge retention days never overflows.
+            let huge_cfg = SqlStorageConfig {
+                driver: "sqlite", location: ":memory:",
+                log_retention_days: 1_000_000_000_000_000, rollup_retention_days: 1_000_000_000_000_000,
+            }
+            let (pl, pr) = sql_prune_expired(huge_cfg, 200000)?
+            assert pl == 0 && pr == 0
+
+            // Window query applies RBAC + filters BEFORE applying cap so busy teams cannot hide another team's rows.
+            let extra_logs: Vec<RequestLog> = []
+            for _ in 0u64..10u64 {
+                extra_logs.push(RequestLog {
+                    id: 0, metadata_version: 1, key_id: 2, team_id: 2, model: "chat", provider: "openai", upstream: "u1",
+                    status: 200, outcome: "ok", timestamp: 100500,
+                })
+            }
+            let _ = sql_append_telemetry_batch(extra_logs, RollupStore {})?
+            let (scoped_rows, scoped_trunc) = sql_query_logs_window(SqlLogQuerySpec {
+                rbac: team1_scope,
+                query: LogQuery {},
+            }, 90000, 101000, 5)?
+            assert !scoped_trunc && scoped_rows.len() == 1 && scoped_rows[0].team_id == 1
+
+            // Status filter applied before cap returns matching older row even when newer rows exceed cap.
+            let (status_rows, status_trunc) = sql_query_logs_window(SqlLogQuerySpec {
+                rbac: SqlRbacScope { admin_all: true },
+                query: LogQuery { status: 403 },
+            }, 80000, 101000, 5)?
+            assert !status_trunc && status_rows.len() == 1 && status_rows[0].status == 403
+
+            // Log-less atomic import (teams/keys/audits only) must commit durably without resetting next_log_id.
+            let prev_next = sql_meta_i64("next_log_id")?
+            let (imp_tx, imp_st, imp_ver) = sql_begin_state_tx()?
+            imp_st.teams.push(Team { id: 99, name: "logless-team", allowed_models: ["chat"], members: [] })
+            imp_st.keys.push(VirtualKey { id: 100, team_id: 99, name: "logless-key", secret_hash: "h", revoked: false })
+            imp_st.audit_logs.push(AuditEntry { id: 101, actor: "import", action: "import.bifrost", target: "state", detail: "ok", timestamp: 200000 })
+            let _ = sql_commit_import_atomic(imp_tx, imp_st, [], RollupStore {}, 200000)?
+            let (after_st, after_ver) = sql_load_state_snapshot()?
+            assert after_ver == imp_ver + 1
+            assert after_st.teams.len() == 1 && after_st.teams[0].name == "logless-team"
+            assert after_st.keys.len() == 1 && after_st.keys[0].name == "logless-key"
+            assert after_st.audit_logs.len() == 1
+            assert sql_meta_i64("next_log_id")? == prev_next
+        }
+    }
+}

@@ -38,13 +38,15 @@ export function hasLatency(log: RequestLog): boolean {
   return log.metadata_version > 0 && outcomeOf(log) !== "blocked";
 }
 
-export const WINDOWS: WindowId[] = ["1h", "24h", "7d", "30d"];
+export const WINDOWS: WindowId[] = ["1h", "24h", "7d", "30d", "90d", "365d"];
 
 export const windowSpec: Record<WindowId, { step: number; count: number; label: string }> = {
   "1h": { step: 60, count: 60, label: "last hour" },
   "24h": { step: 3600, count: 24, label: "last 24 hours" },
   "7d": { step: 21600, count: 28, label: "last 7 days" },
   "30d": { step: 86400, count: 30, label: "last 30 days" },
+  "90d": { step: 86400, count: 90, label: "last 90 days" },
+  "365d": { step: 86400, count: 365, label: "last 12 months" },
 };
 
 export function windowStart(window: WindowId): number {

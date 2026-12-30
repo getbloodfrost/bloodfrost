@@ -30,6 +30,9 @@ priv struct ImportCli {
     input_path: str,
     state_dir: str,
     out_config: str,
+    storage_driver: str = "",
+    storage_path: str = "",
+    storage_dsn_env: str = "",
     dry_run: bool,
 }
 
@@ -61,16 +64,24 @@ priv struct ImportResult {
 }
 
 priv fn parse_import_cli(args: Vec<str>) -> Option<ImportCli> {
+    parse_import_cli_with_env_target(args, false)
+}
+
+priv fn parse_import_cli_with_env_target(args: Vec<str>, has_env_target: bool) -> Option<ImportCli> {
     if args.is_empty() || args[0] != "import-bifrost" { return .None }
     let input_path = ""
     let state_dir = ""
     let out_config = ""
+    let storage_driver = ""
+    let storage_path = ""
+    let storage_dsn_env = ""
     let max_logs = LOG_RETENTION
     let dry_run = false
     let i = 1u64
     while i < args.len() {
         let arg = args[i].clone()
-        if arg == "--input" || arg == "--state" || arg == "--out-config" || arg == "--max-logs" {
+        if arg == "--input" || arg == "--state" || arg == "--out-config" || arg == "--max-logs"
+            || arg == "--storage" || arg == "--storage-path" || arg == "--storage-dsn-env" {
             i += 1
             if i >= args.len() { return .None }
             let value = args[i].clone()
@@ -82,6 +93,14 @@ priv fn parse_import_cli(args: Vec<str>) -> Option<ImportCli> {
             } else if arg == "--max-logs" {
                 max_logs = std.num.parse_u64(value) ?? 0
                 if max_logs == 0 { return .None }
+            } else if arg == "--storage" {
+                let norm = normalize_storage_driver(value)
+                if norm.is_empty() || norm == "invalid" { return .None }
+                storage_driver = norm
+            } else if arg == "--storage-path" {
+                storage_path = value
+            } else if arg == "--storage-dsn-env" {
+                storage_dsn_env = value
             } else {
                 out_config = value
             }
@@ -92,12 +111,18 @@ priv fn parse_import_cli(args: Vec<str>) -> Option<ImportCli> {
         }
         i += 1
     }
-    if input_path.is_empty() || state_dir.is_empty() { return .None }
+    if input_path.is_empty() { return .None }
+    if state_dir.is_empty() && storage_driver != "postgres" && storage_path.is_empty() && storage_dsn_env.is_empty() && !has_env_target {
+        return .None
+    }
     .Some(ImportCli {
         max_logs: max_logs,
         input_path: input_path,
         state_dir: state_dir,
         out_config: out_config,
+        storage_driver: storage_driver,
+        storage_path: storage_path,
+        storage_dsn_env: storage_dsn_env,
         dry_run: dry_run,
     })
 }
@@ -766,10 +791,10 @@ priv fn import_governance(
                 let had_usage = false
                 if vk.get("usage") is .Some(usage_node) {
                     if usage_node.is_object() {
-                        new_key.requests = u64_field(usage_node, "requests")
-                        new_key.prompt_tokens = u64_field(usage_node, "prompt_tokens")
-                        new_key.completion_tokens = u64_field(usage_node, "completion_tokens")
-                        new_key.total_tokens = u64_field(usage_node, "total_tokens")
+                        new_key.requests = clamp_ingest_u64(u64_field(usage_node, "requests"))
+                        new_key.prompt_tokens = clamp_ingest_u64(u64_field(usage_node, "prompt_tokens"))
+                        new_key.completion_tokens = clamp_ingest_u64(u64_field(usage_node, "completion_tokens"))
+                        new_key.total_tokens = clamp_ingest_u64(u64_field(usage_node, "total_tokens"))
                         had_usage = true
                     }
                 }
@@ -829,11 +854,11 @@ priv fn import_request_logs(
             continue
         }
         let status = u64_field(entry, "status")
-        let prompt_tokens = u64_field(entry, "prompt_tokens")
-        let completion_tokens = u64_field(entry, "completion_tokens")
-        let total_tokens = u64_field(entry, "total_tokens")
+        let prompt_tokens = clamp_ingest_u64(u64_field(entry, "prompt_tokens"))
+        let completion_tokens = clamp_ingest_u64(u64_field(entry, "completion_tokens"))
+        let total_tokens = clamp_ingest_u64(u64_field(entry, "total_tokens"))
         if total_tokens == 0 && (prompt_tokens > 0 || completion_tokens > 0) {
-            total_tokens = sat_add_u64(prompt_tokens, completion_tokens)
+            total_tokens = clamp_ingest_u64(sat_add_u64(prompt_tokens, completion_tokens))
         }
         let timestamp = u64_field(entry, "timestamp")
 
@@ -981,7 +1006,11 @@ priv fn apply_bifrost_json(
 }
 
 priv fn execute_import(cli: ImportCli) -> ImportReport
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if cli.state_dir.is_empty() {
+        std.sys.Stdio.eprintln("bloodfrost: --state <dir> is required for file storage import")
+        fail std.sys.io(.Invalid, "import.state_dir")
+    }
     let payload = std.sys.Fs.read_text(cli.input_path)?
     let _ = std.json.Doc.parse(payload)?
     if cli.dry_run {
@@ -999,6 +1028,9 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
         }
         let result = apply_bifrost_json(payload, cli.state_dir, true, cli.max_logs, mut state)?
         return result.report
+    }
+    if !check_file_mode_not_migrated(cli.state_dir)? {
+        fail std.sys.io(.Invalid, "import.migrated_dir")
     }
 
     let out_report = ImportReport { dry_run: false }
@@ -1049,13 +1081,183 @@ priv fn execute_import(cli: ImportCli) -> ImportReport
     out_report
 }
 
+priv fn resolve_import_driver(cli: ImportCli) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if !cli.storage_driver.is_empty() { return cli.storage_driver.clone() }
+    if !cli.storage_path.is_empty() { return "sqlite" }
+    if !cli.storage_dsn_env.is_empty() { return "postgres" }
+    if std.sys.Env.var("BLOODFROST_STORAGE_DRIVER") is .Some(env_driver) {
+        let norm = normalize_storage_driver(env_driver)
+        if norm == "invalid" { fail std.sys.io(.Invalid, "BLOODFROST_STORAGE_DRIVER") }
+        if !norm.is_empty() { return norm }
+    }
+    if std.sys.Env.var("BLOODFROST_STORAGE_PATH") is .Some(env_path) && !env_path.trim().is_empty() {
+        return "sqlite"
+    }
+    if !cli.state_dir.is_empty() {
+        let db_path = std.path.join(cli.state_dir, "bloodfrost.db")
+        if std.sys.Fs.exists(db_path)? { return "sqlite" }
+        if std.sys.Fs.exists(state_file(cli.state_dir))? { return "file" }
+    }
+    "sqlite"
+}
+
+priv fn execute_import_sql(cli: ImportCli, payload: str) -> ImportReport
+    needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    if cli.dry_run {
+        // Never create tables or mutate the target database during --dry-run.
+        let (state, _) = sql_load_state_snapshot() catch {
+            StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) => (empty_state(), 0u64)
+        }
+        let result = apply_bifrost_json(payload, cli.state_dir, true, std.u64.MAX, mut state)?
+        return result.report
+    }
+    sql_run_migrations() catch { err => fail storage_err_to_io(err) }
+    let now = now_epoch_secs()
+    sql_ensure_meta_rows(now) catch { err => fail storage_err_to_io(err) }
+    let _ = migrate_legacy_files_to_sql(cli.state_dir, now) catch { err => fail storage_err_to_io(err) }
+    let (tx_id, state, _) = sql_begin_state_tx() catch { err => fail storage_err_to_io(err) }
+    // Lock next_log_id inside the same transaction BEFORE allocating log IDs
+    // so concurrent telemetry batches cannot interleave or get reset.
+    let next_log_floor = sql_lock_next_log_id(tx_id) catch { err => { sql_rollback_state_tx(tx_id); fail storage_err_to_io(err) } }
+    if next_log_floor >= state.next_id { state.next_id = sat_add_u64(next_log_floor, 1) }
+    let first = state.audit_logs.len()
+    let applied = apply_bifrost_json(payload, cli.state_dir, false, std.u64.MAX, mut state) catch {
+        err => { sql_rollback_state_tx(tx_id); fail err }
+    }
+    for i in first..state.audit_logs.len() {
+        if state.audit_logs[i].timestamp == 0 { state.audit_logs[i].timestamp = now }
+    }
+    let imported_logs: Vec<RequestLog> = []
+    let rollups = RollupStore {}
+    let max_id = next_log_floor
+    for raw_log in applied.rollup_logs {
+        let log = sanitize_log_for_sql(raw_log)
+        if log.id > max_id { max_id = log.id }
+        fold_log_entry(mut rollups, log)
+        imported_logs.push(move log)
+    }
+    state.request_logs = []
+    rollups.last_log_id = max_id
+    let _ = sql_commit_import_atomic(tx_id, state, imported_logs, rollups, now) catch {
+        err => fail storage_err_to_io(err)
+    }
+    let out_report = applied.report
+    let out_cfg = applied.gateway_config
+    if !cli.out_config.is_empty() && !out_cfg.upstreams.is_empty() {
+        let encoded = std.json.encode(out_cfg)
+        std.sys.Fs.write_durable(cli.out_config, std.bytes.of_str(encoded), .Stable)?
+        out_report.config_written = true
+    }
+    out_report
+}
+
+priv fn execute_import_cli(cli: ImportCli) -> ImportReport
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let driver = resolve_import_driver(cli)?
+    if driver == "file" { return execute_import(cli)? }
+    let payload = std.sys.Fs.read_text(cli.input_path)?
+    let _ = std.json.Doc.parse(payload)?
+    if driver == "postgres" {
+        let dsn_env = if cli.storage_dsn_env.is_empty() { "BLOODFROST_DATABASE_URL" } else { cli.storage_dsn_env.clone() }
+        let .Some(raw_dsn) = std.sys.Env.var(dsn_env) else {
+            std.sys.Stdio.eprintln("import-bifrost: postgres storage requires environment variable '$dsn_env' to be set")
+            fail std.sys.io(.Invalid, "storage.dsn_env")
+        }
+        let trimmed_dsn = raw_dsn.trim()
+        if trimmed_dsn.is_empty() {
+            std.sys.Stdio.eprintln("import-bifrost: postgres connection URL in '$dsn_env' is empty")
+            fail std.sys.io(.Invalid, "storage.dsn")
+        }
+        let pg_cfg = pg.Config.from_url(trimmed_dsn) catch {
+            _ => {
+                std.sys.Stdio.eprintln("import-bifrost: invalid PostgreSQL connection URL in '$dsn_env'")
+                fail std.sys.io(.Invalid, "storage.dsn")
+            }
+        }
+        apply_pg_defaults(mut pg_cfg, "bloodfrost-import")
+        let pool_cfg = sql.pg.PoolConfig { pg: pg_cfg, max_size: 4, acquire_timeout_ms: 3000 }
+        return try {
+            provide { sql.pg.Open(pool_cfg) } {
+                execute_import_sql(cli, payload)?
+            }
+        } catch {
+            sql.Error.Connection
+            | sql.Error.Busy
+            | sql.Error.Timeout
+            | sql.Error.UniqueViolation
+            | sql.Error.ForeignKeyViolation
+            | sql.Error.Constraint
+            | sql.Error.Syntax { .. }
+            | sql.Error.NotFound
+            | sql.Error.Decode
+            | sql.Error.Transaction
+            | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage
+            | sql.Error.Internal => fail std.sys.io(.Invalid, "storage.postgres"),
+            _ => ?,
+        }
+    }
+    let db_path = if !cli.storage_path.is_empty() {
+        cli.storage_path.clone()
+    } else if std.sys.Env.var("BLOODFROST_STORAGE_PATH") is .Some(env_path) && !env_path.trim().is_empty() {
+        env_path.trim().clone()
+    } else if !cli.state_dir.is_empty() {
+        std.path.join(cli.state_dir, "bloodfrost.db")
+    } else {
+        std.sys.Stdio.eprintln("bloodfrost: --state <dir> or --storage-path <file> is required for sqlite import")
+        fail std.sys.io(.Invalid, "storage.path")
+    }
+    if !cli.dry_run {
+        if !check_sqlite_not_migrated_elsewhere(cli.state_dir, db_path)? {
+            fail std.sys.io(.Invalid, "storage.migrated_elsewhere")
+        }
+        ensure_private_sqlite_file(db_path)?
+    }
+    if cli.dry_run && !std.sys.Fs.exists(db_path)? {
+        let empty = empty_state()
+        let result = apply_bifrost_json(payload, cli.state_dir, true, std.u64.MAX, mut empty)?
+        return result.report
+    }
+    try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { readers: 1, busy_ms: 5000 }) } {
+            execute_import_sql(cli, payload)?
+        }
+    } catch {
+        sql.Error.Connection
+        | sql.Error.Busy
+        | sql.Error.Timeout
+        | sql.Error.UniqueViolation
+        | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint
+        | sql.Error.Syntax { .. }
+        | sql.Error.NotFound
+        | sql.Error.Decode
+        | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. }
+        | sql.Error.Usage
+        | sql.Error.Internal => fail std.sys.io(.Invalid, "storage.sqlite"),
+        _ => ?,
+    }
+}
+
 pub fn run_import_bifrost_cli(args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let .Some(cli) = parse_import_cli(args) else {
-        std.sys.Stdio.eprintln("usage: bloodfrost import-bifrost --input <path.json> --state <dir> [--max-logs COUNT] [--out-config <gateway.json>] [--dry-run]")
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    let env_driver = match std.sys.Env.var("BLOODFROST_STORAGE_DRIVER") {
+        .Some(v) => normalize_storage_driver(v),
+        .None => "",
+    }
+    let env_path = match std.sys.Env.var("BLOODFROST_STORAGE_PATH") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    let has_env_target = env_driver == "postgres" || !env_path.is_empty()
+    let .Some(cli) = parse_import_cli_with_env_target(args, has_env_target) else {
+        std.sys.Stdio.eprintln("usage: bloodfrost import-bifrost --input <path.json> --state <dir> [--storage sqlite|postgres|file] [--storage-path FILE] [--storage-dsn-env VAR] [--max-logs COUNT] [--out-config <gateway.json>] [--dry-run]")
         return 2u8
     }
-    let report = execute_import(cli) catch {
+    let report = execute_import_cli(cli) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("import-bifrost: I/O error reading input or writing state")
             return 1u8

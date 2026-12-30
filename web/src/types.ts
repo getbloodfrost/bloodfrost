@@ -166,7 +166,7 @@ export interface AuditPageResponse {
   total_matched: number;
 }
 
-export type WindowId = "1h" | "24h" | "7d" | "30d";
+export type WindowId = "1h" | "24h" | "7d" | "30d" | "90d" | "365d";
 
 export interface UsageBucket {
   timestamp: number;
@@ -338,6 +338,19 @@ export interface SystemInfo {
   short_commit: string;
   channel: string;
   display: string;
+}
+
+export interface StorageInfo {
+  driver: "sqlite" | "postgres" | "file" | string;
+  location: string;
+  log_retention_days: number;
+  rollup_retention_days: number;
+  max_logs: number;
+  total_logs: number;
+  total_rollups: number;
+  oldest_log_at: number;
+  newest_log_at: number;
+  migrated_from_file: boolean;
 }
 
 export interface UpdateStatus {
