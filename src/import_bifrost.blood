@@ -37,7 +37,10 @@ priv struct ImportCli {
 }
 
 priv struct ImportedRateLimit {
+    consumed: bool = false,
     id: str,
+    malformed_request_cap: bool,
+    malformed_token_cap: bool,
     request_max_limit: u64,
     request_reset_duration: str,
     token_max_limit: u64,
@@ -187,11 +190,16 @@ priv fn collect_str_array_models(arr: std.json.DocNode, owner_name: str, mut mod
     }
 }
 
-priv fn parse_rate_limit_node(node: std.json.DocNode, fallback_id: str) -> ImportedRateLimit {
-    let id = str_field(node, "id")
-    if id.is_empty() { id = fallback_id.clone() }
+priv fn malformed_import_cap(node: std.json.DocNode, field: str) -> bool {
+    let .Some(value) = node.get(field) else { return false }
+    !value.is_null() && value.as_u64().is_none()
+}
+
+priv fn parse_rate_limit_node(node: std.json.DocNode) -> ImportedRateLimit {
     ImportedRateLimit {
-        id: id,
+        id: str_field(node, "id"),
+        malformed_request_cap: malformed_import_cap(node, "request_max_limit"),
+        malformed_token_cap: malformed_import_cap(node, "token_max_limit"),
         request_max_limit: u64_field(node, "request_max_limit"),
         request_reset_duration: str_field(node, "request_reset_duration"),
         token_max_limit: u64_field(node, "token_max_limit"),
@@ -199,42 +207,326 @@ priv fn parse_rate_limit_node(node: std.json.DocNode, fallback_id: str) -> Impor
     }
 }
 
-priv fn is_minute_duration(dur: str) -> bool {
-    dur == "1m" || dur == "60s"
+priv struct ImportedBudget {
+    id: str,
+    owner_field: str,
+    owner_id: str,
+    duration: str,
+    aligned: Option<bool>,
+    cost: u64,
+    consumed: bool = false,
 }
 
-priv fn apply_rate_limit(limit: ImportedRateLimit, owner_name: str, mut report: ImportReport) -> u64 {
-    let rpm = 0u64
-    if limit.request_max_limit > 0 {
-        if is_minute_duration(limit.request_reset_duration) {
-            rpm = limit.request_max_limit
-        } else {
-            let dur = if limit.request_reset_duration.is_empty() { "unspecified" } else { limit.request_reset_duration.clone() }
-            let reason = "request rate limit duration '$dur' does not map to Bloodfrost 60s rpm_limit"
+priv struct ImportCatalog {
+    budgets: Vec<ImportedBudget> = [],
+    rates: Vec<ImportedRateLimit> = [],
+}
+
+priv struct ImportedPolicy {
+    windows: Vec<UsageLimit> = [],
+    rpm: u64 = 0,
+}
+
+// Follow the owner unless an export supplies a per-budget override.
+// Keep an explicit false distinct from an absent or null override.
+priv fn import_window(duration: str, aligned: bool) -> Option<UsageLimit> {
+    if aligned {
+        let calendar: Option<CalendarPeriod> = match duration {
+            "1d" => .Some(.Day)
+            "1w" => .Some(.Week)
+            "1M" => .Some(.Month)
+            "1Q" => .Some(.Quarter)
+            "1Y" => .Some(.Year)
+            _ => .None
+        }
+        if calendar.is_some() { return .Some(UsageLimit { calendar: calendar }) }
+    }
+    let seconds = fixed_window_seconds(duration)
+    if seconds == 0 { return .None }
+    .Some(UsageLimit { window_seconds: seconds })
+}
+
+priv fn import_budget_amount(node: std.json.DocNode) -> Option<u64> {
+    if node.get("calendar_aligned") is .Some(flag) && !flag.is_null() && flag.as_bool().is_none() {
+        return .None
+    }
+    if node.get("reset_config") is .Some(config) && !config.is_null() {
+        if str_field(node, "reset_duration") != "1Q" || !config.is_object() { return .None }
+        if config.get("quarter_start_month").is_some() {
+            let month = u64_field(config, "quarter_start_month")
+            if month != 1 && month != 4 && month != 7 && month != 10 { return .None }
+        }
+    }
+    let .Some(amount) = node.get("max_limit") else { return .None }
+    let .Some(usd) = amount.as_f64() else { return .None }
+    let micros = usd * 1000000.0
+    if !(micros >= 1.0 && micros < 18446744073709551615.0) { return .None }
+    .Some((micros + 0.5).to_u64())
+}
+
+priv fn parse_budget(node: std.json.DocNode, label: str, mut report: ImportReport) -> Option<ImportedBudget> {
+    let id = if label.is_empty() { str_field(node, "id") } else { label.clone() }
+    let owner_field = ""
+    let owner_id = ""
+    for field in ["team_id", "virtual_key_id", "customer_id", "provider_config_id", "model_config_id"] {
+        let .Some(value) = node.get(field) else { continue }
+        if value.is_null() { continue }
+        let source_id = str_field(node, field)
+        if source_id.is_empty() && value.as_str().is_some() { continue }
+        if !owner_field.is_empty() || source_id.is_empty() || field == "provider_config_id" || field == "model_config_id" {
             push_skip(mut report, ImportSkipItem {
-                kind: "rate_limit",
-                name: owner_name.clone(),
-                reason: reason,
+                kind: "budget", name: id, reason: "unsupported, invalid or ambiguous budget owner ($field)",
+            })
+            return .None
+        }
+        owner_field = field.clone()
+        owner_id = source_id
+    }
+    let duration = str_field(node, "reset_duration")
+    if !id.is_empty() && import_window(duration, true).is_some() && import_budget_amount(node) is .Some(cost) {
+        let aligned: Option<bool> = if node.get("calendar_aligned") is .Some(flag) { flag.as_bool() } else { .None }
+        return .Some(ImportedBudget {
+            id: id, duration: duration, cost: cost, aligned: aligned, owner_field: owner_field, owner_id: owner_id,
+        })
+    }
+    push_skip(mut report, ImportSkipItem {
+        kind: "budget", name: if id.is_empty() { "unnamed-budget" } else { id },
+        reason: "requires an ID, a positive USD amount, a supported reset and a boolean calendar_aligned if specified",
+    })
+    .None
+}
+
+// Caps sharing a duration are conjunctive, so the smallest nonzero cap wins.
+priv fn merge_import_rule(mut policy: ImportedPolicy, rule: UsageLimit) -> bool {
+    for i in 0..policy.windows.len() {
+        if policy.windows[i].window_seconds != rule.window_seconds || policy.windows[i].calendar != rule.calendar { continue }
+        let previous = policy.windows[i]
+        if rule.max_requests > 0 && (previous.max_requests == 0 || rule.max_requests < previous.max_requests) {
+            policy.windows[i].max_requests = rule.max_requests
+        }
+        if rule.max_tokens > 0 && (previous.max_tokens == 0 || rule.max_tokens < previous.max_tokens) {
+            policy.windows[i].max_tokens = rule.max_tokens
+        }
+        if rule.max_cost_microusd > 0 && (previous.max_cost_microusd == 0 || rule.max_cost_microusd < previous.max_cost_microusd) {
+            policy.windows[i].max_cost_microusd = rule.max_cost_microusd
+        }
+        return true
+    }
+    if policy.windows.len() >= 8 { return false }
+    policy.windows.push(rule)
+    true
+}
+
+priv struct ImportOwner {
+    field: str,
+    id: str,
+    aligned: bool,
+}
+
+priv fn apply_rate_limit(limit: ImportedRateLimit, label: str, owner: ImportOwner,
+    mut policy: ImportedPolicy, mut report: ImportReport) -> bool {
+    let applied = false
+    for requests in [true, false] {
+        let measure = if requests { "request" } else { "token" }
+        let cap = if requests { limit.request_max_limit } else { limit.token_max_limit }
+        let malformed = if requests { limit.malformed_request_cap } else { limit.malformed_token_cap }
+        if malformed {
+            push_skip(mut report, ImportSkipItem {
+                kind: "rate_limit", name: label.clone(), reason: "invalid $measure cap, expected an unsigned integer",
+            })
+            continue
+        }
+        if cap == 0 { continue }
+        let dur = if requests { limit.request_reset_duration } else { limit.token_reset_duration }
+        let .Some(rule) = import_window(dur, owner.aligned) else {
+            push_skip(mut report, ImportSkipItem {
+                kind: "rate_limit", name: label.clone(), reason: "unsupported $measure reset duration '$dur'",
+            })
+            continue
+        }
+        if requests && rule.window_seconds == 60 && owner.field == "virtual_key_id" {
+            if policy.rpm == 0 || cap < policy.rpm { policy.rpm = cap }
+            applied = true
+            continue
+        }
+        if requests { rule.max_requests = cap } else { rule.max_tokens = cap }
+        if merge_import_rule(mut policy, rule) {
+            applied = true
+        } else {
+            push_skip(mut report, ImportSkipItem {
+                kind: "rate_limit", name: label.clone(), reason: "$measure cap '$dur' exceeds eight distinct limit windows",
             })
         }
     }
-    if limit.token_max_limit > 0 {
-        let dur = if limit.token_reset_duration.is_empty() { "rolling" } else { limit.token_reset_duration.clone() }
-        let reason = "token rate limit ($dur) does not map to Bloodfrost lifetime max_tokens"
+    if limit.request_max_limit == 0 && limit.token_max_limit == 0 &&
+        !limit.malformed_request_cap && !limit.malformed_token_cap {
         push_skip(mut report, ImportSkipItem {
-            kind: "rate_limit",
-            name: owner_name.clone(),
-            reason: reason,
+            kind: "rate_limit", name: label.clone(), reason: "no supported positive request or token cap",
         })
     }
-    rpm
+    applied
 }
 
-priv fn find_rate_limit(limits: Vec<ImportedRateLimit>, id: str) -> Option<ImportedRateLimit> {
-    for i in 0..limits.len() {
-        if limits[i].id == id { return .Some(limits[i].clone()) }
+priv fn apply_import_budget(budget: ImportedBudget, name: str, owner: ImportOwner,
+    mut policy: ImportedPolicy, mut report: ImportReport) -> bool {
+    if !budget.owner_field.is_empty() && (budget.owner_field != owner.field || budget.owner_id != owner.id) {
+        push_skip(mut report, ImportSkipItem {
+            kind: "budget", name: budget.id.clone(), reason: "inline budget names a different owner",
+        })
+        return false
     }
-    .None
+    let .Some(rule) = import_window(budget.duration, budget.aligned ?? owner.aligned) else {
+        push_skip(mut report, ImportSkipItem {
+            kind: "budget", name: budget.id.clone(), reason: "budget for '$name' requires calendar_aligned for this reset duration",
+        })
+        return false
+    }
+    rule.max_cost_microusd = budget.cost
+    if merge_import_rule(mut policy, rule) { return true }
+    push_skip(mut report, ImportSkipItem {
+        kind: "budget", name: budget.id.clone(), reason: "owner '$name' exceeds eight distinct limit windows",
+    })
+    false
+}
+
+priv fn import_embedded_cap(item: std.json.DocNode, label: str, kind: str, owner: ImportOwner,
+    mut policy: ImportedPolicy, mut report: ImportReport) {
+    if !item.is_object() {
+        push_skip(mut report, ImportSkipItem {
+            kind: kind.clone(), name: label.clone(), reason: "expected a policy object",
+        })
+    } else if kind == "rate_limit" {
+        let _ = apply_rate_limit(parse_rate_limit_node(item), label, owner, mut policy, mut report)
+    } else if parse_budget(item, label, mut report) is .Some(budget) {
+        let _ = apply_import_budget(budget, label, owner, mut policy, mut report)
+    }
+}
+
+priv fn import_embedded_caps(node: std.json.DocNode, name: str, kind: str, owner: ImportOwner,
+    mut policy: ImportedPolicy, mut report: ImportReport) {
+    if node.get(kind) is .Some(item) && !item.is_null() {
+        import_embedded_cap(item, "$name/$kind", kind, owner, mut policy, mut report)
+    }
+    let field = "${kind}s"
+    let .Some(items) = node.get(field) else { return }
+    if items.is_null() { return }
+    if !items.is_array() {
+        push_skip(mut report, ImportSkipItem {
+            kind: kind.clone(), name: "$name/$field", reason: "expected an array of policy objects",
+        })
+        return
+    }
+    let rows = items.elems()
+    let index = 0u64
+    loop {
+        let .Some(item) = rows.next(items) else { break }
+        import_embedded_cap(item, "$name/$field[$index]", kind, owner, mut policy, mut report)
+        index += 1
+    }
+}
+
+priv fn valid_owner_alignment(node: std.json.DocNode, name: str, kind: str, mut report: ImportReport) -> bool {
+    let .Some(flag) = node.get("calendar_aligned") else { return true }
+    if flag.is_null() || flag.is_bool() { return true }
+    push_skip(mut report, ImportSkipItem {
+        kind: kind.clone(), name: name.clone(), reason: "owner skipped because calendar_aligned must be a boolean",
+    })
+    false
+}
+
+priv fn import_policy(node: std.json.DocNode, name: str, owner_field: str, mut catalog: ImportCatalog,
+    mut report: ImportReport) -> ImportedPolicy {
+    let policy = ImportedPolicy {}
+    let owner = ImportOwner {
+        field: owner_field.clone(), id: str_field(node, "id").trim().clone(),
+        aligned: bool_field(node, "calendar_aligned", false),
+    }
+    import_embedded_caps(node, name, "rate_limit", owner, mut policy, mut report)
+    let rate_id = str_field(node, "rate_limit_id")
+    if !rate_id.is_empty() {
+        let found = for i in 0..catalog.rates.len() {
+            if catalog.rates[i].id != rate_id { continue }
+            if apply_rate_limit(catalog.rates[i], "$name/$rate_id", owner, mut policy, mut report) {
+                catalog.rates[i].consumed = true
+            }
+            break true
+        } else { false }
+        if !found {
+            push_skip(mut report, ImportSkipItem {
+                kind: "rate_limit", name: name.clone(), reason: "references unknown rate_limit_id '$rate_id'",
+            })
+        }
+    }
+    import_embedded_caps(node, name, "budget", owner, mut policy, mut report)
+    let budget_id = str_field(node, "budget_id")
+    let resolved = budget_id.is_empty()
+    for i in 0..catalog.budgets.len() {
+        let budget = catalog.budgets[i]
+        // Never allow an older reference to reassign an explicitly owned budget.
+        let linked = !budget_id.is_empty() && budget.id == budget_id
+        if budget.owner_field.is_empty() {
+            if !linked { continue }
+        } else if budget.owner_field != owner.field || budget.owner_id != owner.id {
+            continue
+        }
+        if linked { resolved = true }
+        if apply_import_budget(budget, name, owner, mut policy, mut report) {
+            catalog.budgets[i].consumed = true
+        }
+    }
+    if !resolved {
+        push_skip(mut report, ImportSkipItem {
+            kind: "budget", name: name.clone(), reason: "unknown or differently owned budget_id '$budget_id'",
+        })
+    }
+    policy
+}
+
+priv fn report_unapplied(catalog: ImportCatalog, mut report: ImportReport) {
+    for budget in catalog.budgets {
+        if budget.consumed { continue }
+        let field = budget.owner_field
+        let id = budget.owner_id
+        push_skip(mut report, ImportSkipItem {
+            kind: "budget", name: budget.id.clone(),
+            reason: if field.is_empty() { "no imported owner references this budget" } else { "no budget applied for $field '$id'" },
+        })
+    }
+    for rate in catalog.rates {
+        if !rate.consumed {
+            push_skip(mut report, ImportSkipItem {
+                kind: "rate_limit", name: if rate.id.is_empty() { "unnamed-rate" } else { rate.id.clone() },
+                reason: "no supported cap applied to an imported owner",
+            })
+        }
+    }
+}
+
+priv fn report_scoped_limits(node: std.json.DocNode, name: str, kind: str, mut report: ImportReport) {
+    for field in ["budget_id", "rate_limit_id", "budget", "rate_limit", "budgets", "rate_limits", "model_budgets"] {
+        let .Some(value) = node.get(field) else { continue }
+        if value.is_null() || (value.is_array() && value.len() == 0) { continue }
+        let id = str_field(node, field)
+        if field.ends_with("_id") && value.as_str().is_some() && id.is_empty() { continue }
+        push_skip(mut report, ImportSkipItem {
+            kind: kind.clone(), name: name.clone(), reason: "scoped $field '$id' is unsupported and was not applied",
+        })
+    }
+}
+
+priv fn report_nested_limits(node: std.json.DocNode, owner: str, mut report: ImportReport) {
+    for field in ["provider_configs", "model_configs"] {
+        let .Some(configs) = node.get(field) else { continue }
+        if !configs.is_array() { continue }
+        let elems = configs.elems()
+        loop {
+            let .Some(config) = elems.next(configs) else { break }
+            let id = str_field(config, "id")
+            if id.is_empty() { id = str_field(config, "provider") }
+            let kind = if field == "provider_configs" { "provider_policy" } else { "model_policy" }
+            report_scoped_limits(config, "$owner/$id", kind, mut report)
+        }
+    }
 }
 
 priv fn is_non_openai_provider(name: str) -> bool {
@@ -308,6 +600,7 @@ priv fn import_providers(root: std.json.DocNode, mut cfg: FileGatewayConfig, mut
         let node = field.value
         if !node.is_object() { continue }
 
+        report_scoped_limits(node, name, "provider_policy", mut report)
         let base_type = ""
         if node.get("custom_provider_config") is .Some(custom_cfg) {
             base_type = str_field(custom_cfg, "base_provider_type")
@@ -528,48 +821,62 @@ priv fn import_governance(
     let .Some(gov) = root.get("governance") else { return key_links }
     if !gov.is_object() { return key_links }
 
-    if gov.get("customers") is .Some(customers) {
-        if customers.is_array() {
-            let elems = customers.elems()
-            loop {
-                let .Some(cust) = elems.next(customers) else { break }
-                let cname = str_field(cust, "name")
-                if cname.is_empty() { cname = str_field(cust, "id") }
-                push_skip(mut report, ImportSkipItem {
-                    kind: "customer",
-                    name: cname,
-                    reason: "Bloodfrost models teams only; customer hierarchy and budgets are not imported",
-                })
-            }
+    let catalog = ImportCatalog {}
+    report_nested_limits(gov, "governance", mut report)
+    if gov.get("budgets") is .Some(budgets) && budgets.is_array() {
+        let elems = budgets.elems()
+        loop {
+            let .Some(budget) = elems.next(budgets) else { break }
+            if parse_budget(budget, "", mut report) is .Some(item) { catalog.budgets.push(item) }
+        }
+    }
+    if gov.get("rate_limits") is .Some(rates) && rates.is_array() {
+        let elems = rates.elems()
+        loop {
+            let .Some(rate) = elems.next(rates) else { break }
+            catalog.rates.push(parse_rate_limit_node(rate))
         }
     }
 
-    if gov.get("budgets") is .Some(budgets) {
-        if budgets.is_array() {
-            let elems = budgets.elems()
-            loop {
-                let .Some(budget) = elems.next(budgets) else { break }
-                let bid = str_field(budget, "id")
-                if bid.is_empty() { bid = "unnamed-budget" }
+    let customer_links: Vec<TeamLink> = []
+    let invalid_customers: Vec<str> = []
+    if gov.get("customers") is .Some(customers) && customers.is_array() {
+        let elems = customers.elems()
+        loop {
+            let .Some(customer) = elems.next(customers) else { break }
+            let source_id = str_field(customer, "id")
+            let name = str_field(customer, "name").trim().clone()
+            if name.is_empty() { name = source_id.clone() }
+            if source_id.is_empty() {
                 push_skip(mut report, ImportSkipItem {
-                    kind: "budget",
-                    name: bid,
-                    reason: "USD rolling budgets do not map to Bloodfrost lifetime request/token limits",
+                    kind: "customer", name: name, reason: "only customer IDs with a supported shared policy become parent teams",
                 })
+                continue
             }
-        }
-    }
-
-    let rate_limits: Vec<ImportedRateLimit> = []
-    if gov.get("rate_limits") is .Some(rls) {
-        if rls.is_array() {
-            let elems = rls.elems()
-            loop {
-                let .Some(rl) = elems.next(rls) else { break }
-                if rl.is_object() {
-                    rate_limits.push(parse_rate_limit_node(rl, ""))
-                }
+            if !valid_owner_alignment(customer, name, "customer", mut report) {
+                invalid_customers.push(source_id)
+                continue
             }
+            let parent_name = "customer:$name"
+            if find_team_by_name(state, parent_name).is_some() {
+                push_skip(mut report, ImportSkipItem {
+                    kind: "customer", name: name, reason: "parent team name already exists, leaving existing policy and links unchanged",
+                })
+                continue
+            }
+            let policy = import_policy(customer, name, "customer_id", mut catalog, mut report)
+            if policy.windows.is_empty() {
+                push_skip(mut report, ImportSkipItem {
+                    kind: "customer", name: name, reason: "only customer IDs with a supported shared policy become parent teams",
+                })
+                continue
+            }
+            let parent_id = alloc_state_id(mut state)
+            state.teams.push(Team {
+                id: parent_id, name: parent_name, allowed_models: [], members: [], limits: policy.windows,
+            })
+            customer_links.push(TeamLink { source_id: source_id, bloodfrost_id: parent_id })
+            report.imported.teams += 1
         }
     }
 
@@ -591,18 +898,18 @@ priv fn import_governance(
                     })
                     continue
                 }
-                if !str_field(team_node, "customer_id").is_empty() {
+                if !valid_owner_alignment(team_node, name, "team", mut report) { continue }
+                let customer_id = str_field(team_node, "customer_id")
+                if invalid_customers.contains(customer_id) {
                     push_skip(mut report, ImportSkipItem {
-                        kind: "team_customer_link",
-                        name: name.clone(),
-                        reason: "customer ownership dropped (Bloodfrost has teams only)",
+                        kind: "team", name: name, reason: "cannot import team without its customer's valid calendar_aligned setting",
                     })
+                    continue
                 }
-                if !str_field(team_node, "budget_id").is_empty() || team_node.get("budget").is_some() {
+                let parent_id = find_team_link(customer_links, customer_id) ?? 0
+                if !customer_id.is_empty() && parent_id == 0 {
                     push_skip(mut report, ImportSkipItem {
-                        kind: "team_budget",
-                        name: name.clone(),
-                        reason: "team USD rolling budget is not enforced by Bloodfrost",
+                        kind: "team_customer_link", name: name.clone(), reason: "no new parent team for customer '$customer_id'",
                     })
                 }
                 let allowed: Vec<str> = []
@@ -610,14 +917,24 @@ priv fn import_governance(
                     collect_str_array_models(am, name, mut allowed, mut report)
                 }
                 let bf_team_id = if find_team_by_name(state, name) is .Some(existing_at) {
+                    if parent_id > 0 || team_node.get("budgets").is_some() || team_node.get("rate_limits").is_some() ||
+                        team_node.get("budget").is_some() || team_node.get("rate_limit").is_some() ||
+                        !str_field(team_node, "budget_id").is_empty() || !str_field(team_node, "rate_limit_id").is_empty() {
+                        push_skip(mut report, ImportSkipItem {
+                            kind: "team_policy", name: name.clone(), reason: "existing team's limits and parent unchanged",
+                        })
+                    }
                     state.teams[existing_at].id
                 } else {
+                    let policy = import_policy(team_node, name, "team_id", mut catalog, mut report)
                     let new_id = alloc_state_id(mut state)
                     state.teams.push(Team {
                         id: new_id,
                         name: name.clone(),
                         allowed_models: allowed,
                         members: [],
+                        parent_team_id: parent_id,
+                        limits: policy.windows,
                     })
                     report.imported.teams += 1
                     new_id
@@ -643,6 +960,8 @@ priv fn import_governance(
                 if name.is_empty() { name = source_id.clone() }
                 if name.is_empty() { name = "unnamed-key" }
 
+                if !valid_owner_alignment(vk, name, "virtual_key", mut report) { continue }
+                report_nested_limits(vk, name, mut report)
                 let secret = str_field(vk, "value")
                 if is_encrypted_or_unresolved_secret(secret) is .Some(bad_reason) {
                     push_skip(mut report, ImportSkipItem {
@@ -655,14 +974,8 @@ priv fn import_governance(
 
                 let src_team_id = str_field(vk, "team_id")
                 let src_customer_id = str_field(vk, "customer_id")
-                if src_team_id.is_empty() && !src_customer_id.is_empty() {
-                    push_skip(mut report, ImportSkipItem {
-                        kind: "virtual_key",
-                        name: name,
-                        reason: "customer-scoped virtual keys are not supported (Bloodfrost scopes keys to teams)",
-                    })
-                    continue
-                }
+                let customer_key = src_team_id.is_empty() && !src_customer_id.is_empty()
+                if customer_key { src_team_id = src_customer_id.clone() }
 
                 let key_models: Vec<str> = []
                 if vk.get("allowed_models") is .Some(am) {
@@ -680,13 +993,20 @@ priv fn import_governance(
                     }
                 }
 
+                if customer_key && key_models.is_empty() {
+                    push_skip(mut report, ImportSkipItem {
+                        kind: "virtual_key", name: name, reason: "customer-only key requires explicit supported allowed_models",
+                    })
+                    continue
+                }
                 let bf_team_id = 0u64
                 if !src_team_id.is_empty() {
-                    let .Some(mapped_id) = find_team_link(team_links, src_team_id) else {
+                    let mapped = if customer_key { find_team_link(customer_links, src_team_id) } else { find_team_link(team_links, src_team_id) }
+                    let .Some(mapped_id) = mapped else {
                         push_skip(mut report, ImportSkipItem {
                             kind: "virtual_key",
                             name: name,
-                            reason: "references unknown team_id '$src_team_id'",
+                            reason: "references unknown or unsupported team/customer '$src_team_id'",
                         })
                         continue
                     }
@@ -755,38 +1075,12 @@ priv fn import_governance(
                     continue
                 }
 
-                if !str_field(vk, "budget_id").is_empty() || vk.get("budget").is_some() {
-                    push_skip(mut report, ImportSkipItem {
-                        kind: "key_budget",
-                        name: name.clone(),
-                        reason: "USD rolling budget on virtual key is not enforced by Bloodfrost",
-                    })
-                }
-
-                let rpm_limit = 0u64
-                if vk.get("rate_limit") is .Some(inline_rl) {
-                    if inline_rl.is_object() {
-                        rpm_limit = apply_rate_limit(parse_rate_limit_node(inline_rl, ""), name, mut report)
-                    }
-                } else {
-                    let rl_id = str_field(vk, "rate_limit_id")
-                    if !rl_id.is_empty() {
-                        if find_rate_limit(rate_limits, rl_id) is .Some(found_rl) {
-                            rpm_limit = apply_rate_limit(found_rl, name, mut report)
-                        } else {
-                            push_skip(mut report, ImportSkipItem {
-                                kind: "rate_limit",
-                                name: name.clone(),
-                                reason: "references unknown rate_limit_id '$rl_id'",
-                            })
-                        }
-                    }
-                }
-
+                let policy = import_policy(vk, name, "virtual_key_id", mut catalog, mut report)
                 let new_key_id = alloc_state_id(mut state)
                 let new_key = make_virtual_key(new_key_id, bf_team_id, name, secret)
                 new_key.revoked = !bool_field(vk, "is_active", true)
-                new_key.rpm_limit = rpm_limit
+                new_key.rpm_limit = policy.rpm
+                new_key.limits = policy.windows
 
                 let had_usage = false
                 if vk.get("usage") is .Some(usage_node) {
@@ -812,6 +1106,7 @@ priv fn import_governance(
         }
     }
 
+    report_unapplied(catalog, mut report)
     key_links
 }
 
@@ -1402,6 +1697,10 @@ test "import Bifrost config preserves sk-bf virtual keys and skips unsupported c
 
     assert state.keys[1].revoked
     assert state.keys[1].rpm_limit == 0
+    assert state.keys[1].limits.len() == 1
+    assert state.keys[1].limits[0].window_seconds == 3600
+    assert state.keys[1].limits[0].max_requests == 500
+    assert state.keys[1].limits[0].max_tokens == 10000
     assert !verify_secret(state.keys[1], "sk-bf-secret-2")
 
     // Verify skipped items explicitly report unsupported constructs
@@ -1604,4 +1903,23 @@ test "import skips duplicate active credentials across teams" {
     assert state.keys.len() == 1
     assert resurrected.report.imported.virtual_keys == 0
     assert state.teams.len() == 2
+}
+
+test "import fixed durations and USD policy across customers teams and keys" {
+    let payload = r##"{"governance":{
+        "budgets":[{"id":"daily","max_limit":1.25,"reset_duration":"24h"}],
+        "customers":[{"id":"account","name":"Acme","budget_id":"daily"}],
+        "teams":[{"id":"sales","name":"Sales","customer_id":"account","rate_limit":{"request_max_limit":20,"request_reset_duration":"1m"}}],
+        "virtual_keys":[{"name":"test","value":"sk-test-import","team_id":"sales","budget":{"max_limit":0.001,"reset_duration":"60s"},"rate_limit":{"token_max_limit":500,"token_reset_duration":"1m"}}]
+    }}"##
+    let state = GatewayState { users: [], sessions: [], teams: [], keys: [], audit_logs: [], next_id: 1 }
+    let result = apply_bifrost_json(payload, "/tmp/state", false, LOG_RETENTION, mut state)?
+    assert result.report.skipped.is_empty()
+    assert state.teams.len() == 2 && state.teams[1].parent_team_id == state.teams[0].id
+    assert state.teams[0].limits[0].window_seconds == 86400
+    assert state.teams[0].limits[0].max_cost_microusd == 1250000
+    assert state.teams[1].limits[0].max_requests == 20
+    assert state.keys[0].limits.len() == 1
+    assert state.keys[0].limits[0].max_tokens == 500
+    assert state.keys[0].limits[0].max_cost_microusd == 1000
 }
