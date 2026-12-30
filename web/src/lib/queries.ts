@@ -160,7 +160,7 @@ async function logRows(filters: LogFilters, cursor: number | null, signal: Abort
     const page = await logPage(filters, classed ? 100 : PAGE_ROWS, next, signal);
     rows.push(...page.logs.filter((log) => matchesClass(log, filters)));
     next = page.next_before_id;
-    if (next === null || rows.length >= PAGE_ROWS) return { rows, next, retained: page.total_retained, limit: page.retention_limit };
+    if (next === null || rows.length >= PAGE_ROWS) return { rows, next, retained: page.total_retained, matched: page.total_matched, limit: page.retention_limit };
   }
 }
 
@@ -216,6 +216,9 @@ export interface SeriesFilters {
   upstream?: string;
   team_ids?: string;
   key_ids?: string;
+  search?: string;
+  since?: number;
+  until?: number;
   group_by?: GroupByDim;
   metric?: AnalyticsMetric;
   top?: number;
@@ -235,6 +238,9 @@ export function useTimeseries(filters: SeriesFilters, enabled = true) {
           upstream: filters.upstream,
           team_ids: filters.team_ids,
           key_ids: filters.key_ids,
+          search: filters.search,
+          since: filters.since,
+          until: filters.until,
           group_by: filters.group_by,
           metric: filters.metric,
           top: filters.top,
