@@ -20,9 +20,15 @@ All notable changes to Bloodfrost follow [Conventional Commits](https://www.conv
 - The console neutralizes spreadsheet formulas in CSV exports and discards requests from a previous session. The Bifrost extractor refuses to overwrite its inputs, and the importer skips credentials already active in another team.
 
 ### Fixed
+- Team and key analytics now include matching requests beyond the first 25,000 SQL rows. The API reports partially processed windows when a large raw query hits its time budget.
 - Streaming chat completions to `openai` and `openai_compat` upstreams now send `stream_options.include_usage`, so request logs, budgets, and the Playground record real token counts. Callers receive the extra final usage chunk, whose `choices` array is empty.
 
 ### Added
+- [Weighted routes and credential pools](docs/routing-rules.md), conditional fallbacks, session affinity, provider RPM caps, nine additional provider profiles and [admin model discovery](docs/discovery.md).
+- [Rolling and UTC calendar limits](docs/limits.md) for keys, teams and customer groups, import diagnostics and self-service virtual key quota.
+- [Team prompts](docs/prompts.md) with version history, variable previews, explicit deployment and rollback. The [MCP gateway](docs/mcp-catalog.md) can also list upstream prompts and read resources.
+- More [native JSON inference endpoints](docs/oss-coverage.md), opt-in [semantic caching](docs/semantic-cache.md) and [OTLP and ClickHouse exports](docs/telemetry.md).
+- A [command-line client](docs/cli.md) and a [single-instance Helm chart](charts/bloodfrost/README.md).
 - Model routes accept an `aliases` list. All names share grants, pricing, failover and eligible cache entries. Check existing grants and plugin policies before combining routes.
 - Overview and Analytics group usage across aliases, including historical requests. Request logs retain the requested name and record the canonical model for new requests.
 - **M10 (Lifecycle & Console v2):** Self-service `POST /api/auth/change-password`, admin `PUT /api/users/{id}/status` (disabled login & session rejection), `POST /api/virtual-keys/{id}/rotate` (immediate old-key invalidation), and full multi-section `/admin` console with Providers, Request Logs, and Account password management.

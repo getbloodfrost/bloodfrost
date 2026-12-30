@@ -128,12 +128,12 @@
             </tr>
             <tr>
               <th scope="row">Providers &amp; translation</th>
-              <td>6 providers, OpenAI ↔ Anthropic, embeddings, MCP</td>
-              <td>Wider provider catalog, plugins, guardrails &amp; semantic cache</td>
+              <td>15 profiles, OpenAI ↔ Anthropic, embeddings, MCP and opt-in semantic caching</td>
+              <td>Wider provider catalog, dynamic plugins &amp; semantic caching</td>
             </tr>
             <tr>
               <th scope="row">Budgets &amp; rate limits</th>
-              <td>Per-key request, token &amp; 1-minute RPM caps (<code>429</code>)</td>
+              <td>Rolling and calendar USD, request and token limits on keys, teams and parent groups</td>
               <td>USD rolling budgets, multi-window rate limits &amp; customer tiers</td>
             </tr>
             <tr>
@@ -169,13 +169,13 @@
 
       <h3>Choose Bifrost today when you need:</h3>
       <ul>
-        <li><strong>A broader provider catalog and ecosystem</strong> — more cloud provider integrations, built-in semantic caching, guardrails, and webhook/plugin integrations out of the box.</li>
-        <li><strong>USD rolling budgets &amp; customer hierarchies</strong> — cost-denominated budgets and multi-window rate limits rather than token/request/RPM caps.</li>
+        <li><strong>A broader provider catalog and ecosystem</strong> — more cloud provider integrations, dynamic plugins and additional observability destinations.</li>
+        <li><strong>Additional governance scopes</strong> — dedicated provider and model policies beyond Bloodfrost’s current key, team and parent limits.</li>
         <li><strong>A mature Go toolchain</strong> — production deployments that cannot yet adopt a pre-alpha compiler/standard library.</li>
       </ul>
 
       <h2 id="migrate">Zero-downtime migration from Bifrost</h2>
-      <p>Already running Bifrost and want to test Bloodfrost side by side? Bloodfrost ships a read-only SQLite extractor (<code>tools/extract_bifrost.py</code>) and a built-in <code>bloodfrost import-bifrost --dry-run</code> importer that transfers teams, plaintext/decrypted <code>sk-bf-*</code> keys, 1-minute RPM limits, usage totals, and logs while reporting every skipped item. Existing clients keep sending <code>x-bf-vk</code> headers without code changes.</p>
+      <p>Already running Bifrost and want to test Bloodfrost side by side? Bloodfrost ships a read-only SQLite extractor (<code>tools/extract_bifrost.py</code>) and a built-in <code>bloodfrost import-bifrost --dry-run</code> importer that transfers teams, plaintext/decrypted <code>sk-bf-*</code> keys, supported rolling and calendar limits, usage totals, and logs while reporting every skipped item. Existing clients keep sending <code>x-bf-vk</code> headers without code changes.</p>
 
       <div class="actions" style="margin-top: 1.5rem">
         <a class="primary" href="/migrate/bifrost/">Read the Bifrost migration guide

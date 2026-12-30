@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Bloodfrost — A single-binary LLM gateway</title>
-  <meta name="description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 6 providers and manage team budgets in one native binary.">
+  <meta name="description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 15 provider profiles and manage team budgets in one native binary.">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="canonical" href="https://www.bloodfrost.ai/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Bloodfrost">
   <meta property="og:title" content="Bloodfrost — A single-binary LLM gateway">
-  <meta property="og:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 6 providers and manage team budgets in one native binary.">
+  <meta property="og:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 15 provider profiles and manage team budgets in one native binary.">
   <meta property="og:url" content="https://www.bloodfrost.ai/">
   <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
   <meta property="og:image:type" content="image/png">
@@ -24,7 +24,7 @@
   <meta property="og:video:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Bloodfrost — A single-binary LLM gateway">
-  <meta name="twitter:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 6 providers and manage team budgets in one native binary.">
+  <meta name="twitter:description" content="A self-hosted LLM gateway for OpenAI and Anthropic APIs. Stream responses with microsecond overhead, route across 15 provider profiles and manage team budgets in one native binary.">
   <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
   <meta name="twitter:image:alt" content="Bloodfrost, a single-binary AI gateway. The request inspector shows a successful failover and a live latency chart.">
   <link rel="stylesheet" href="/assets/site.css">
@@ -41,7 +41,7 @@
     "url": "https://www.bloodfrost.ai/",
     "downloadUrl": "https://www.bloodfrost.ai/downloads/",
     "sameAs": "https://github.com/getbloodfrost/bloodfrost",
-    "description": "Clean-room, single-binary LLM gateway for OpenAI and Anthropic APIs with 6 providers, MCP gateway, virtual keys, budgets, and embedded admin console."
+    "description": "Clean-room, single-binary LLM gateway for OpenAI and Anthropic APIs with 15 provider profiles, MCP gateway, virtual keys, budgets, and embedded admin console."
   }
   </script>
 </head>
@@ -69,7 +69,7 @@
         <span>Release <span data-release-tag>v0.1.0-alpha.68</span></span>
       </a>
       <h1>An LLM gateway<br>in a single binary<span>.</span></h1>
-      <p>Route OpenAI and Anthropic API calls across 6 providers, stream responses with microsecond mock-benchmark overhead, and enforce per-key budgets. Open source under Apache-2.0 — no external database or language runtime.</p>
+      <p>Route OpenAI and Anthropic API calls across 15 provider profiles, stream responses with microsecond mock-benchmark overhead, and set shared team budgets. Open source under Apache-2.0 — no external database or language runtime.</p>
       <div class="actions">
         <a class="primary" href="/downloads/">Download
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1V11M3.5 7 8 11.5 12.5 7M2 14h12" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
@@ -93,7 +93,7 @@
           <path d="M3 14h5c6 0 5-9 11-9h5m-4-4 4 4-4 4M8 14c6 0 5 9 11 9h5m-4-4 4 4-4 4"/>
           <path class="accent" d="M3 14h5"/>
         </svg>
-        <h2>6 providers &amp; translation</h2>
+        <h2>15 provider profiles &amp; translation</h2>
         <p>Translate between OpenAI <code>/v1/chat/completions</code> and Anthropic <code>/v1/messages</code>. Route <code>/v1/embeddings</code> to compatible models with upstream TLS 1.3, incremental SSE and automatic failover.</p>
         <p><a href="/docs/configuration/#providers">Provider guide</a></p>
       </div>
@@ -103,7 +103,7 @@
           <circle cx="23" cy="5" r="3" class="accent"/><circle cx="23" cy="23" r="3"/>
         </svg>
         <h2>MCP gateway</h2>
-        <p>Connect tools through one Model Context Protocol JSON-RPC endpoint at <code>/mcp</code>. Prefix tool names by server and restrict access with <code>allowed_teams</code>.</p>
+        <p>Connect tools through one Model Context Protocol JSON-RPC endpoint at <code>/mcp</code>. Share tools, prompts and resources by server and restrict access with <code>allowed_teams</code>.</p>
         <p><a href="/docs/configuration/#mcp">Configure MCP</a></p>
       </div>
       <div>
@@ -112,7 +112,7 @@
           <circle cx="7" cy="21" r="1.3" class="accent"/>
         </svg>
         <h2>Virtual keys &amp; budgets</h2>
-        <p>Rotate <code>bfrost_</code> keys instantly. Set team and key model allowlists and cap requests, tokens or RPM per key with <code>429</code> enforcement. Imported <code>sk-bf-*</code> keys work with <code>x-bf-vk</code>.</p>
+        <p>Rotate <code>bfrost_</code> keys instantly. Set team and key model allowlists and cap requests, tokens or USD spend over rolling windows or UTC calendar periods for keys, teams and customer groups. Imported <code>sk-bf-*</code> keys work with <code>x-bf-vk</code>.</p>
         <p><a href="/docs/api/#keys">Manage keys</a></p>
       </div>
       <div>
@@ -120,7 +120,7 @@
           <path d="M3 4v20h22M7 17l6-6 4 4 8-10"/><path class="accent" d="M19 5h6v6"/>
         </svg>
         <h2>Cache, metrics &amp; privacy</h2>
-        <p>Bound local exact-match response caching by entry count and TTL. Scrape unauthenticated <code>bloodfrost_*</code> Prometheus metrics at <code>/metrics</code>. Request logs stay metadata-only, enforced by <code>--zero-log</code>.</p>
+        <p>Choose exact or opt-in semantic caching for local chat. Scrape Prometheus at <code>/metrics</code> or export inference metadata to OpenTelemetry and ClickHouse.</p>
         <p><a href="/docs/api/#metrics">See all metrics</a></p>
       </div>
       <div>
@@ -401,7 +401,7 @@ print(reply.content[0].text)</code></pre>
         <dl>
           <div>
             <dt><img class="edition-icon" src="/assets/bloodfrost-oss-mark.svg" width="22" height="22" alt="" aria-hidden="true">Bloodfrost OSS</dt>
-            <dd>Free under <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/LICENSE">Apache-2.0</a> — 6 providers, OpenAI ↔ Anthropic translation, MCP gateway, passkeys, multi-user RBAC, virtual key budgets, cache, Prometheus metrics and the embedded console. <a href="/downloads/">Downloads</a> or <a href="/migrate/bifrost/">migrate from Bifrost</a>.</dd>
+            <dd>Free under <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/LICENSE">Apache-2.0</a> — 15 provider profiles, OpenAI ↔ Anthropic translation, MCP gateway, passkeys, multi-user RBAC, rolling and calendar budgets, exact and semantic caching, Prometheus and OTLP metrics and the embedded console. <a href="/downloads/">Downloads</a> or <a href="/migrate/bifrost/">migrate from Bifrost</a>.</dd>
           </div>
           <div>
             <dt><img class="edition-icon" src="/assets/bloodfrost-enterprise-mark.svg" width="22" height="22" alt="" aria-hidden="true">Bloodfrost Enterprise</dt>
