@@ -251,10 +251,10 @@ jobs:
             --channel "$CHANNEL" \
             --target "$TARGET"
 
-      - name: Setup Blood 0.0.26
+      - name: Setup Blood 0.0.28
         uses: ./.github/actions/setup-blood
         with:
-          version: '0.0.26'
+          version: '0.0.28'
           cache-mode: release
 
       - name: Fetch locked Blood packages
@@ -265,7 +265,7 @@ jobs:
             env -u BLOOD_OFFLINE blood pkg fetch
           fi
 
-      - name: Run Blood 0.0.26 verification gate
+      - name: Run Blood 0.0.28 verification gate
         working-directory: src
         run: |
           set -euo pipefail
@@ -450,7 +450,7 @@ jobs:
           if [[ "$MODE" == "promote" ]]; then
             promo_line="Promoted verified binaries from \`${PROMOTE_FROM}\`."
           else
-            promo_line="Built and verified from source with Blood \`0.0.26\` (\`BLOOD_CPU=generic\`)."
+            promo_line="Built and verified from source with Blood \`0.0.28\` (\`BLOOD_CPU=generic\`)."
           fi
 
           gh release create "$RELEASE_TAG" \

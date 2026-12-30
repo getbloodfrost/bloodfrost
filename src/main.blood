@@ -205,7 +205,7 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
 // The fixture accepts one HTTP/1.1 request with canonical Content-Length.
 // The parsed configuration supplies listener, upstream, and public model aliases.
 priv fn serve(cfg: GatewayConfig)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
@@ -238,7 +238,7 @@ priv fn serve(cfg: GatewayConfig)
 priv const DRAIN_MS: u64 = 8000
 
 priv fn serve_stateful(cfg: GatewayConfig)
-    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
@@ -324,7 +324,7 @@ priv fn accept_loop(
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let client = std.sys.Net.accept(listener) catch {
@@ -344,7 +344,7 @@ priv fn accept_loop_stateful(
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, PluginHost } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } {
     defer std.sync.Shared.with_mutex(store, { mut hot => hot.workers -= 1 })
     provide { std.sys.Poll.Live } {
         let poller = std.sys.Poll.open() ?? return
@@ -469,7 +469,7 @@ priv fn forward_admitted(
     client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
     endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, pricing: ModelPricing,
-) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
+) -> ForwardOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
     let timer = std.time.Timer.start()
     let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
     if missing_usage_fallback(endpoint, request.body, result) is .Some(usage) {
@@ -593,7 +593,7 @@ priv fn handle_v1_with_plugins(
     admission: AdmissionRequest,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, PluginHost } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
     let targets = configured_targets(cfg, req.model)
     if targets.is_empty() {
         reply(client, "404 Not Found")?
@@ -719,7 +719,7 @@ priv fn handle_client_stateful(
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, PluginHost } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
     metrics_inc_active(metrics)
     defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
@@ -901,7 +901,7 @@ priv fn handle_client(
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
     metrics_inc_active(metrics)
     defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
@@ -1048,7 +1048,7 @@ priv fn reply(client: std.os.Fd, status: str)
 }
 
 pub fn run_with_plugins(cfg: GatewayConfig) -> u8
-    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, PluginHost } {
+    needs { std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } {
     try {
         if cfg.state_dir.is_empty() {
             serve(cfg)?
@@ -1065,7 +1065,7 @@ pub fn run_with_plugins(cfg: GatewayConfig) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "import-bifrost" {
             return run_import_bifrost_cli(args)
@@ -1123,7 +1123,7 @@ layer RejectForwardPlugin: PluginHost {
 }
 
 test "plugin rejections after admission release reserved budget" {
-    provide { std.sys.Host, RejectForwardPlugin } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, RejectForwardPlugin } {
         std.test.with_temp_dir("plugin_reservation_release", { dir =>
             let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 10)?)
             defer std.sync.Shared.release_mutex(move store)
@@ -1286,7 +1286,7 @@ test "plugin authentication enforces team model allowlists" {
 }
 
 test "plugin team forwarding records logs without key usage" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
         std.test.with_temp_dir("plugin_team_log", { dir =>
             let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 10)?)
             defer std.sync.Shared.release_mutex(move store)
@@ -1339,7 +1339,7 @@ layer RecordAudits(events: view std.sync.Shared<std.sync.Mutex<Vec<AuditContext>
 }
 
 test "management mutations reach on_audit exactly once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
         std.test.with_temp_dir("plugin_audit_events", { dir =>
             let (hot, records) = prepare_journal(dir, 10)?
             let store = std.sync.Shared.new_mutex(hot)

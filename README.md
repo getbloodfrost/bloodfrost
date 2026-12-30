@@ -2,13 +2,13 @@
   <img src="website/assets/bloodfrost-logo-dark.svg#gh-dark-mode-only" alt="Bloodfrost" height="56">
   <img src="website/assets/bloodfrost-logo-light.svg#gh-light-mode-only" alt="Bloodfrost" height="56">
   <br><br>
-  <strong>Clean-room, zero-dependency, single-binary LLM gateway written in Blood 0.0.26.</strong>
+  <strong>Clean-room, zero-dependency, single-binary LLM gateway written in Blood 0.0.28.</strong>
   <br>
   OpenAI &amp; Anthropic Translation · 6 Providers · Streaming SSE · MCP Gateway · Virtual Keys &amp; Budgets · Embedded Admin Console
   <br><br>
   <a href="https://github.com/getbloodfrost/bloodfrost/actions/workflows/ci.yml"><img src="https://github.com/getbloodfrost/bloodfrost/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-cf3036" alt="Apache-2.0 License"></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.26-93c5fd?labelColor=10141e" alt="Blood 0.0.26">
+  <img src="https://img.shields.io/badge/Blood-0.0.28-93c5fd?labelColor=10141e" alt="Blood 0.0.28">
   <br><br>
   <a href="https://www.bloodfrost.ai/">Website</a> ·
   <a href="https://www.bloodfrost.ai/docs/">Docs</a> ·
@@ -19,7 +19,7 @@
 
 <br>
 
-> **Pre-alpha security notice:** Bloodfrost is built on Blood 0.0.26, a pre-alpha toolchain whose standard-library cryptography (`std.crypto`) is unaudited. Terminate TLS in a hardened reverse proxy and bind management endpoints to loopback or a private mesh — see [SECURITY.md](SECURITY.md).
+> **Pre-alpha security notice:** Bloodfrost is built on Blood 0.0.28, a pre-alpha toolchain whose standard-library cryptography (`std.crypto`) is unaudited. Terminate TLS in a hardened reverse proxy and bind management endpoints to loopback or a private mesh — see [SECURITY.md](SECURITY.md).
 
 ## Features
 
@@ -76,7 +76,7 @@ docker run --rm -p 127.0.0.1:8081:8081 \
 </details>
 
 <details>
-<summary>Build from source (requires Blood 0.0.26)</summary>
+<summary>Build from source (requires Blood 0.0.28)</summary>
 
 ```sh
 git clone https://github.com/getbloodfrost/bloodfrost.git

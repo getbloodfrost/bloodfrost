@@ -655,7 +655,7 @@ priv fn consume_and_send(client: std.os.Fd, bytes: [u8], mut response: Response,
 
 // A fallback attempt retains bytes only until the status line is known.
 priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, window: ReadWindow) -> (UpstreamConn, AttemptResult, std.bytes.Bytes)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let incoming = std.bytes.Bytes.new()
     let events = Vec.new<std.sys.PollEvent>()
     loop {
@@ -689,7 +689,7 @@ priv fn stream_response_passthrough(
     client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller,
     initial: std.bytes.Bytes, mut capture: UsageCapture, move window: ReadWindow,
 ) -> (UpstreamConn, AttemptResult)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     reset_usage_capture(mut capture)
     defer finish_usage_capture(mut capture)
     let incoming = std.bytes.Bytes.new()
@@ -746,7 +746,7 @@ priv fn fail_translated_response(client: std.os.Fd, move conn: UpstreamConn, mut
 }
 
 priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, initial: std.bytes.Bytes, mode: TranslateMode, public_model: str, client_wants_stream: bool, mut capture: UsageCapture) -> (UpstreamConn, AttemptResult)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     reset_usage_capture(mut capture)
     let incoming = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
@@ -947,7 +947,7 @@ priv fn forward_target(
     body: str, public_model: str, client_path: str, has_fallback: bool,
     mut capture: UsageCapture, mut candidate: CacheCandidate,
 ) -> AttemptResult
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let .Some(ep) = resolve_target_endpoint(target) else { return .Retry }
     let (mode, effective_client_path) = select_translate_mode(client_path, target.provider)
     let .Some(prepared) = prepare_outbound_body(mode, body, public_model, target.model) else {
@@ -1030,7 +1030,7 @@ priv fn forward_target(
 }
 
 priv fn forward(client: std.os.Fd, targets: Vec<ResolvedTarget>, body: str, public_model: str, path: str, mut candidate: CacheCandidate) -> ForwardOutcome
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let capture = new_usage_capture()
     let failovers = 0u64
     provide { std.sys.Poll.Live } {
@@ -1262,7 +1262,7 @@ priv struct StallCase {
 // Run one passthrough attempt against an upstream that sends `prefix`, then
 // `late` after a pause, and then goes silent with the connection still open.
 priv fn stall_probe(case: StallCase) -> (AttemptResult, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let addr = std.sys.SocketAddr.parse("127.0.0.1:${std.sys.Net.local_port(listener)?}")?
@@ -1316,7 +1316,7 @@ priv fn stall_probe(case: StallCase) -> (AttemptResult, u64)
 }
 
 test "stalled upstreams end at their deadline and slow first bodies survive" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
         // Silent before any byte: the gateway can still answer or fail over.
         let (silent, waited) = stall_probe(StallCase { prefix: "" })?
         assert silent is .Retry

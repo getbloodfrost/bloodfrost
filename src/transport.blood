@@ -374,7 +374,7 @@ priv fn upstream_has_buffered(conn: UpstreamConn) -> bool {
 }
 
 priv fn upstream_close(move conn: UpstreamConn)
-    needs { std.sys.Net } {
+    needs { std.sys.Net, tls.Tls } {
     match conn {
         .Plain { fd } => std.sys.Net.close_quiet(move fd),
         .Tls { stream } => stream.close(),
@@ -382,7 +382,7 @@ priv fn upstream_close(move conn: UpstreamConn)
 }
 
 priv fn complete_tls_handshake(move fd: std.os.Fd, host: str, move roots: tls.TrustStore, timeout_ms: u64) -> Option<tls.io.Stream>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let sni = tls.ServerName.parse(host) catch {
         tls.BadServerName { .. } => {
             std.sys.Net.close_quiet(move fd)
@@ -406,7 +406,14 @@ priv fn complete_tls_handshake(move fd: std.os.Fd, host: str, move roots: tls.Tr
     }
     let now_ts = std.time.Timestamp { ns: std.time.wall_ns() }
     let start_ms = now_ms()
-    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, start_ms, timeout_ms)
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, start_ms, timeout_ms) catch {
+        tls.Error.Cert { .. }
+        | tls.Error.Alert { .. }
+        | tls.Error.Protocol { .. }
+        | tls.Error.Truncated { .. }
+        | tls.Error.Io { .. }
+        | tls.Error.Disabled => return .None
+    }
     let poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => {
             hs.close()
@@ -465,12 +472,12 @@ priv fn connect_tcp(addrs: Vec<std.sys.SocketAddr>, timer: std.time.Timer, timeo
 }
 
 priv fn connect_upstream(ep: ParsedEndpoint) -> Option<UpstreamConn>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     dial_endpoint(ep, UPSTREAM_CONNECT_TIMEOUT_MS)
 }
 
 priv fn dial_endpoint(ep: ParsedEndpoint, timeout: u64) -> Option<UpstreamConn>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let timer = std.time.Timer.start()
     let addrs = resolve_socket_addrs(ep.host, ep.port)
     if addrs.is_empty() { return .None }
@@ -483,7 +490,8 @@ priv fn dial_endpoint(ep: ParsedEndpoint, timeout: u64) -> Option<UpstreamConn>
         | tls.Error.Alert { .. }
         | tls.Error.Protocol { .. }
         | tls.Error.Truncated { .. }
-        | tls.Error.Io { .. } => {
+        | tls.Error.Io { .. }
+        | tls.Error.Disabled => {
             std.sys.Net.close_quiet(move fd)
             return .None
         }
@@ -520,7 +528,7 @@ priv fn wait_tls_writable(stream: tls.io.Stream, timer: std.time.Timer, timeout_
 }
 
 priv fn tls_write_all(move stream: tls.io.Stream, data: [u8], timer: std.time.Timer, timeout_ms: u64) -> (tls.io.Stream, bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let offset = 0u64
     while offset < data.len() {
         if deadline_slice(timer, timeout_ms) is .None { return (stream, false) }
@@ -550,7 +558,7 @@ priv fn tls_write_all(move stream: tls.io.Stream, data: [u8], timer: std.time.Ti
 }
 
 priv fn upstream_send_request(move conn: UpstreamConn, head: str, body: str) -> (UpstreamConn, bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let timer = std.time.Timer.start()
     match conn {
         .Plain { fd } => {
@@ -568,7 +576,7 @@ priv fn upstream_send_request(move conn: UpstreamConn, head: str, body: str) -> 
 }
 
 priv fn upstream_recv(move conn: UpstreamConn, mut buf: std.bytes.Bytes) -> (UpstreamConn, RecvStatus)
-    needs { std.sys.Net } {
+    needs { std.sys.Net, tls.Tls } {
     match conn {
         .Plain { fd } => {
             let count = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {

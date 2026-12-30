@@ -140,7 +140,7 @@ jobs:
           if is_bug or not is_feature:
               version_text = sections.get("blood version", "" if sections else body)
               if not has_blood_version(version_text):
-                  info_reasons.append("missing a Blood version (e.g. `0.0.26` from `TERM=dumb blood --version`)")
+                  info_reasons.append("missing a Blood version (e.g. `0.0.28` from `TERM=dumb blood --version`)")
 
               revision_text = sections.get("bloodfrost revision", "" if sections else body)
               if not has_bloodfrost_revision(revision_text):

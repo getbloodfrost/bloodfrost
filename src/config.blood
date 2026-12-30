@@ -404,7 +404,7 @@ priv fn run_healthcheck_cli(addr: str) -> u8
 }
 
 pub fn run_cli_action(action: CliAction) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     match action {
         .Help => write_cli_text(help_text()),
         .Version => write_cli_text(version_text()),
