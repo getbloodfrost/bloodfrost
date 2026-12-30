@@ -4,7 +4,7 @@ priv const DEFAULT_LOG_RETENTION_DAYS: u64 = 365
 priv const DEFAULT_ROLLUP_RETENTION_DAYS: u64 = 365
 priv const DEFAULT_SQL_POOL_MAX_SIZE: u64 = 16
 priv const DEFAULT_SQLITE_READERS: u64 = 4
-priv const SQL_RAW_ANALYTICS_CAP: u64 = 25000
+priv const SQL_ANALYTICS_PAGE_SIZE: u64 = 25000
 priv const SQL_BARE_LOG_LIMIT: u64 = 5000
 priv const MAX_INGEST_COUNTER: u64 = 1_000_000_000_000
 priv const MAX_PENDING_SQL_LOGS: u64 = 50000
@@ -49,6 +49,9 @@ priv struct SqlLogQuerySpec {
     query: LogQuery,
     user_filter_keys: Option<Vec<u64>> = .None,
     bare: bool = false,
+    window_before_id: u64 = 0,
+    rollup_from: u64 = 0,
+    rollup_until: u64 = 0,
 }
 
 priv struct SqlLogPage {
@@ -1051,6 +1054,18 @@ priv fn sql_query_logs_window(spec: SqlLogQuerySpec, since: u64, until: u64, cap
     let until_i = u64_to_sql_i64(until)
     let fetch = u64_to_sql_i64(sat_add_u64(cap, 1))
     let parts = sql_filter_clauses(spec)
+    if spec.window_before_id > 0 {
+        let before = u64_to_sql_i64(spec.window_before_id)
+        parts.push(sql"id < $before")
+    }
+    // A SQL flush commits the hourly rollups and their high-water ID together.
+    // Only skip hours for which this query has an aggregate. Never skip
+    // partially covered hours at the edges of an explicit time filter.
+    if spec.rollup_until > spec.rollup_from {
+        let lower = u64_to_sql_i64(spec.rollup_from)
+        let upper = u64_to_sql_i64(spec.rollup_until)
+        parts.push(sql"(timestamp < $lower OR timestamp >= $upper)")
+    }
     parts.push(sql"timestamp >= $since_i")
     parts.push(sql"timestamp <= $until_i")
     let where_q = sql.where_all(parts.view_of())
