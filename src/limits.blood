@@ -1,0 +1,420 @@
+namespace mini_proxy
+
+@derive(std.Json, std.Eq, Copy)
+pub enum CalendarPeriod {
+    @std.Json(rename: "day")
+    Day,
+    @std.Json(rename: "week")
+    Week,
+    @std.Json(rename: "month")
+    Month,
+    @std.Json(rename: "quarter")
+    Quarter,
+    @std.Json(rename: "year")
+    Year,
+}
+
+// Prices and spend are integer millionths of a dollar, as in RequestLog.
+@derive(std.Json, Copy)
+pub struct UsageLimit {
+    pub window_seconds: u64 = 0,
+    @std.Json(omit_empty)
+    pub calendar: Option<CalendarPeriod> = .None,
+    pub max_requests: u64 = 0,
+    pub max_tokens: u64 = 0,
+    pub max_cost_microusd: u64 = 0,
+}
+
+// Stored per key so the existing key-delta publisher can reconcile a local
+// snapshot against the durable state without overwriting concurrent usage.
+// A scope is a global ID allocated to a key, team, or parent team.
+@derive(std.Json, Copy)
+pub struct LimitBucket {
+    pub scope: u64,
+    pub window_seconds: u64 = 0,
+    @std.Json(omit_empty)
+    pub calendar: Option<CalendarPeriod> = .None,
+    pub bucket_start: u64,
+    pub expires_at: u64,
+    pub requests: u64 = 0,
+    pub tokens: u64 = 0,
+    pub cost_microusd: u64 = 0,
+}
+
+@derive(Copy)
+priv struct ScopedLimit {
+    scope: u64,
+    rule: UsageLimit,
+    key_at: Option<u64> = .None,
+}
+
+priv fn fixed_window_seconds(duration: str) -> u64 {
+    if duration.len() < 2 { return 0 }
+    let factor = if duration.ends_with("s") { 1u64 } else if duration.ends_with("m") { 60u64 }
+        else if duration.ends_with("h") { 3600u64 } else if duration.ends_with("d") { 86400u64 }
+        else if duration.ends_with("w") { 604800u64 } else { return 0 }
+    let count = std.num.parse_u64(duration[0..duration.len() - 1]) ?? 0
+    if count > 31536000 / factor { return 0 }
+    count * factor
+}
+
+priv fn valid_limits(limits: Vec<UsageLimit>) -> bool {
+    if limits.len() > 8 { return false }
+    for i in 0..limits.len() {
+        let rule = limits[i]
+        if (rule.window_seconds == 0) != rule.calendar.is_some() || rule.window_seconds > 31536000 { return false }
+        if rule.max_requests == 0 && rule.max_tokens == 0 && rule.max_cost_microusd == 0 { return false }
+        for j in 0..i {
+            if limits[j].window_seconds == rule.window_seconds && limits[j].calendar == rule.calendar { return false }
+        }
+    }
+    true
+}
+
+priv fn invalid_limits() -> str {
+    json_error("400 Bad Request", "invalid_limits", "Supply up to 8 distinct rolling (1 to 31536000 seconds) or UTC calendar windows with a positive request, token or micro-USD limit.")
+}
+
+priv fn valid_parent_team(state: GatewayState, team_id: u64, parent_id: u64) -> bool {
+    if parent_id == 0 { return true }
+    if team_id == parent_id { return false }
+    let .Some(at) = team_index(state, parent_id) else { return false }
+    if state.teams[at].parent_team_id != 0 { return false }
+    if team_id > 0 {
+        for team in state.teams {
+            if team.parent_team_id == team_id { return false }
+        }
+    }
+    true
+}
+
+priv fn invalid_parent_team() -> str {
+    json_error("400 Bad Request", "invalid_parent_team", "Choose an existing root team. Only one parent level is supported.")
+}
+
+priv fn applicable_limits(state: GatewayState, at: u64, team_at: u64) -> Vec<ScopedLimit> {
+    let rules: Vec<ScopedLimit> = []
+    for rule in state.keys[at].limits {
+        rules.push(ScopedLimit { scope: state.keys[at].id, rule: rule, key_at: .Some(at) })
+    }
+    for rule in state.teams[team_at].limits {
+        rules.push(ScopedLimit { scope: state.teams[team_at].id, rule: rule })
+    }
+    let parent = state.teams[team_at].parent_team_id
+    if parent > 0 && team_index(state, parent) is .Some(index) {
+        for rule in state.teams[index].limits {
+            rules.push(ScopedLimit { scope: parent, rule: rule })
+        }
+    }
+    rules
+}
+
+priv fn same_bucket(entry: LimitBucket, other: LimitBucket) -> bool {
+    entry.scope == other.scope && entry.calendar == other.calendar && entry.window_seconds == other.window_seconds && entry.bucket_start == other.bucket_start
+}
+
+priv fn bucket_index(records: Vec<LimitBucket>, other: LimitBucket) -> Option<u64> {
+    for i in 0..records.len() {
+        if same_bucket(records[i], other) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_limit_bucket(mut records: Vec<LimitBucket>, delta: LimitBucket) {
+    if delta.requests == 0 && delta.tokens == 0 && delta.cost_microusd == 0 { return }
+    if bucket_index(records, delta) is .Some(at) {
+        records[at].requests = sat_add_u64(records[at].requests, delta.requests)
+        records[at].tokens = sat_add_u64(records[at].tokens, delta.tokens)
+        records[at].cost_microusd = sat_add_u64(records[at].cost_microusd, delta.cost_microusd)
+        if delta.expires_at > records[at].expires_at { records[at].expires_at = delta.expires_at }
+    } else {
+        records.push(delta)
+    }
+}
+
+priv fn merge_limit_usage(mut key: VirtualKey, local: VirtualKey, base: VirtualKey) {
+    if local.limit_usage.is_empty() { return }
+    key.limit_usage.retain({ entry => entry.expires_at > local.last_used_at })
+    for i in 0..local.limit_usage.len() {
+        let current = local.limit_usage[i]
+        let delta = current
+        // Most entries retain their base position between flushes.
+        let previous = if i < base.limit_usage.len() && same_bucket(base.limit_usage[i], current) {
+            Option.Some(i)
+        } else {
+            bucket_index(base.limit_usage, current)
+        }
+        if previous is .Some(at) {
+            let prev = base.limit_usage[at]
+            delta.requests = counter_delta(current.requests, prev.requests)
+            delta.tokens = counter_delta(current.tokens, prev.tokens)
+            delta.cost_microusd = counter_delta(current.cost_microusd, prev.cost_microusd)
+        }
+        add_limit_bucket(mut key.limit_usage, delta)
+    }
+}
+
+// Unix day zero was Thursday. Weeks start on Monday. Month boundaries use
+// civil arithmetic so February and leap years require no approximations.
+priv fn utc_period_bounds(period: CalendarPeriod, now: u64) -> (u64, u64) {
+    let days = now / 86400
+    if period == .Day { return (days * 86400, sat_add_u64(days * 86400, 86400)) }
+    if period == .Week {
+        let elapsed = (days + 3) % 7
+        return (counter_delta(days, elapsed) * 86400, sat_add_u64(days * 86400, (7 - elapsed) * 86400))
+    }
+    let day = days.to_i64()
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY - 366 { return (now, std.u64.MAX) }
+    let date = std.time.civil_from_days(day)
+    let months = if period == .Year { 12i64 } else if period == .Quarter { 3i64 } else { 1i64 }
+    let first = std.time.add_days(date, 1 - date.day.to_i64())
+    let start = std.time.add_months(first, -((date.month.to_i64() - 1) % months))
+    let end = std.time.add_months(start, months)
+    (std.time.days_from_civil(start).to_u64() * 86400, std.time.days_from_civil(end).to_u64() * 86400)
+}
+
+// At most 121 active buckets per rolling window. Charge to the last second used
+// in the bucket, never releasing spend before the full duration elapsed.
+priv fn record_limit_usage(mut key: VirtualKey, rules: Vec<ScopedLimit>, now: u64, requests: u64, tokens: u64, cost: u64) {
+    if rules.is_empty() { return }
+    key.limit_usage.retain({ entry => entry.expires_at > now })
+    for scoped in rules {
+        let duration = scoped.rule.window_seconds
+        let (start, expiry) = if scoped.rule.calendar is .Some(period) {
+            utc_period_bounds(period, now)
+        } else {
+            let width = (duration + 119) / 120
+            if width == 0 { continue }
+            (now - (now % width), sat_add_u64(now, duration))
+        }
+        add_limit_bucket(mut key.limit_usage, LimitBucket {
+            scope: scoped.scope, window_seconds: duration, calendar: scoped.rule.calendar, bucket_start: start,
+            expires_at: expiry, requests: requests, tokens: tokens, cost_microusd: cost,
+        })
+    }
+}
+
+priv fn record_limit_completion(mut state: GatewayState, at: u64, now: u64, tokens: u64, cost: u64) {
+    if tokens == 0 && cost == 0 { return }
+    let .Some(team_at) = team_index(state, state.keys[at].team_id) else { return }
+    let rules = applicable_limits(state, at, team_at)
+    record_limit_usage(mut state.keys[at], rules, now, 0, tokens, cost)
+}
+
+priv fn scope_includes_key(state: GatewayState, scope: u64, key: VirtualKey) -> bool {
+    if scope == key.id || scope == key.team_id { return true }
+    let .Some(i) = team_index(state, key.team_id) else { return false }
+    state.teams[i].parent_team_id == scope
+}
+
+@derive(Copy)
+priv struct WindowSpend {
+    next_expiry_at: u64 = 0,
+    requests: u64 = 0,
+    tokens: u64 = 0,
+    cost: u64 = 0,
+    held_tokens: u64 = 0,
+    held_cost: u64 = 0,
+}
+
+priv fn add_window_usage(mut spend: WindowSpend, records: Vec<LimitBucket>, scoped: ScopedLimit, now: u64) {
+    for entry in records {
+        if entry.scope != scoped.scope || entry.calendar != scoped.rule.calendar || entry.window_seconds != scoped.rule.window_seconds || entry.expires_at <= now {
+            continue
+        }
+        spend.requests = sat_add_u64(spend.requests, entry.requests)
+        spend.tokens = sat_add_u64(spend.tokens, entry.tokens)
+        spend.cost = sat_add_u64(spend.cost, entry.cost_microusd)
+        if spend.next_expiry_at == 0 || spend.next_expiry_at > entry.expires_at {
+            spend.next_expiry_at = entry.expires_at
+        }
+    }
+}
+
+priv fn window_spend(state: GatewayState, scoped: ScopedLimit, now: u64, reservations: Vec<TokenReservation>) -> WindowSpend {
+    let spend = WindowSpend {}
+    if scoped.key_at is .Some(at) {
+        add_window_usage(mut spend, state.keys[at].limit_usage, scoped, now)
+    } else {
+        for key in state.keys {
+            add_window_usage(mut spend, key.limit_usage, scoped, now)
+        }
+    }
+    for held in reservations {
+        if scoped.key_at.is_some() && held.key_id != scoped.scope { continue }
+        if key_index(state, held.key_id) is .Some(i) && scope_includes_key(state, scoped.scope, state.keys[i]) {
+            spend.held_tokens = sat_add_u64(spend.held_tokens, held.amount)
+            spend.held_cost = sat_add_u64(spend.held_cost, held.cost)
+        }
+    }
+    spend
+}
+
+priv fn window_full(cap: u64, used: u64, held: u64, required: u64) -> bool {
+    if cap == 0 { return false }
+    let committed = sat_add_u64(used, held)
+    committed >= cap || required > cap - committed
+}
+
+priv fn check_window_limits(state: GatewayState, at: u64, rules: Vec<ScopedLimit>, now: u64,
+    request: AdmissionRequest, mut access: Admission) -> Option<Admission> {
+    for scoped in rules {
+        let rule = scoped.rule
+        let spend = window_spend(state, scoped, now, request.in_flight)
+        if rule.max_requests > 0 && spend.requests >= rule.max_requests {
+            return .Some(reject_known(state, request, at, 429, "window_request_exceeded"))
+        }
+        if rule.max_tokens > 0 {
+            if window_full(rule.max_tokens, spend.tokens, spend.held_tokens, request.required_tokens) {
+                let denied = reject_known(state, request, at, 429, "window_token_exceeded")
+                denied.contended = spend.held_tokens > 0 && !window_full(rule.max_tokens, spend.tokens, 0, request.required_tokens)
+                return .Some(denied)
+            }
+            access.reserved = request.tokens
+        }
+        if rule.max_cost_microusd > 0 && media_endpoint(request.endpoint) {
+            return .Some(reject_known(state, request, at, 403, "unsupported_unit_pricing"))
+        }
+        if rule.max_cost_microusd > 0 && request.endpoint != "/mcp" && !count_only_endpoint(request.endpoint) {
+            let pricing = request.pricing
+            if pricing.input_cost_per_1m_usd == 0.0 && pricing.output_cost_per_1m_usd == 0.0 {
+                return .Some(reject_known(state, request, at, 403, "model_price_required"))
+            }
+            let output = counter_delta(request.tokens, request.prompt_tokens)
+            let reserve = compute_cost_microusd(request.prompt_tokens, output, pricing, false)
+            let mandatory_output = if request.output_limit <= request.required_tokens { request.output_limit } else { request.required_tokens }
+            let floor = compute_cost_microusd(request.required_tokens - mandatory_output, mandatory_output, pricing, false)
+            if window_full(rule.max_cost_microusd, spend.cost, spend.held_cost, floor) {
+                let denied = reject_known(state, request, at, 429, "window_cost_exceeded")
+                denied.contended = spend.held_cost > 0 && !window_full(rule.max_cost_microusd, spend.cost, 0, floor)
+                return .Some(denied)
+            }
+            access.reserved_cost = reserve
+        }
+    }
+    .None
+}
+
+@derive(std.Json, Copy)
+priv struct WindowSummary {
+    window_seconds: u64,
+    @std.Json(omit_empty)
+    calendar: Option<CalendarPeriod>,
+    requests: u64,
+    total_tokens: u64,
+    cost_microusd: u64,
+    next_expiry_at: u64,
+}
+
+priv fn window_summary(rule: UsageLimit, spend: WindowSpend) -> WindowSummary {
+    WindowSummary {
+        window_seconds: rule.window_seconds, calendar: rule.calendar, requests: spend.requests, total_tokens: spend.tokens,
+        cost_microusd: spend.cost, next_expiry_at: spend.next_expiry_at,
+    }
+}
+
+priv fn key_limits_json(key: VirtualKey, now: u64) -> str {
+    let rows: Vec<WindowSummary> = []
+    for rule in key.limits {
+        let spent = WindowSpend {}
+        add_window_usage(mut spent, key.limit_usage, ScopedLimit { scope: key.id, rule: rule }, now)
+        rows.push(window_summary(rule, spent))
+    }
+    std.json.encode(rows)
+}
+
+priv fn team_limits_json(state: GatewayState, team: Team) -> str needs { std.sys.Clock } {
+    let rows: Vec<WindowSummary> = []
+    let now = now_epoch_secs()
+    for rule in team.limits {
+        let spent = window_spend(state, ScopedLimit { scope: team.id, rule: rule }, now, [])
+        rows.push(window_summary(rule, spent))
+    }
+    std.json.encode(rows)
+}
+
+test "rolling duration expires per second and long buckets never expire early" {
+    let state = member_policy_state(0, 0, 0)
+    state.keys[0].limits = [
+        UsageLimit { window_seconds: 60, max_requests: 1 },
+        UsageLimit { window_seconds: 3600, max_cost_microusd: 100 },
+    ]
+    let rules = applicable_limits(state, 0, 0)
+    record_limit_usage(mut state.keys[0], rules, 300, 1, 0, 0)
+    record_limit_usage(mut state.keys[0], rules, 301, 0, 20, 100)
+    assert window_spend(state, rules[0], 359, []).requests == 1
+    assert window_spend(state, rules[0], 360, []).requests == 0
+    assert window_spend(state, rules[0], 360, []).tokens == 20
+    assert window_spend(state, rules[0], 361, []).tokens == 0
+    assert window_spend(state, rules[1], 3900, []).cost == 100
+    assert window_spend(state, rules[1], 3901, []).cost == 0
+}
+
+test "limit merge publishes concurrent deltas once and preserves changes to policy" {
+    let state = member_policy_state(0, 0, 0)
+    state.teams[0].limits = [UsageLimit { window_seconds: 60, max_requests: 3 }]
+    let rules = applicable_limits(state, 0, 0)
+    record_limit_usage(mut state.keys[0], rules, 100, 1, 3, 10)
+    let local = state.clone()
+    let base = state.keys.clone()
+    record_limit_usage(mut local.keys[0], rules, 100, 1, 7, 15)
+    record_limit_usage(mut state.keys[0], rules, 101, 1, 5, 20)
+    state.teams[0].limits[0].max_requests = 10
+    merge_usage(mut state, local, base)
+    let charged = window_spend(state, rules[0], 102, [])
+    assert charged.requests == 3 && charged.tokens == 15 && charged.cost == 45
+    assert state.teams[0].limits[0].max_requests == 10
+}
+
+test "parent limits count child reservations and spent usage after key revocation" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 0, 0)
+        state.teams[0].allowed_models = ["chat"]
+        state.teams[0].parent_team_id = 11
+        state.teams.push(Team { id: 11, name: "customer", allowed_models: ["chat"], members: [],
+            limits: [UsageLimit { window_seconds: 3600, max_cost_microusd: 20 }] })
+        state.keys.push(make_virtual_key(2, 11, "other", "other"))
+        let req = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat", tokens: 10, prompt_tokens: 10,
+            pricing: ModelPricing { input_cost_per_1m_usd: 2.0 } }
+        let first = admit_key(mut state, req, 0)
+        assert first.status == 200 && first.reserved_cost == 20
+        req.in_flight = [TokenReservation { key_id: 1, amount: 0, cost: first.reserved_cost }]
+        let denied = admit_key(mut state, req, 1)
+        assert denied.contended && denied.status == 429
+        req.in_flight = []
+        record_limit_completion(mut state, 0, now_epoch_secs(), 10, 20)
+        state.keys[0].revoked = true
+        assert admit_key(mut state, req, 1).status == 429
+        assert state.keys[1].requests == 0
+    }
+}
+
+test "UTC calendars reset at midnight without losing rolling charges or merging concurrent periods" {
+    let state = member_policy_state(0, 0, 0)
+    state.keys[0].limits = [
+        UsageLimit { calendar: .Some(.Day), max_requests: 1 },
+        UsageLimit { calendar: .Some(.Week), max_requests: 1 },
+        UsageLimit { calendar: .Some(.Month), max_requests: 1 },
+        UsageLimit { calendar: .Some(.Quarter), max_requests: 1 },
+        UsageLimit { calendar: .Some(.Year), max_requests: 1 },
+        UsageLimit { window_seconds: 86400, max_requests: 1 },
+    ]
+    let rules = applicable_limits(state, 0, 0)
+    let before_march = 1709251199u64 // 2024-02-29 23:59:59 UTC
+    record_limit_usage(mut state.keys[0], rules, before_march, 1, 0, 0)
+    let resets: Vec<u64> = [1709251200, 1709510400, 1709251200, 1711929600, 1735689600, before_march + 86400]
+    for i in 0..resets.len() {
+        let spent = window_spend(state, rules[i], before_march, [])
+        assert spent.next_expiry_at == resets[i] && spent.requests == 1
+        assert window_spend(state, rules[i], resets[i] - 1, []).requests == 1
+        assert window_spend(state, rules[i], resets[i], []).requests == 0
+    }
+    record_limit_usage(mut state.keys[0], rules, before_march + 1, 0, 8, 1)
+    let daily = window_spend(state, rules[0], before_march + 1, [])
+    assert daily.requests == 0 && daily.tokens == 8
+    let weekly = window_spend(state, rules[1], before_march + 1, [])
+    assert weekly.requests == 1 && weekly.tokens == 8
+    assert window_spend(state, rules[2], before_march + 1, []).next_expiry_at == 1711929600
+    record_limit_usage(mut state.keys[0], rules, 1740700800, 1, 0, 0) // 2025-02-28 UTC
+    assert window_spend(state, rules[2], 1740700800, []).next_expiry_at == 1740787200
+}

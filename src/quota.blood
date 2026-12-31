@@ -1,0 +1,25 @@
+namespace mini_proxy
+
+// The caller only holds an inference credential. Never serialize the key
+// record or disclose sibling traffic, team policy or management metadata.
+priv fn key_quota(state: GatewayState, header: str, holds: Vec<TokenReservation>) -> str needs { std.sys.Clock } {
+    let .Some(at) = authenticated_key_index(state, header) else { return unauthorized() }
+    let key = state.keys[at]
+    let .Some(team_at) = team_index(state, key.team_id) else { return unauthorized() }
+    if !owner_active(state, state.teams[team_at], key.owner_user_id) { return unauthorized() }
+    let now = now_epoch_secs()
+    if key.expires_at > 0 && now >= key.expires_at {
+        return json_error("403 Forbidden", "key_expired", "Virtual key expired.")
+    }
+    let end = sat_add_u64(key.window_start, 60)
+    let current = key.rpm_limit > 0 && end > now
+    let used = if current { key.window_count } else { 0u64 }
+    let resets = if current { end } else { 0u64 }
+    let reserved = reserved_tokens(holds, key.id)
+    let body = "{\"key_id\":${key.id},\"expires_at\":${key.expires_at}"
+    body.push(",\"max_requests\":${key.max_requests},\"requests\":${key.requests}")
+    body.push(",\"max_tokens\":${key.max_tokens},\"total_tokens\":${key.total_tokens},\"reserved_tokens\":$reserved")
+    body.push(",\"cost_microusd\":${key.cost_microusd},\"rpm_limit\":${key.rpm_limit},\"rpm_used\":$used,\"rpm_resets_at\":$resets")
+    body.push(",\"limits\":${std.json.encode(key.limits)},\"limit_usage\":${key_limits_json(key, now)}}")
+    private_json_response("200 OK", body)
+}

@@ -400,21 +400,19 @@ pub fn is_reserved_oss_route(path: str) -> bool {
         || clean == "/admin"
         || clean == "/health"
         || clean == "/metrics"
-        || clean == "/v1/models"
-        || clean == "/openai/v1/models"
-        || clean == "/anthropic/v1/models"
+        || sdk_path(clean) == "/v1/models"
         || clean == "/api/users"
         || clean.starts_with("/api/users/")
         || clean == "/api/teams"
         || clean.starts_with("/api/teams/")
         || clean == "/api/auth/impersonate"
         || clean == "/api/auth/impersonate/stop"
-        || clean == "/v1/chat/completions"
-        || clean == "/v1/embeddings"
-        || clean == "/v1/messages"
+        || inference_path(sdk_path(clean))
         || clean == "/mcp"
         || clean.starts_with("/api/providers/")
         || clean.starts_with("/api/playground/")
+        || clean.starts_with("/api/prompt-repo/")
+        || clean.starts_with("/v1/prompts/")
         || clean.starts_with("/api/governance/")
         || clean == "/api/virtual-keys"
         || clean.starts_with("/api/virtual-keys/")
@@ -1089,6 +1087,8 @@ test "on_audit collects exports and custom_routes protects reserved OSS paths" {
     assert is_reserved_oss_route("/health")
     assert is_reserved_oss_route("/v1/chat/completions")
     assert is_reserved_oss_route("/api/providers")
+    assert is_reserved_oss_route("/api/prompt-repo/prompts")
+    assert is_reserved_oss_route("/api/prompt-repo/prompts/21/versions")
     assert is_reserved_oss_route("/api/system/info")
     assert is_reserved_oss_route("/api/auth/passkey/register/verify")
     assert is_reserved_oss_route("/api/auth/passkeys/1")

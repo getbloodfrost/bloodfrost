@@ -1,6 +1,8 @@
 import type { JSX } from "react";
 import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
-import { Activity, ArrowRight, Check, KeyRound, Lock, TriangleAlert, X } from "lucide-react";
+import { Activity, Check, KeyRound, Lock, TriangleAlert, X } from "lucide-react";
+import { ModelDiscovery } from "@/components/ModelDiscovery";
+import { RouteTargets } from "@/components/RouteTargets";
 import { Badge, Mono } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { SectionHeader } from "@/components/ui/card";
@@ -46,7 +48,7 @@ function CredentialBadge({ upstream }: { upstream: UpstreamInfo }): JSX.Element 
     return (
       <Badge variant="frost" title="The credential resolves to a value. Whether the upstream accepts it is not tested.">
         <KeyRound aria-hidden="true" />
-        Resolved
+        {upstream.credential_count ? `${upstream.credential_count} credential${upstream.credential_count === 1 ? "" : "s"}` : "Resolved"}
       </Badge>
     );
   }
@@ -108,14 +110,17 @@ export function ProvidersPage(): JSX.Element {
         <SectionHeader
           title="Upstreams"
           description={
-            data ? (data.zero_log ? "Zero-log mode is on: prompts and responses are never written to disk." : "Request metadata is logged. Prompts and responses are not.") : undefined
+            data ? (data.zero_log ? "Zero-log mode is on. Inference bodies stay out of logs. Prompts you save in the library persist." : "Request logs contain metadata only. Prompts you save in the library persist.") : undefined
           }
           actions={
             admin && upstreams.length ? (
-              <Button variant="primary" disabled={probe.isPending} onClick={() => test("all")}>
-                <Activity aria-hidden="true" />
-                {probe.isPending && probe.variables === "all" ? "Testing…" : "Test all"}
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <ModelDiscovery upstreams={upstreams} routes={data?.routes ?? []} />
+                <Button variant="primary" disabled={probe.isPending} onClick={() => test("all")}>
+                  <Activity aria-hidden="true" />
+                  {probe.isPending && probe.variables === "all" ? "Testing…" : "Test all"}
+                </Button>
+              </div>
             ) : null
           }
         />
@@ -157,7 +162,7 @@ export function ProvidersPage(): JSX.Element {
       <section>
         <SectionHeader
           title="Model routes"
-          description="Clients can use the model name or any listed alias. Targets are tried in order."
+          description="Clients can use the model name or any listed alias. Weights affect the first attempt. The remaining targets keep their configured order."
           actions={
             <SearchInput aria-label="Search model routes" placeholder="Search models, aliases or targets" value={q ?? ""} onChange={(event) => setQuery(event.target.value)} className="w-full sm:w-60" />
           }
@@ -195,23 +200,9 @@ export function ProvidersPage(): JSX.Element {
             },
             {
               id: "targets",
-              header: "Fallback order",
+              header: "Targets and rules",
               className: "whitespace-normal py-1.5",
-              cell: (r) => (
-                <ol className="flex flex-wrap items-center gap-1.5">
-                  {r.targets.map((target, i) => (
-                    <li key={`${target.upstream}/${target.model}/${i}`} className="flex min-w-0 items-center gap-1.5">
-                      {i ? <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" /> : null}
-                      <span className="inline-flex min-w-0 items-center gap-1.5 rounded border border-border bg-canvas px-1.5 py-0.5 text-meta">
-                        <span className="tabular-nums text-frost">{i + 1}.</span>
-                        <span className="truncate">{target.upstream}</span>
-                        <span className="text-muted">/</span>
-                        <Mono className="truncate">{target.model}</Mono>
-                      </span>
-                    </li>
-                  ))}
-                </ol>
-              ),
+              cell: (r) => <RouteTargets route={r} />,
             },
             {
               id: "traffic",

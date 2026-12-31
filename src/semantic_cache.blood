@@ -1,0 +1,225 @@
+namespace mini_proxy
+
+// An empty configuration keeps prompts local to the generation upstream.
+@derive(std.Json)
+pub struct SemanticCacheConfig {
+    pub upstream: str = "",
+    pub model: str = "",
+    pub threshold: f64 = 0.97,
+}
+
+priv fn valid_semantic_cache(file: FileGatewayConfig) -> bool {
+    let conf = file.semantic_cache
+    if !(conf.threshold > 0.0 && conf.threshold <= 1.0) { return false }
+    if conf.upstream.is_empty() && conf.model.is_empty() { return true }
+    if conf.model.trim().is_empty() || file.cache_max_entries == 0 || file.cache_max_entries > 4096 || file.cache_ttl_secs == 0 {
+        return false
+    }
+    for upstream in file.upstreams {
+        if upstream.name == conf.upstream {
+            let kind = normalize_provider_kind(upstream.provider)
+            return kind == "openai_compat" || kind == "openai"
+        }
+    }
+    false
+}
+
+priv const SEMANTIC_DEADLINE_MS: u64 = 2000
+priv const SEMANTIC_MAX_BYTES: u64 = 262144
+priv const SEMANTIC_MAX_DIMENSIONS: u64 = 4096
+
+priv struct SemanticTarget {
+    upstream: UpstreamDef,
+    model: str,
+    threshold: f64,
+}
+
+priv fn semantic_target(file: FileGatewayConfig) -> Option<SemanticTarget> {
+    let conf = file.semantic_cache
+    if conf.upstream.is_empty() { return .None }
+    for upstream in file.upstreams {
+        if upstream.name == conf.upstream {
+            // Never send text without credentials when an operator requests a secret.
+            if !upstream.api_key_env.is_empty() && upstream.api_key.is_empty() { return .None }
+            return .Some(SemanticTarget {
+                upstream: upstream.clone(), model: conf.model.clone(), threshold: conf.threshold,
+            })
+        }
+    }
+    .None
+}
+
+// Semantic lookup only follows a successful exact-key derivation, which already
+// rejected duplicate fields. Replace exactly one user turn, preserving every
+// other option, canonical model, resolved route, team and key in the hash.
+priv fn semantic_prompt(request: CacheForwardRequest) -> Option<(str, str)> {
+    if request.path != "/v1/chat/completions" || request.body.len() > 32768 { return .None }
+    let directive = header_cache_directive(request.header_block) ?? ""
+    if std.text.eq_ignore_ascii_case(directive, "exact") { return .None }
+    let doc = std.json.Doc.parse(request.body) ?? return .None
+    let root = doc.root()
+    if root.get("n") is .Some(n) && n.as_u64() != .Some(1) { return .None }
+    if root.get("stream") is .Some(stream) && stream.as_bool() != .Some(false) { return .None }
+    for name in ["tools", "functions", "tool_choice", "function_call", "audio", "modalities", "prediction"] {
+        if root.get(name).is_some() { return .None }
+    }
+    let .Some(messages) = root.get("messages") else { return .None }
+    if !messages.is_array() || messages.len() != 1 { return .None }
+    let .Some(message) = messages.at(0) else { return .None }
+    if !message.is_object() || message.len() != 2 { return .None }
+    let .Some(role) = message.get("role") else { return .None }
+    if role.as_str() != .Some("user") { return .None }
+    let .Some(content) = message.get("content") else { return .None }
+    let .Some(input) = content.as_str() else { return .None }
+    if input.trim().is_empty() || input.len() > 8192 { return .None }
+    let scope = request.clone()
+    let stripped = "{"
+    let fields = root.fields()
+    loop {
+        let .Some(field) = fields.next(root) else { break }
+        if field.key_eq("messages") { continue }
+        if stripped.len() > 1 { stripped.push(",") }
+        stripped.push(std.json.encode(field.key_str()))
+        stripped.push(":")
+        stripped.push(std.text.from_utf8_slice(field.value.raw_bytes()) ?? return .None)
+    }
+    stripped.push("}")
+    scope.body = stripped
+    let .Some(key) = scoped_cache_key(scope) else { return .None }
+    .Some((key, input))
+}
+
+priv fn semantic_vector(body: str) -> Option<Vec<f64>> {
+    let doc = std.json.Doc.parse(body) ?? return .None
+    if doc.root().get("error").is_some() { return .None }
+    let .Some(data) = doc.root().get("data") else { return .None }
+    if !data.is_array() || data.len() != 1 { return .None }
+    let .Some(item) = data.at(0) else { return .None }
+    let .Some(values) = item.get("embedding") else { return .None }
+    if !values.is_array() || values.len() == 0 || values.len() > SEMANTIC_MAX_DIMENSIONS { return .None }
+    let iter = values.elems()
+    let vector: Vec<f64> = []
+    let sum = 0.0
+    loop {
+        let .Some(elem) = iter.next(values) else { break }
+        let .Some(value) = elem.as_f64() else { return .None }
+        if !(value >= -1.0e100 && value <= 1.0e100) { return .None }
+        vector.push(value)
+        sum += value * value
+    }
+    if !(sum > 0.0) { return .None }
+    let norm = std.f64.sqrt(sum)
+    for i in 0..vector.len() { vector[i] = vector[i] / norm }
+    .Some(vector)
+}
+
+priv fn embed_prompt(client: std.os.Fd, target: SemanticTarget, input: str) -> Option<Vec<f64>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
+    let upstream = target.upstream
+    let .Some(ep) = resolve_upstream_endpoint(upstream) else { return .None }
+    let path = build_upstream_request_path(UpstreamPathSpec {
+        provider: upstream.provider.clone(), base_path: ep.base_path.clone(), client_path: "/v1/embeddings",
+        api_version: upstream.api_version.clone(),
+    })
+    let host = endpoint_host_header(ep)
+    let auth = provider_auth_headers(upstream.provider, upstream.api_key, "")
+    let body = "{\"model\":${std.json.encode(target.model)},\"input\":${std.json.encode(input)},\"encoding_format\":\"float\"}"
+    let head = "POST $path HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\n${auth}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let timer = std.time.Timer.start()
+    let .Some(conn) = dial_endpoint(ep, SEMANTIC_DEADLINE_MS) else { return .None }
+    let (active, sent) = upstream_send_request(move conn, head, body)
+    if !sent {
+        upstream_close(move active)
+        return .None
+    }
+    let .Some(reply) = read_buffered_reply(client, move active, timer, BufferedReplyLimits {
+        timeout_ms: SEMANTIC_DEADLINE_MS, body_bytes: SEMANTIC_MAX_BYTES, reject_no_store: true,
+    }) else { return .None }
+    semantic_vector(reply)
+}
+
+priv struct SemanticIndex {
+    scope: str,
+    vector: Vec<f64>,
+}
+
+priv fn semantic_lookup(mut cache: ResponseCache, query: SemanticIndex, threshold: f64, now: u64) -> Option<CacheEntry> {
+    cache_prune_expired(mut cache, now)
+    let best = threshold
+    let match_at = cache.entries.len()
+    for i in 0..cache.entries.len() {
+        let .Some(item) = cache.entries[i].semantic else { continue }
+        if item.scope != query.scope || item.vector.len() != query.vector.len() { continue }
+        let score = 0.0
+        for j in 0..query.vector.len() {
+            score += query.vector[j] * item.vector[j]
+        }
+        if score >= best {
+            best = score
+            match_at = i
+        }
+    }
+    if match_at == cache.entries.len() { return .None }
+    cache.tick += 1
+    cache.entries[match_at].last_access = cache.tick
+    cache.hits += 1
+    if cache.misses > 0 { cache.misses -= 1 }
+    .Some(cache.entries[match_at].clone())
+}
+
+priv fn semantic_answer(body: str) -> bool {
+    let doc = std.json.Doc.parse(body) ?? return false
+    if doc.root().get("error").is_some() { return false }
+    let .Some(choices) = doc.root().get("choices") else { return false }
+    if !choices.is_array() || choices.len() != 1 { return false }
+    let .Some(choice) = choices.at(0) else { return false }
+    let .Some(message) = choice.get("message") else { return false }
+    if message.get("tool_calls").is_some() || message.get("function_call").is_some() { return false }
+    let .Some(role) = message.get("role") else { return false }
+    let .Some(content) = message.get("content") else { return false }
+    role.as_str() == .Some("assistant") && content.is_str()
+}
+
+test "semantic index accepts finite nonzero vectors and normalizes cosine inputs" {
+    let .Some(vector) = semantic_vector(r#"{"data":[{"embedding":[3,4]}]}"#) else {
+        assert false
+        return
+    }
+    assert vector.len() == 2 && vector[0] == 0.6 && vector[1] == 0.8
+    for invalid in [
+        r#"{"data":[{"embedding":[0,0]}]}"#,
+        r#"{"data":[{"embedding":[]}]}"#,
+        r#"{"data":[{"embedding":[1,"bad"]}]}"#,
+        r#"{"data":[{"embedding":[1]},{"embedding":[2]}]}"#,
+        r#"{"data":[{"embedding":[1]}],"error":{}}"#,
+    ] {
+        assert semantic_vector(invalid).is_none()
+    }
+}
+
+test "semantic lookup respects the best cosine, dimension, scope and expiration" {
+    let cache = new_response_cache(CacheConfig {
+        max_entries: 4, ttl_secs: 30, max_entry_bytes: 4096, default_enabled: true,
+    })
+    let index = SemanticIndex { scope: "a", vector: [1.0, 0.0] }
+    let entry = CacheEntry {
+        key: "best", content_type: "application/json", body: "ok", status: 200,
+        expires_at: 0, last_access: 0, semantic: .Some(index.clone()),
+    }
+    assert cache_put(mut cache, entry.clone(), 10)
+    entry.key = "similar"
+    entry.semantic = .Some(SemanticIndex { scope: "a", vector: [0.8, 0.6] })
+    assert cache_put(mut cache, entry, 10)
+    let .Some(hit) = semantic_lookup(mut cache, index, 0.7, 11) else { assert false; return }
+    assert hit.key == "best"
+    assert semantic_lookup(mut cache, SemanticIndex { scope: "b", vector: [1.0, 0.0] }, 0.9, 12).is_none()
+    assert semantic_lookup(mut cache, SemanticIndex { scope: "a", vector: [1.0] }, 0.9, 12).is_none()
+    assert semantic_lookup(mut cache, index, 0.7, 40).is_none()
+}
+
+test "semantic matches require a plain assistant reply" {
+    assert semantic_answer(r#"{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#)
+    assert !semantic_answer(r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
+    assert !semantic_answer(r#"{"choices":[{"message":{"role":"user","content":"hello"}}]}"#)
+    assert !semantic_answer(r#"{"choices":[]}"#)
+}

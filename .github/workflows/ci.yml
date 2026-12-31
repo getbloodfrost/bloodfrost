@@ -50,6 +50,7 @@ jobs:
       - name: Verify web/ console typecheck, bundle, and embedded sync
         run: |
           bun install --cwd web --frozen-lockfile
+          (cd web && bun test)
           bun --cwd web run build
           git diff --exit-code -- src/admin_ui.blood
 
@@ -230,6 +231,12 @@ jobs:
           (cd src && BLOOD_CPU=generic blood build --release -o "${RUNNER_TEMP}/bloodfrost")
           ls -lh "${RUNNER_TEMP}/bloodfrost"
           python3 scripts/integration_test.py --binary "${RUNNER_TEMP}/bloodfrost"
+          python3 scripts/test_analytics_scale.py "${RUNNER_TEMP}/bloodfrost"
+          python3 scripts/test_analytics_window.py "${RUNNER_TEMP}/bloodfrost"
+          python3 scripts/test_oss_endpoints.py "${RUNNER_TEMP}/bloodfrost"
+          for test in limits import_windows routing_rules semantic_cache mcp_catalog ctl prompts quota deployments discovery credential_pools; do
+            python3 "scripts/test_${test}.py" --binary "${RUNNER_TEMP}/bloodfrost"
+          done
 
   blood-asan:
     name: Blood 0.0.28 ASan

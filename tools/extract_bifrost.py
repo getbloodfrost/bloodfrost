@@ -102,6 +102,18 @@ def _as_bool(value: Any, default: bool = True) -> bool:
     return default
 
 
+def _calendar_fields(row: dict[str, Any]) -> dict[str, bool | str]:
+    # Preserve inheritance for absent flags and allow the importer to report
+    # malformed values rather than changing the effective reset schedule.
+    value = row.get("calendar_aligned")
+    if value is None:
+        return {}
+    normalized = str(value).strip().lower()
+    if normalized in ("true", "1", "false", "0"):
+        return {"calendar_aligned": normalized in ("true", "1")}
+    return {"calendar_aligned": "invalid"}
+
+
 def _parse_timestamp(value: Any) -> int:
     if value is None:
         return 0
@@ -170,6 +182,9 @@ def _extract_config_db(
                 pid = str(_first_present(row, "id") or name)
                 provider_by_id[pid] = name
                 entry = providers.setdefault(name, {"keys": []})
+                for field in ("budget_id", "rate_limit_id"):
+                    if row.get(field):
+                        entry[field] = str(row[field])
                 net_cfg = _parse_json_maybe(
                     _first_present(row, "network_config_json", "network_config"),
                     {},
@@ -209,14 +224,23 @@ def _extract_config_db(
         if "governance_customers" in tables:
             for row in _rows(conn, "governance_customers"):
                 gov["customers"].append({
+                    **_calendar_fields(row),
                     "id": str(_first_present(row, "id") or ""),
                     "name": str(_first_present(row, "name") or ""),
+                    "budget_id": str(row.get("budget_id") or ""),
+                    "rate_limit_id": str(row.get("rate_limit_id") or ""),
                 })
 
         if "governance_budgets" in tables:
             for row in _rows(conn, "governance_budgets"):
+                config = _first_present(row, "reset_config", "reset_config_json")
                 gov["budgets"].append({
+                    **_calendar_fields(row),
+                    **({"reset_config": _parse_json_maybe(config, "invalid")} if config else {}),
                     "id": str(_first_present(row, "id") or ""),
+                    **{owner: str(row[owner]) for owner in (
+                        "team_id", "virtual_key_id", "customer_id", "provider_config_id", "model_config_id"
+                    ) if row.get(owner) not in (None, "")},
                     "max_limit": _first_present(row, "max_limit") or 0,
                     "reset_duration": str(_first_present(row, "reset_duration") or ""),
                 })
@@ -234,21 +258,34 @@ def _extract_config_db(
         if "governance_teams" in tables:
             for row in _rows(conn, "governance_teams"):
                 gov["teams"].append({
+                    **_calendar_fields(row),
                     "id": str(_first_present(row, "id") or ""),
                     "name": str(_first_present(row, "name") or ""),
                     "customer_id": str(_first_present(row, "customer_id") or ""),
                     "budget_id": str(_first_present(row, "budget_id") or ""),
+                    "rate_limit_id": str(row.get("rate_limit_id") or ""),
                     "allowed_models": _parse_str_list(_first_present(row, "allowed_models")),
                 })
+
+        # Keep unsupported scoped references so the importer can report each
+        # one, even when a supported owner also uses the same rate limit.
+        for scope in ("model_configs", "provider_configs"):
+            table = f"governance_{scope}"
+            if table in tables:
+                for row in _rows(conn, table):
+                    gov[scope].append({field: str(row[field]) for field in (
+                        "id", "budget_id", "rate_limit_id", "provider", "model_name"
+                    ) if row.get(field) not in (None, "")})
 
         vk_provider_configs: dict[str, list[dict[str, Any]]] = {}
         if "governance_virtual_key_provider_configs" in tables:
             for row in _rows(conn, "governance_virtual_key_provider_configs"):
                 vk_id = str(_first_present(row, "virtual_key_id") or "")
-                if not vk_id:
-                    continue
                 vk_provider_configs.setdefault(vk_id, []).append({
+                    "id": str(row.get("id") or ""),
+                    "budget_id": str(row.get("budget_id") or ""),
                     "provider": str(_first_present(row, "provider") or ""),
+                    "rate_limit_id": str(row.get("rate_limit_id") or ""),
                     "allowed_models": _parse_str_list(_first_present(row, "allowed_models")),
                 })
 
@@ -260,6 +297,7 @@ def _extract_config_db(
                 if _as_bool(row.get("is_encrypted"), False):
                     vk_val = f"enc:{vk_val}" if vk_val else "enc:encrypted"
                 gov["virtual_keys"].append({
+                    **_calendar_fields(row),
                     "id": vk_id,
                     "name": vk_name,
                     "value": vk_val,
@@ -269,8 +307,11 @@ def _extract_config_db(
                     "budget_id": str(_first_present(row, "budget_id") or ""),
                     "rate_limit_id": str(_first_present(row, "rate_limit_id") or ""),
                     "allowed_models": _parse_str_list(_first_present(row, "allowed_models")),
-                    "provider_configs": vk_provider_configs.get(vk_id, []),
+                    "provider_configs": vk_provider_configs.pop(vk_id, []) if vk_id else [],
                 })
+
+        for orphaned in vk_provider_configs.values():
+            gov["provider_configs"].extend(orphaned)
 
         for user_table in ("users", "auth_users", "governance_users"):
             if user_table in tables:
@@ -394,7 +435,7 @@ def _merge_config_json(path: pathlib.Path, bundle: dict[str, Any]) -> None:
     if isinstance(data.get("governance"), dict):
         src_gov = data["governance"]
         dst_gov = bundle["governance"]
-        for field in ("customers", "budgets", "rate_limits", "teams", "virtual_keys"):
+        for field in ("customers", "budgets", "rate_limits", "teams", "virtual_keys", "provider_configs", "model_configs"):
             items = src_gov.get(field)
             if isinstance(items, list):
                 existing_ids = {
@@ -429,6 +470,8 @@ def extract_bifrost_bundle(
             "rate_limits": [],
             "teams": [],
             "virtual_keys": [],
+            "provider_configs": [],
+            "model_configs": [],
         },
         "users": [],
         "request_logs": [],

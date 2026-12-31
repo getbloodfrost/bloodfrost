@@ -5,6 +5,7 @@ import argparse
 import json
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -14,7 +15,7 @@ from integration_test import http_json, start_gateway
 
 def test_browser(binary: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="bf-browser-") as directory, start_gateway(
-        binary, ["--upstream", "127.0.0.1:1", "--models", "test", "--state", directory]
+        binary, ["--upstream", "127.0.0.1:1", "--models", "test", "--state", directory, "--storage", "file"]
     ) as (port, _), sync_playwright() as pw:
         creds = {"email": "owner@example.test", "password": "test-password-123"}
         assert http_json(port, "POST", "/api/auth/bootstrap", creds)[0] == 201
@@ -170,6 +171,12 @@ def test_browser(binary: Path) -> None:
         button("Create team").click()
         dialog = page.get_by_role("dialog")
         dialog.get_by_label("Team name").fill("Governed")
+        dialog.get_by_role("button", name="Add window").click()
+        dialog.get_by_label("Duration", exact=True).fill("2")
+        dialog.get_by_label("Spend (USD)", exact=True).fill("3.000001")
+        dialog.get_by_role("button", name="Add window").click()
+        dialog.get_by_label("Unit", exact=True).nth(1).select_option("month")
+        dialog.get_by_label("Spend (USD)", exact=True).nth(1).fill("200")
         dialog.get_by_label("Max active keys per member").fill("1")
         dialog.get_by_label("Requests per key").fill("7")
         dialog.get_by_label("Tokens per key").fill("90")
@@ -177,6 +184,9 @@ def test_browser(binary: Path) -> None:
         dialog.get_by_role("button", name="Create team").click()
         expect(page.get_by_text("Team created", exact=True)).to_be_visible()
         team = api("GET", "/api/teams")["teams"][0]
+        assert team["limits"][0]["max_cost_microusd"] == 3000001
+        assert team["limits"][1]["calendar"] == "month"
+        assert team["limits"][1]["max_cost_microusd"] == 200000000
         path = f"/api/teams/{team['id']}"
         api("POST", path + "/members", {"user_id": member["id"], "role": "member"}, 201)
         page.keyboard.press("Escape")
@@ -222,7 +232,11 @@ def test_browser(binary: Path) -> None:
         kh = {"Authorization": "Bearer " + issued.value.json()["key"]}
         for _ in range(501):
             assert http_json(port, "POST", "/v1/chat/completions", {"model": "test"}, kh)[0] == 403
-        assert len((Path(directory) / "request_logs.jsonl").read_text().splitlines()) == 501
+        journal = Path(directory) / "request_logs.jsonl"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (not journal.exists() or len(journal.read_text().splitlines()) < 501):
+            time.sleep(.05)
+        assert len(journal.read_text().splitlines()) == 501
         assert not json.loads((Path(directory) / "state.json").read_text())["request_logs"]
         go("Request Logs")
         expect(page.get_by_text("Last 5,000 retained requests")).to_be_visible()

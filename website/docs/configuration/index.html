@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Configuration &amp; providers · Bloodfrost</title>
-  <meta name="description" content="Configure gateway flags, six provider types, ordered model failover, the exact-match cache and team access to MCP servers.">
+  <meta name="description" content="Configure gateway flags, 15 provider profiles, weighted routing, caching and team access to MCP servers.">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="canonical" href="https://www.bloodfrost.ai/docs/configuration/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Bloodfrost">
   <meta property="og:title" content="Configuration &amp; providers · Bloodfrost">
-  <meta property="og:description" content="Configure gateway flags, six provider types, ordered model failover, the exact-match cache and team access to MCP servers.">
+  <meta property="og:description" content="Configure gateway flags, 15 provider profiles, weighted routing, caching and team access to MCP servers.">
   <meta property="og:url" content="https://www.bloodfrost.ai/docs/configuration/">
   <meta property="og:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
   <meta property="og:image:type" content="image/png">
@@ -24,7 +24,7 @@
   <meta property="og:video:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Configuration &amp; providers · Bloodfrost">
-  <meta name="twitter:description" content="Configure gateway flags, six provider types, ordered model failover, the exact-match cache and team access to MCP servers.">
+  <meta name="twitter:description" content="Configure gateway flags, 15 provider profiles, weighted routing, caching and team access to MCP servers.">
   <meta name="twitter:image" content="https://www.bloodfrost.ai/assets/bloodfrost-social-card.png">
   <meta name="twitter:image:alt" content="Bloodfrost, a single-binary AI gateway. The request inspector shows a successful failover and a live latency chart.">
   <link rel="stylesheet" href="/assets/site.css">
@@ -57,9 +57,9 @@
           <a href="#example">A working configuration</a>
           <a href="#cli">Command-line flags</a>
           <a href="#fields">JSON fields</a>
-          <a href="#providers">Six provider kinds</a>
+          <a href="#providers">Provider profiles</a>
           <a href="#routing">Routing &amp; failover</a>
-          <a href="#cache">Exact-match cache</a>
+          <a href="#cache">Response caching</a>
           <a href="#mcp">MCP isolation</a>
         </div>
         <a href="/docs/api/">API &amp; metrics</a>
@@ -149,7 +149,7 @@
         </tbody>
       </table>
 
-      <h2 id="providers">Six provider kinds</h2>
+      <h2 id="providers">Provider profiles</h2>
       <p>Give each upstream a unique <code>name</code>. Set <code>provider</code> and supply <code>api_key_env</code> as the name of an environment variable. Bloodfrost reads it at startup. An inline <code>api_key</code> takes precedence. An unset variable can leave the request unauthenticated.</p>
       <div class="sample">
         <div class="sample-bar">Example upstreams</div>
@@ -181,20 +181,25 @@
           <tr><th scope="row"><code>gemini</code></th><td>Uses the OpenAI-compatible HTTPS endpoint at <code>generativelanguage.googleapis.com/v1beta/openai</code> with bearer authentication.</td></tr>
           <tr><th scope="row"><code>openrouter</code></th><td>Uses <code>https://openrouter.ai/api</code> with bearer authentication. The gateway appends the client’s versioned path.</td></tr>
           <tr><th scope="row"><code>azure_openai</code></th><td>Set your resource address and deployment path. Sends <code>api-key</code> and adds <code>api-version</code> from <code>api_version</code>, default <code>2024-10-21</code>.</td></tr>
+          <tr><th scope="row">Hosted OpenAI-compatible profiles</th><td><code>groq</code>, <code>together</code>, <code>mistral</code>, <code>deepseek</code>, <code>xai</code>, <code>cerebras</code>, <code>fireworks</code> and <code>perplexity</code> supply default HTTPS endpoints. Set each upstream’s <code>api_key_env</code> separately.</td></tr>
+          <tr><th scope="row"><code>ollama</code></th><td>Defaults to <code>http://127.0.0.1:11434</code> and uses the compatible <code>/v1</code> API.</td></tr>
           <tr><th scope="row"><code>openai_compat</code></th><td>Default kind. Supply <code>addr</code> for vLLM, Ollama or another compatible server. Omit the key for an unauthenticated local server.</td></tr>
         </tbody>
       </table>
       <p>Use <code>addr</code> to override a default host. An HTTPS URL selects TLS. For a bare host and port, <code>tls: true</code> enables it explicitly. A nonempty <code>base_path</code> replaces the address path.</p>
+
+      <p>To rotate requests across multiple accounts, replace the upstream’s single key setting with a <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/docs/routing-rules.md#credential-pools">credential pool</a>. Each entry can restrict model IDs and set a request rate. Global administrators can use <strong>Discover models</strong> in Providers to check the first account’s catalog before editing routes.</p>
 
       <h2 id="routing">Routing &amp; failover</h2>
       <p>Each route maps a public <code>model</code> to a <code>targets</code> array. Each target pairs an <code>upstream</code> name with the provider’s <code>model</code> ID. The gateway rewrites the model before forwarding. Teams grant access to the public name.</p>
       <p>The optional <code>aliases</code> array lets older clients keep using a previous name. In the example above, both <code>local/chat</code> and <code>local-chat</code> select the same route. Discovery lists <code>local-chat</code> once. Providers shows both names.</p>
       <p>Use unique, case-sensitive names across all routes and aliases. Avoid empty names, surrounding whitespace, commas and the reserved <code>mcp:</code> prefix. Run <code>bloodfrost --validate-config gateway.json</code> before restarting.</p>
       <p class="note">A team or key grant for any name covers the entire route. Both the team and any nonempty key allowlist must allow the route. Before replacing duplicate routes with aliases, check their grants, prices and target order. Keep separate routes when any of these should differ.</p>
-      <p>Targets run in order. A connection failure or HTTP <code>502</code>, <code>503</code> or <code>504</code> can trigger the next target before a response starts. A <code>401</code> or <code>429</code> does not trigger failover. Choose fallback providers that may receive the same data.</p>
+      <p>Set an integer <code>weight</code> on each target to split first attempts proportionally. Use <code>rules</code> to select a different target list by team, key, API path, request size, streaming or a header. An upstream’s <code>rpm_limit</code> applies across routes in the process. Send <code>x-bf-session-id</code> to prefer the same successful target within the current policy. See <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/docs/routing-rules.md">rules and examples</a>.</p>
+      <p>By default, targets run in order. A connection failure or HTTP <code>502</code>, <code>503</code> or <code>504</code> can trigger the next target before a response starts. For a credential pool, a <code>429</code> pauses that account for 30 seconds and tries eligible siblings before the next target. Single-key upstreams relay <code>429</code> directly. A <code>401</code> always returns to the caller. Choose fallback providers that may receive the same data.</p>
       <p>The gateway translates chat requests, responses and incremental SSE events between OpenAI and Anthropic formats. Route embeddings to a target that implements the OpenAI embeddings API.</p>
 
-      <h2 id="cache">Exact-match cache</h2>
+      <h2 id="cache">Response caching</h2>
       <p>Set a positive capacity and TTL. All targets on a cached route must use plain HTTP <code>openai_compat</code> without a key or custom base path. Streaming requests and <code>/v1/messages</code> bypass the cache.</p>
       <ul>
         <li>Eligible requests with <code>temperature: 0</code> opt in automatically. Otherwise send <code>X-Bloodfrost-Cache: enable</code> (<code>true</code> or <code>1</code> also work), or set <code>cache_default_enabled</code>.</li>
@@ -203,7 +208,9 @@
       </ul>
       <p class="note">The cache key combines the path, canonical model, resolved target fingerprint, canonical JSON body, and (in stateful mode) the team ID and virtual key ID, isolating cached entries per team and virtual key.</p>
 
+      <p>For plain, single-turn local chat, <a href="https://github.com/getbloodfrost/bloodfrost/blob/main/docs/semantic-cache.md">semantic matching</a> can reuse replies to similar questions. Enabling this sends eligible user text to the configured embedding service. Use exact matching when small differences in wording matter.</p>
       <h2 id="mcp">MCP isolation</h2>
+      <p>Discover prompts and resources with <code>prompts/list</code> and <code>resources/list</code>. Use the returned names and URIs in <code>prompts/get</code> and <code>resources/read</code>. All four methods apply the same server access rules as tools.</p>
       <p>Each <code>mcp_servers</code> entry needs a <code>name</code> and a plain HTTP <code>addr</code> in host:port form. The <code>path</code> defaults to <code>/mcp</code>. A missing or empty <code>prefix</code> uses the server name. Give servers distinct prefixes.</p>
       <p>For example, <code>tools/list</code> exposes <code>search</code> from the catalog as <code>docs__search</code>. Send that name to <code>tools/call</code>. The gateway removes the prefix before forwarding.</p>
       <p>With state enabled, <code>allowed_teams</code> accepts team names, <code>name:&lt;team&gt;</code>, <code>id:&lt;num&gt;</code>, or a bare numeric team ID (a bare number matches only a team ID). An empty list adds no server restriction. If the team has any <code>mcp:</code> grants in its model allowlist — or if the virtual key defines a nonempty per-key model allowlist — it must also allow <code>mcp:catalog</code>, <code>mcp:docs</code> or <code>mcp:*</code> in this example. Stateless mode skips team checks.</p>

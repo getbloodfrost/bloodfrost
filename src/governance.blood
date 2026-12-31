@@ -841,11 +841,11 @@ priv fn window_step_and_count(window: str) -> Option<(u64, u64)> {
 
 priv fn timeseries_with_rollups(state: GatewayState, actor: User, logs: Vec<RequestLog>, rows: Vec<LogRow>,
     rollups: RollupStore, q: LogQuery, coverage: u64, now: u64, limit: u64) -> str {
-    timeseries_with_rollups_bounded(state, actor, logs, rows, rollups, q, coverage, now, limit, false)
+    timeseries_with_rollups_bounded(state, actor, logs, rows, rollups, q, coverage, now, limit, [], false)
 }
 
 priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: Vec<RequestLog>, rows: Vec<LogRow>,
-    rollups: RollupStore, q: LogQuery, coverage: u64, now: u64, limit: u64, raw_truncated: bool) -> str {
+    rollups: RollupStore, q: LogQuery, coverage: u64, now: u64, limit: u64, earlier: Vec<RollupEntry>, interrupted: bool) -> str {
     let .Some((step, count)) = window_step_and_count(q.window) else {
         return json_error("400 Bad Request", "invalid_window", "unknown time window")
     }
@@ -875,7 +875,7 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
             if log.id > max_retained_id { max_retained_id = log.id }
         }
     }
-    let has_evicted_history = raw_truncated || min_retained_id > 1 || rollups.last_log_id > max_retained_id
+    let has_evicted_history = !earlier.is_empty() || min_retained_id > 1 || rollups.last_log_id > max_retained_id
     let raw_hour_counts = Map.new<u64, u64>()
     let rollup_hour_counts = Map.new<u64, u64>()
     let rollup_hours = Set.new<u64>()
@@ -887,6 +887,11 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
             let h = (row.timestamp / 3600) * 3600
             let prev = raw_hour_counts.lookup(h) ?? 0u64
             raw_hour_counts.insert(h, sat_add_u64(prev, 1))
+        }
+        for entry in earlier {
+            let h = (entry.hour_ts / 3600) * 3600
+            let prev = raw_hour_counts.lookup(h) ?? 0u64
+            raw_hour_counts.insert(h, sat_add_u64(prev, entry.requests))
         }
         for entry in rollups.entries {
             if !visible_rollup(state, actor, entry) || entry.hour_ts < start || entry.hour_ts > now || entry.hour_ts == 0 { continue }
@@ -934,11 +939,19 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
             if !visible_rollup(state, actor, entry) || entry.hour_ts == 0 { continue }
             if effective_coverage == 0 || entry.hour_ts < effective_coverage { effective_coverage = entry.hour_ts }
         }
-        for entry in rollups.entries {
-            if !visible_rollup(state, actor, entry) || entry.hour_ts == 0
-                || entry.hour_ts < start || entry.hour_ts > now { continue }
-            if !rollup_hours.contains(entry.hour_ts) { continue }
-            if !matches_rollup(state, q, entry) { continue }
+    }
+    // Older SQL pages have already passed the raw filters. Keep their precise
+    // bucket timestamps, excluding hours covered by a more complete durable rollup.
+    for source in 0..2 {
+        let durable = source == 0
+        if durable && !can_use_rollups { continue }
+        let entries = if durable { rollups.entries.view_of() } else { earlier.view_of() }
+        for entry in entries {
+            if durable {
+                if !visible_rollup(state, actor, entry) || entry.hour_ts == 0
+                    || entry.hour_ts < start || entry.hour_ts > now { continue }
+                if !rollup_hours.contains(entry.hour_ts) || !matches_rollup(state, q, entry) { continue }
+            } else if rollup_hours.contains((entry.hour_ts / 3600) * 3600) { continue }
             let bucket = (entry.hour_ts - start) / step
             if bucket >= count { continue }
             let record = analytics_from_rollup(entry)
@@ -960,14 +973,12 @@ priv fn timeseries_with_rollups_bounded(state: GatewayState, actor: User, logs: 
         }
     }
 
-    let first_hour = (start / 3600) * 3600
-    let raw_partial_truncation = raw_truncated && (!can_use_rollups || (start % 3600 != 0 && !rollup_hours.contains(first_hour)))
     let series = TimeSeries {
         window: q.window.clone(),
         bucket_seconds: step,
         coverage_start: effective_coverage,
         retention_limit: limit,
-        partial: effective_coverage == 0 || effective_coverage > start || raw_partial_truncation,
+        partial: interrupted || effective_coverage == 0 || effective_coverage > start,
         group_by: q.group_by.clone(),
         model_aliases: q.model_aliases.clone(),
     }
@@ -1132,6 +1143,46 @@ priv fn render_sql_page_json(page: SqlLogPage, bare: bool) -> str {
     json_response("200 OK", body)
 }
 
+// Keyset paging avoids counting concurrent inserts twice. The materialized
+// history grows with distinct dimensions and time buckets, not request volume.
+priv fn earlier_analytics_pages(state: GatewayState, actor: User, move spec: SqlLogQuerySpec,
+    start: u64, now: u64, step: u64, mut interrupted: bool) -> Vec<RollupEntry> needs { Storage, std.sys.Clock } fails { StorageError } {
+    let timer = std.time.Timer.start()
+    let entries: Vec<RollupEntry> = []
+    let positions = Map.new<str, u64>()
+    loop {
+        let (page, more) = Storage.query_logs_window(spec, start, now, SQL_ANALYTICS_PAGE_SIZE)?
+        if page.is_empty() { break }
+        for log in page {
+            if !visible_log(state, actor, log) || !matches_log(state, spec.query, log) { continue }
+            let hour = (log.timestamp / 3600) * 3600
+            let bucket = start + ((log.timestamp - start) / step) * step
+            let stamp = if hour > bucket { hour } else { bucket }
+            let outcome = normalized_log_outcome(log)
+            let fields: Vec<str> = [log.model.clone(), log.upstream.clone(), log.provider.clone(), outcome.clone(), log.cache_status.clone()]
+            let key = "${stamp}:${log.team_id}:${log.key_id}:"
+            key.push(std.json.encode(fields))
+            let at = positions.lookup(key) ?? entries.len()
+            if at == entries.len() {
+                positions.insert(key, at)
+                entries.push(RollupEntry {
+                    hour_ts: stamp, team_id: log.team_id, key_id: log.key_id, model: log.model.clone(),
+                    upstream: log.upstream.clone(), provider: log.provider.clone(), outcome: outcome,
+                    cache_status: log.cache_status.clone(),
+                })
+            }
+            accumulate_rollup(mut entries[at], log)
+        }
+        if !more { break }
+        if timer.elapsed_ms() >= 5000 {
+            interrupted = true
+            break
+        }
+        spec.window_before_id = page[0].id
+    }
+    entries
+}
+
 priv fn render_governance_sql(state: GatewayState, header: str, route: GovernancePath) -> str
     needs { Storage, std.sys.Clock } {
     let .Some(actor) = principal(state, session_credential(header)) else { return unauthorized() }
@@ -1177,7 +1228,7 @@ priv fn render_governance_sql(state: GatewayState, header: str, route: Governanc
             user_filter_keys: build_sql_user_filter_keys(state, q),
             bare: false,
         }
-        let (logs, truncated) = Storage.query_logs_window(window_spec, start, now, SQL_RAW_ANALYTICS_CAP) catch {
+        let (logs, truncated) = Storage.query_logs_window(window_spec, start, now, SQL_ANALYTICS_PAGE_SIZE) catch {
             StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) =>
                 return json_error("500 Internal Server Error", "storage_error", "storage unavailable")
         }
@@ -1190,7 +1241,28 @@ priv fn render_governance_sql(state: GatewayState, header: str, route: Governanc
             if !visible_log(state, actor, log) { continue }
             if matches_log(state, q, log) { rows.push(LogRow { index: i, timestamp: log.timestamp, id: log.id }) }
         }
-        return timeseries_with_rollups_bounded(state, actor, logs, rows, rollups, q, coverage, now, 0, truncated)
+        let earlier: Vec<RollupEntry> = []
+        let interrupted = false
+        if truncated && !logs.is_empty() {
+            window_spec.window_before_id = logs[0].id
+            // IDs on all remaining pages are below the cursor. Skip only
+            // the part already published in the durable hourly snapshot.
+            if step >= 3600 && rollups.last_log_id >= logs[0].id && q.status == 0 && q.status_class == 0 && q.search.is_empty() {
+                for entry in rollups.entries {
+                    if entry.hour_ts < start || entry.hour_ts > now || !visible_rollup(state, actor, entry)
+                        || !matches_rollup(state, q, entry) { continue }
+                    if window_spec.rollup_from == 0 || entry.hour_ts < window_spec.rollup_from {
+                        window_spec.rollup_from = entry.hour_ts
+                    }
+                    window_spec.rollup_until = sat_add_u64(entry.hour_ts, 3600)
+                }
+            }
+            earlier = earlier_analytics_pages(state, actor, move window_spec, start, now, step, mut interrupted) catch {
+                StorageError.Io(_) | StorageError.Sql(_) | StorageError.Decode(_) | StorageError.Config(_) =>
+                    return json_error("500 Internal Server Error", "storage_error", "storage unavailable")
+            }
+        }
+        return timeseries_with_rollups_bounded(state, actor, logs, rows, rollups, q, coverage, now, 0, earlier, interrupted)
     }
     if route.path != "/api/governance/logs" { return json_error("404 Not Found", "not_found", "log not found") }
     let spec = SqlLogQuerySpec {

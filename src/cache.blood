@@ -5,15 +5,16 @@ priv const MAX_CANON_DEPTH: u64 = 64
 // Bounds canonicalization work without excluding long chats or large tool schemas.
 priv const MAX_CANON_NODES: u64 = 16384
 
-@derive(Copy)
 priv struct CacheConfig {
     max_entries: u64,
     ttl_secs: u64,
     max_entry_bytes: u64,
     default_enabled: bool,
+    semantic: Option<SemanticTarget> = .None,
 }
 
 priv struct CacheEntry {
+    semantic: Option<SemanticIndex> = .None,
     upstream: str = "",
     upstream_model: str = "",
     provider: str = "",
@@ -26,6 +27,10 @@ priv struct CacheEntry {
 }
 
 priv struct ResponseCache {
+    // Shared by all forwarding workers, even when response caching is disabled.
+    provider_windows: Vec<UpstreamWindow> = [],
+    pools: Vec<PoolMeter> = [],
+    bindings: Vec<SessionBinding> = [],
     config: CacheConfig,
     entries: Vec<CacheEntry>,
     tick: u64,
@@ -40,12 +45,13 @@ priv fn cache_config_from_gateway(cfg: GatewayConfig) -> CacheConfig {
         ttl_secs: cfg.file_config.cache_ttl_secs,
         max_entry_bytes: DEFAULT_CACHE_MAX_ENTRY_BYTES,
         default_enabled: cfg.file_config.cache_default_enabled,
+        semantic: semantic_target(cfg.file_config),
     }
 }
 
 priv fn new_response_cache(cfg: CacheConfig) -> ResponseCache {
     ResponseCache {
-        config: cfg,
+        config: cfg.clone(),
         entries: [],
         tick: 0,
         hits: 0,
@@ -371,7 +377,8 @@ priv fn fetch_upstream_bounded(
     let headers = std.text.from_utf8_slice(incoming.view_range(0, body_start - 4)) catch {
         std.Malformed { .. } => return (conn, .Retry)
     }
-    if done && response.status == 200 && !response.is_sse && decoded.len() <= candidate.limit {
+    if done && response.status == 200 && !response.is_sse && decoded.len() <= candidate.limit &&
+        !header_has_no_store(headers) {
         let text: Option<str> = try std.text.from_utf8_slice(decoded.view_of())
         if text is .Some(body) {
             candidate.content_type = request_header(headers, "content-type")
@@ -436,7 +443,7 @@ priv fn scoped_cache_key(request: CacheForwardRequest) -> Option<str> {
 }
 
 priv fn targets_support_plain_cache(targets: Vec<ResolvedTarget>, path: str) -> bool {
-    if path == "/v1/messages" { return false }
+    if path != "/v1/chat/completions" && path != "/v1/embeddings" { return false }
     for i in 0..targets.len() {
         let t = targets[i]
         let .Some(ep) = resolve_target_endpoint(t) else { return false }
@@ -457,12 +464,29 @@ priv fn forward_with_cache(
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
     let scoped_request = request.clone()
     scoped_request.targets = targets.clone()
-    let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config })
+    let affinity = session_hint(scoped_request)
+    if affinity is .Some(hint) {
+        let primary = std.sync.Shared.with_mutex(cache, { mut c =>
+            session_primary(c.bindings, hint, targets, now_secs)
+        })
+        scoped_request.targets = promote_target(targets.clone(), primary)
+    }
+    let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config.clone() })
     let key: Option<str> = if !request.bypass && cache_policy_allows(cfg, request.header_block, request.body) &&
         targets_support_plain_cache(targets, request.path) { scoped_cache_key(scoped_request) } else { .None }
     let candidate = CacheCandidate {}
+    let semantic: Option<SemanticIndex> = .None
     if key is .Some(cache_key) {
         let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, cache_key.clone(), now_secs) })
+        // Never hold the cache lock while waiting for the embeddings service.
+        if hit.is_none() && cfg.semantic is .Some(target) &&
+            semantic_prompt(scoped_request) is .Some((scope, input)) &&
+            embed_prompt(client, target, input) is .Some(vector) {
+            let index = SemanticIndex { scope: scope, vector: vector }
+            let now = now_epoch_secs()
+            hit = std.sync.Shared.with_mutex(cache, { mut c => semantic_lookup(mut c, index, target.threshold, now) })
+            semantic = .Some(index)
+        }
         if hit is .Some(entry) {
             let response = cached_http_response(entry, "HIT")
             let sent = send_plain_str_deadline(client, response, CLIENT_WRITE_TIMEOUT_MS)
@@ -473,18 +497,18 @@ priv fn forward_with_cache(
         }
         candidate.limit = cfg.max_entry_bytes
     }
-    let result = forward(client, targets, request.body, request.model, request.path, mut candidate)
-    if result.attempts > 0 && result.failovers < targets.len() {
-        let target = targets[result.failovers]
-        result.upstream = target.name.clone()
-        result.upstream_model = target.model.clone()
-        result.provider = target.provider.clone()
+    let result = forward(client, scoped_request.targets, request.body, request.model, request.path, mut candidate, cache)
+    if affinity is .Some(hint) && result.forwarded && result.status >= 200 && result.status < 300 {
+        let completed = now_epoch_secs()
+        std.sync.Shared.with_mutex(cache, { mut c => bind_session(mut c.bindings, hint, result, completed) })
     }
     let .Some(cache_key) = key else { return result }
     result.cache = .Miss
     let .Some(body) = candidate.body else { return result }
     result.usage = extract_usage(body)
+    if semantic.is_some() && !semantic_answer(body) { semantic = .None }
     let entry = CacheEntry {
+        semantic: semantic,
         key: cache_key, content_type: candidate.content_type, body: body,
         status: result.status, expires_at: 0, last_access: 0,
         upstream: result.upstream.clone(), upstream_model: result.upstream_model.clone(), provider: result.provider.clone(),
@@ -714,6 +738,7 @@ test "plain cache eligibility checks the resolved URL path and transport" {
         anthropic_version: "", api_version: "",
     }
     let path = "/v1/chat/completions"
+    assert !targets_support_plain_cache([t.clone()], "/v1/responses")
     assert targets_support_plain_cache([t.clone()], path)
     t.addr = "localhost:8000"
     assert targets_support_plain_cache([t.clone()], path)

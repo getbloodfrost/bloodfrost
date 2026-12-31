@@ -1,0 +1,7 @@
+apiVersion: v2
+name: bloodfrost
+type: application
+description: Self-hosted Bloodfrost gateway with a persistent state directory
+version: 0.1.0
+appVersion: v0.1.0-alpha.68
+home: https://www.bloodfrost.ai

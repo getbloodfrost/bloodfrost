@@ -1,0 +1,15 @@
+image:
+  repository: ghcr.io/getbloodfrost/bloodfrost
+  tag: ""
+  pullPolicy: IfNotPresent
+# Existing Secret containing gateway.json and BLOODFROST_BOOTSTRAP_TOKEN.
+configSecret: bloodfrost-config
+# Optional existing Secret containing only the environment variables for providers and storage.
+credentialsSecret: ""
+# Bump this value to roll the pod after changing Secrets.
+configRevision: "1"
+persistence:
+  existingClaim: ""
+  storageClass: ""
+  size: 5Gi
+resources: {}

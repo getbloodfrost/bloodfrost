@@ -37,7 +37,10 @@ for (const file of sourceFiles) {
 }
 
 // 2. Compiled single-file HTML air-gap & framing checks
-const html = readFileSync(distHtmlPath, "utf8").trim();
+// Vite can emit an untagged control-character string with a literal tab at
+// the end of a line. Encode that exact string without changing its JS value.
+const html = readFileSync(distHtmlPath, "utf8").trim()
+  .replaceAll("=>`\t\n\\r`", "=>`\\t\\n\\r`");
 
 if (html.includes('"##')) {
   throw new Error('Bundled HTML contains Blood raw string terminator "##');

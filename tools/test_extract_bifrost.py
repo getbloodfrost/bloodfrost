@@ -163,6 +163,74 @@ def _create_sample_logs_db(path: pathlib.Path) -> None:
 
 
 class ExtractBifrostTests(unittest.TestCase):
+    def test_budget_alignment_distinguishes_false_from_inherit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.db"
+            _create_sample_config_db(path)
+            initial = extract_bifrost_bundle(config_db=path)["governance"]["budgets"]
+            self.assertNotIn("calendar_aligned", initial[0])
+            conn = sqlite3.connect(path)
+            try:
+                for owner in ("customers", "teams", "virtual_keys"):
+                    conn.execute(f"ALTER TABLE governance_{owner} ADD COLUMN calendar_aligned TEXT DEFAULT 'oops'")
+                conn.execute("ALTER TABLE governance_budgets ADD COLUMN calendar_aligned INTEGER")
+                conn.executemany("INSERT INTO governance_budgets VALUES (?, 1, '1d', ?)",
+                                 [("daily", 1), ("rolling", 0), ("bad", "nonsense")])
+                conn.commit()
+            finally:
+                conn.close()
+            bundle = extract_bifrost_bundle(config_db=path)
+            budgets = {b["id"]: b for b in bundle["governance"]["budgets"]}
+            for owner in ("customers", "teams", "virtual_keys"):
+                self.assertNotIsInstance(bundle["governance"][owner][0]["calendar_aligned"], bool)
+            self.assertIs(budgets["daily"]["calendar_aligned"], True)
+            self.assertIs(budgets["rolling"]["calendar_aligned"], False)
+            self.assertNotIn("calendar_aligned", budgets["b1"])
+            self.assertNotIsInstance(budgets["bad"]["calendar_aligned"], bool)
+
+    def test_extracts_budget_owners_and_provider_limit_references(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.db"
+            _create_sample_config_db(path)
+            fields = ("customer_id", "team_id", "virtual_key_id", "provider_config_id", "model_config_id")
+            conn = sqlite3.connect(path)
+            try:
+                for table in ("customers", "teams", "virtual_keys"):
+                    conn.execute(f"ALTER TABLE governance_{table} ADD COLUMN calendar_aligned INTEGER DEFAULT 1")
+                conn.execute("ALTER TABLE governance_budgets ADD COLUMN reset_config TEXT")
+                conn.execute("UPDATE governance_budgets SET reset_duration='1Q', reset_config=? WHERE id='b1'",
+                             (json.dumps({"quarter_start_month": 2}),))
+                for field in fields:
+                    conn.execute(f"ALTER TABLE governance_budgets ADD COLUMN {field} TEXT")
+                    conn.execute(f"INSERT INTO governance_budgets(id,max_limit,reset_duration,{field}) VALUES(?,?,?,?)",
+                                 (field, 1.0, "1h", "owner"))
+                for table in ("customers", "teams", "virtual_key_provider_configs"):
+                    conn.execute(f"ALTER TABLE governance_{table} ADD COLUMN rate_limit_id TEXT")
+                    conn.execute(f"UPDATE governance_{table} SET rate_limit_id='rl1'")
+                for table in ("model_configs", "provider_configs"):
+                    conn.execute(f"CREATE TABLE governance_{table} (id TEXT, rate_limit_id TEXT, budget_id TEXT)")
+                    conn.execute(f"INSERT INTO governance_{table} VALUES ('cfg', 'rl1', 'b1')")
+                conn.execute("ALTER TABLE config_providers ADD COLUMN rate_limit_id TEXT")
+                conn.execute("UPDATE config_providers SET rate_limit_id='rl1'")
+                conn.commit()
+            finally:
+                conn.close()
+            bundle = extract_bifrost_bundle(config_db=path)
+            gov = bundle["governance"]
+            budgets = {b["id"]: b for b in gov["budgets"]}
+            for field in fields:
+                self.assertEqual(budgets[field][field], "owner")
+            for table in ("customers", "teams", "virtual_keys"):
+                self.assertIs(gov[table][0]["calendar_aligned"], True)
+            self.assertEqual(budgets["b1"]["reset_config"], {"quarter_start_month": 2})
+            self.assertEqual(gov["customers"][0]["rate_limit_id"], "rl1")
+            self.assertEqual(gov["teams"][0]["rate_limit_id"], "rl1")
+            self.assertEqual(gov["virtual_keys"][0]["provider_configs"][0]["rate_limit_id"], "rl1")
+            for scope in ("model_configs", "provider_configs"):
+                self.assertEqual(gov[scope][0]["rate_limit_id"], "rl1")
+                self.assertEqual(gov[scope][0]["budget_id"], "b1")
+            self.assertEqual(bundle["providers"]["local-vllm"]["rate_limit_id"], "rl1")
+
     def test_extracts_sqlite_config_and_logs_without_exporting_password_hashes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

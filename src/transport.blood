@@ -559,17 +559,21 @@ priv fn tls_write_all(move stream: tls.io.Stream, data: [u8], timer: std.time.Ti
 
 priv fn upstream_send_request(move conn: UpstreamConn, head: str, body: str) -> (UpstreamConn, bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let timer = std.time.Timer.start()
+    send_upstream_timed(move conn, head, body, std.time.Timer.start(), UPSTREAM_WRITE_TIMEOUT_MS)
+}
+
+priv fn send_upstream_timed(move conn: UpstreamConn, head: str, body: str, timer: std.time.Timer, timeout: u64) -> (UpstreamConn, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match conn {
         .Plain { fd } => {
-            let ok = send_plain_request_deadline(fd, head, body, timer, UPSTREAM_WRITE_TIMEOUT_MS)
+            let ok = send_plain_request_deadline(fd, head, body, timer, timeout)
             (.Plain { fd: fd }, ok)
         }
         .Tls { stream } => {
-            let (s1, ok1) = tls_write_all(move stream, head, timer, UPSTREAM_WRITE_TIMEOUT_MS)
+            let (s1, ok1) = tls_write_all(move stream, head, timer, timeout)
             if !ok1 { return (.Tls { stream: s1 }, false) }
             if body.is_empty() { return (.Tls { stream: s1 }, true) }
-            let (s2, ok2) = tls_write_all(move s1, body, timer, UPSTREAM_WRITE_TIMEOUT_MS)
+            let (s2, ok2) = tls_write_all(move s1, body, timer, timeout)
             (.Tls { stream: s2 }, ok2)
         }
     }

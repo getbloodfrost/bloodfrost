@@ -14,6 +14,8 @@ priv struct DimMetricSeries {
 }
 
 priv struct MetricEvent {
+    trace_parent: Option<std.log.SpanContext> = .None,
+    end_ns: u64 = 0,
     team: str = "",
     model: str = "",
     provider: str = "",
@@ -27,6 +29,11 @@ priv struct MetricEvent {
 }
 
 priv struct MetricsSnapshot {
+    exporting: bool = false,
+    export_stopping: bool = false,
+    export_failures: u64 = 0,
+    export_drops: u64 = 0,
+    pending: Vec<InferenceEvent> = [],
     requests_total: u64 = 0,
     prompt_tokens_total: u64 = 0,
     completion_tokens_total: u64 = 0,
@@ -125,6 +132,20 @@ priv fn metrics_record_event(m: view std.sync.Shared<std.sync.Mutex<MetricsSnaps
         outcome: metric_label(ev.outcome),
     }
     std.sync.Shared.with_mutex(m, { mut snap =>
+        if snap.exporting && ev.has_latency {
+            if snap.pending.len() < 1024 && labels.model.len() <= 512 && labels.provider.len() <= 128 {
+                snap.pending.push(InferenceEvent {
+                    parent: ev.trace_parent,
+                    row: InferenceRow {
+                        end_ns: ev.end_ns, model: labels.model.clone(), provider: labels.provider.clone(),
+                        outcome: labels.outcome.clone(), latency_ms: ev.latency_ms, cache_hit: ev.cache_hit,
+                        prompt_tokens: ev.prompt_tokens, completion_tokens: ev.completion_tokens, cost_microusd: ev.cost_microusd,
+                    },
+                })
+            } else {
+                snap.export_drops = sat_add_u64(snap.export_drops, 1)
+            }
+        }
         snap.cost_microusd_total = saturating_add_u64(snap.cost_microusd_total, ev.cost_microusd)
         if ev.cache_hit { snap.cache_hits_total = saturating_add_u64(snap.cache_hits_total, 1) }
 
@@ -168,7 +189,14 @@ priv fn metrics_record_event(m: view std.sync.Shared<std.sync.Mutex<MetricsSnaps
 }
 
 priv fn metrics_snapshot(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>) -> MetricsSnapshot {
-    std.sync.Shared.with_mutex(m, { mut snap => snap.clone() })
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        // Prometheus never needs a second copy of the pending export queue.
+        let batch: Vec<InferenceEvent> = []
+        std.mem.swap(mut batch, mut snap.pending)
+        let copy = snap.clone()
+        std.mem.swap(mut batch, mut snap.pending)
+        copy
+    })
 }
 
 priv fn push_prom_metric(mut out: str, name: str, kind: str, help: str, value: u64) {
@@ -263,6 +291,10 @@ priv fn prometheus_body_with_options(snap: MetricsSnapshot, include_labeled: boo
     push_prom_metric(mut out, "bloodfrost_cost_microusd_total", "counter", "Total cost in micro-USD across proxied requests.", snap.cost_microusd_total)
     push_prom_metric(mut out, "bloodfrost_cache_hits_total", "counter", "Total number of cache hits.", snap.cache_hits_total)
 
+    if snap.exporting {
+        push_prom_metric(mut out, "bloodfrost_export_dropped_total", "counter", "Events excluded by exporter queue or size limits.", snap.export_drops)
+        push_prom_metric(mut out, "bloodfrost_export_failures_total", "counter", "Failed telemetry batches by destination.", snap.export_failures)
+    }
     if include_labeled {
         out.push("# HELP bloodfrost_requests_by_dimension_total Total proxied requests by team, model, provider, and outcome.\n# TYPE bloodfrost_requests_by_dimension_total counter\n")
         for i in 0..snap.series.len() {

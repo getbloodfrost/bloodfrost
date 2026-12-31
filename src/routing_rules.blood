@@ -1,0 +1,210 @@
+namespace mini_proxy
+
+@derive(std.Json)
+pub struct RoutingRule {
+    pub when: RouteMatch,
+    pub targets: Vec<RouteTarget>,
+}
+
+@derive(std.Json)
+pub struct RouteMatch {
+    pub team_id: u64 = 0,
+    pub key_id: u64 = 0,
+    pub path: str = "",
+    pub stream: Option<bool> = .None,
+    pub min_body_bytes: u64 = 0,
+    pub max_body_bytes: u64 = 0,
+    pub header: str = "",
+    pub equals: str = "",
+}
+
+priv struct RouteFacts {
+    team_id: u64 = 0,
+    key_id: u64 = 0,
+    path: str,
+    stream: bool,
+    body_bytes: u64,
+}
+
+// The JSON decoder permits extra fields. Reject misspelled predicates so they
+// cannot silently turn a narrow match into a broader one.
+priv fn known_rule_keys(node: std.json.DocNode, allowed: Vec<str>) -> bool {
+    let seen = Set.new<str>()
+    let fields = node.fields()
+    loop {
+        let .Some(field) = fields.next(node) else { break }
+        let key = field.key_str()
+        if seen.contains(key) || !allowed.contains(key) { return false }
+        let _ = seen.insert(key)
+    }
+    true
+}
+
+priv fn valid_rule_fields(root: std.json.DocNode) -> bool {
+    let .Some(routes) = root.get("routes") else { return false }
+    let it = routes.elems()
+    loop {
+        let .Some(route) = it.next(routes) else { break }
+        let .Some(rules) = route.get("rules") else { continue }
+        let items = rules.elems()
+        loop {
+            let .Some(rule) = items.next(rules) else { break }
+            if !known_rule_keys(rule, ["when", "targets"]) { return false }
+            let .Some(condition) = rule.get("when") else { return false }
+            if !known_rule_keys(condition, [
+                "team_id", "key_id", "path", "stream", "min_body_bytes", "max_body_bytes", "header", "equals",
+            ]) { return false }
+        }
+    }
+    true
+}
+
+priv fn valid_route_header(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        if !is_token_char(name.byte(i)) { return false }
+    }
+    for forbidden in ["authorization", "proxy-authorization", "cookie", "x-api-key", "api-key", "x-bf-vk", "x-goog-api-key"] {
+        if std.text.eq_ignore_ascii_case(name, forbidden) { return false }
+    }
+    true
+}
+
+priv fn valid_required_headers(names: Vec<str>) -> bool {
+    for i in 0..names.len() {
+        if !valid_route_header(names[i]) { return false }
+        for j in 0..i {
+            if std.text.eq_ignore_ascii_case(names[i], names[j]) { return false }
+        }
+    }
+    true
+}
+
+priv fn required_headers_error(cfg: FileGatewayConfig, headers: str) -> Option<str> {
+    for name in cfg.required_headers {
+        if strict_request_header(headers, name).is_none() {
+            return .Some(json_error("400 Bad Request", "missing_required_header", "Expected one nonempty $name header."))
+        }
+    }
+    .None
+}
+
+priv fn valid_target_list(upstreams: Vec<UpstreamDef>, targets: Vec<RouteTarget>) -> bool {
+    if targets.is_empty() { return false }
+    let sum = 0u64
+    for target in targets {
+        if target.model.trim().is_empty() || target.weight > std.u64.MAX - sum { return false }
+        sum += target.weight
+        let found = for upstream in upstreams {
+            if upstream.name == target.upstream { break credential_covers(upstream.credentials, target.model) }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn valid_route_match(cond: RouteMatch) -> bool {
+    if cond.max_body_bytes > 0 && cond.min_body_bytes > cond.max_body_bytes { return false }
+    if !cond.path.is_empty() && !inference_path(cond.path) { return false }
+    if !cond.header.is_empty() && !valid_route_header(cond.header) { return false }
+    if cond.header.is_empty() && !cond.equals.is_empty() { return false }
+    if cond.equals != cond.equals.trim() || cond.equals.contains("\r") || cond.equals.contains("\n") { return false }
+    cond.team_id > 0 || cond.key_id > 0 || cond.stream.is_some() || !cond.path.is_empty() ||
+        cond.min_body_bytes > 0 || cond.max_body_bytes > 0 || !cond.header.is_empty()
+}
+
+priv fn route_matches(cond: RouteMatch, facts: RouteFacts, headers: str) -> bool {
+    if cond.team_id != 0 && facts.team_id != cond.team_id { return false }
+    if cond.key_id != 0 && facts.key_id != cond.key_id { return false }
+    if !cond.path.is_empty() && cond.path != facts.path { return false }
+    if cond.stream is .Some(stream) && stream != facts.stream { return false }
+    if facts.body_bytes < cond.min_body_bytes || (cond.max_body_bytes > 0 && facts.body_bytes > cond.max_body_bytes) { return false }
+    if !cond.header.is_empty() {
+        let .Some(value) = strict_request_header(headers, cond.header) else { return false }
+        if !cond.equals.is_empty() && value != cond.equals { return false }
+    }
+    true
+}
+
+priv fn weighted_primary(targets: Vec<RouteTarget>, draw: u64) -> u64 {
+    let remaining = draw
+    for i in 0..targets.len() {
+        if remaining < targets[i].weight { return i }
+        remaining -= targets[i].weight
+    }
+    0
+}
+
+// Weight affects only the first attempt. On failure each other target still
+// has one chance, in the order the operator configured.
+priv fn choose_primary(specs: Vec<RouteTarget>, move targets: Vec<ResolvedTarget>) -> Vec<ResolvedTarget>
+    needs { std.sys.Random } fails { std.sys.IoError } {
+    if targets.len() < 2 { return targets }
+    let total = 0u64
+    for spec in specs { total += spec.weight }
+    let .Some(bound) = std.rand.Bound.check(total) else { return targets }
+    let draw = std.rand.below(bound) catch {
+        std.os.Errno { .. } => fail std.sys.io(.Invalid, "routing.random")
+    }
+    let primary = weighted_primary(specs, draw)
+    promote_target(move targets, primary)
+}
+
+priv fn promote_target(move targets: Vec<ResolvedTarget>, primary: u64) -> Vec<ResolvedTarget> {
+    if primary == 0 { return targets }
+    let chosen = targets[primary].clone()
+    let pos = primary
+    while pos > 0 {
+        targets[pos] = targets[pos - 1].clone()
+        pos -= 1
+    }
+    targets[0] = chosen
+    targets
+}
+
+priv fn select_route_targets(cfg: FileGatewayConfig, canonical: str, headers: str, facts: RouteFacts,
+    move targets: Vec<ResolvedTarget>) -> Vec<ResolvedTarget>
+    needs { std.sys.Random } fails { std.sys.IoError } {
+    for route in cfg.routes {
+        if route.model != canonical { continue }
+        for rule in route.rules {
+            if route_matches(rule.when, facts, headers) {
+                let selected = resolve_target_list(cfg.upstreams, rule.targets)
+                return choose_primary(rule.targets, move selected)?
+            }
+        }
+        return choose_primary(route.targets, move targets)?
+    }
+    targets
+}
+
+test "weighted routing partitions the draw exactly, preserving zero-weight fallbacks" {
+    let targets: Vec<RouteTarget> = [
+        RouteTarget { upstream: "a", model: "one", weight: 2 },
+        RouteTarget { upstream: "b", model: "two" },
+        RouteTarget { upstream: "c", model: "three", weight: 3 },
+        RouteTarget { upstream: "d", model: "four", weight: 1 },
+    ]
+    assert weighted_primary(targets, 0) == 0
+    assert weighted_primary(targets, 1) == 0
+    assert weighted_primary(targets, 2) == 2
+    assert weighted_primary(targets, 4) == 2
+    assert weighted_primary(targets, 5) == 3
+}
+
+test "route conditions combine verified identity, request facts and unambiguous headers" {
+    let condition = RouteMatch {
+        team_id: 7, key_id: 19, path: "/v1/embeddings", min_body_bytes: 8, max_body_bytes: 8,
+        stream: .Some(false), header: "X-Zone", equals: "blue",
+    }
+    let facts = RouteFacts { team_id: 7, key_id: 19, path: "/v1/embeddings", body_bytes: 8, stream: false }
+    assert valid_route_match(condition)
+    assert route_matches(condition, facts, "x-zone: blue")
+    assert !route_matches(condition, facts, "X-Zone: blue\r\nx-zone: red")
+    assert !route_matches(condition, facts, "X-Zone: green")
+    facts.body_bytes = 9
+    assert !route_matches(condition, facts, "X-Zone: blue")
+    facts.body_bytes = 8
+    facts.key_id = 20
+    assert !route_matches(condition, facts, "X-Zone: blue")
+}

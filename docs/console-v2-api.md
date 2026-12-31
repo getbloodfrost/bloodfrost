@@ -67,7 +67,7 @@ A member's budget in a team is the ceiling multiplied by `max_keys_per_member`, 
 | `POST /api/virtual-keys/{id}/rotate` | 200 one-time secret |
 | `DELETE /api/virtual-keys/{id}` | 200 revoked Key |
 
-Create requires `team_id` and `name` and accepts the five optional policy fields below. The one-time response has shape `{"id":17,"team_id":3,"owner_user_id":2,"name":"demo","key":"<one-time secret>"}`. Refresh the list after creation or rotation. The secret and its hash are absent from list, usage and PATCH responses.
+Create requires `team_id` and `name` and accepts the six optional policy fields listed under PATCH. The one-time response has shape `{"id":17,"team_id":3,"owner_user_id":2,"name":"demo","key":"<one-time secret>"}`. Refresh the list after creation or rotation. The secret and its hash are absent from list, usage and PATCH responses.
 
 A Key has this shape.
 
@@ -79,11 +79,12 @@ A Key has this shape.
   "allowed_models":["chat"], "requests":3, "max_requests":100,
   "prompt_tokens":12, "completion_tokens":8, "total_tokens":20, "max_tokens":5000,
   "cost_microusd":104,
-  "rpm_limit":30, "rpm_used":3, "rpm_reset_at":1700000070
+  "rpm_limit":30, "rpm_used":3, "rpm_reset_at":1700000070,
+  "limits":[], "limit_usage":[]
 }
 ```
 
-PATCH accepts a subset of `name`, `max_requests`, `max_tokens`, `rpm_limit`, `expires_at`, `allowed_models`. A member can rename an owned key. Any policy edit requires a team or global admin. Omitted fields and usage counters stay unchanged. Zero clears limits or expiry. An empty model list inherits the team list. Otherwise a model must be allowed by both lists. An inactive RPM window reports zero usage and reset time. Legacy keys may have an empty prefix and zero timestamps.
+PATCH accepts any subset of `name`, `max_requests`, `max_tokens`, `rpm_limit`, `expires_at`, `allowed_models` and [`limits`](limits.md). A member can rename an owned key. Any policy edit requires a team or global admin. Omitted fields and usage counters stay unchanged. Zero clears a numeric cap or expiry. Send `"limits":[]` to remove all rolling and calendar limits from this key. Team and parent policies still apply. An empty model list inherits the team list. Otherwise a model must be allowed by both lists. An inactive RPM window reports zero usage and reset time. Legacy keys may have an empty prefix and zero timestamps.
 
 ## Playground
 
@@ -119,7 +120,15 @@ Admin writes remain synchronous and durable. The gateway flushes pending counter
 
 For `sqlite` and `file` modes, each gateway holds a `server.lock` lease in the state directory. When another gateway joins the same directory, it waits for the first gateway to drain and both switch to synchronous per-request transactions (SQLite `IMMEDIATE` or file locks) to strictly enforce shared request, RPM, and committed token ceilings across processes. In-flight token reservations remain process-local (concurrent unfinished requests on separate gateways do not see each other's in-flight reservations until completion). Stop all gateways using that directory and restart one to resume buffered operation. In `postgres` mode, OSS gateways buffer counters locally per process (flushing every 250 ms), so running multiple OSS instances against the same PostgreSQL database can overshoot tight budgets by the buffered window; multi-node HA budget coordination is provided by Bloodfrost Enterprise.
 
-A key with `max_tokens` reserves an estimate for each request in flight: a quarter of the body size plus the requested output, or 4,096 tokens when the request sets no limit. New requests return `429 token_budget_exceeded` while recorded usage plus reservations reaches the cap. The reservation ends with the request, and the reported usage is charged. When a successful upstream response reports no usage, the gateway charges an estimate instead: a quarter of the request size plus, except for embeddings, a quarter of the response size up to the requested output limit. Cache hits, failed requests and requests the client abandons are not estimated. The last admitted request can still pass the cap, because its real cost is known only at the end. Gateways that share a directory do not see each other's reservations.
+A key with `max_tokens` reserves an estimate for each request in flight: a quarter of the body size plus the requested output, or 4,096 tokens when the request sets no limit. New requests return `429 token_budget_exceeded` while recorded usage plus reservations reaches the cap. The reservation ends with the request, and the reported usage is charged. When a successful upstream response reports no usage, the gateway charges an estimate instead: a quarter of the request size plus, for text generation, a quarter of the response size up to the requested output limit. Cache hits, failed requests and requests the client abandons are not estimated. The last admitted request can still pass the cap, because its real cost is known only at the end. Gateways that share a directory do not see each other's reservations.
+
+### Rolling limits, calendar resets and customer groups
+
+See [window configuration and accounting](limits.md) for `limits`, `limit_usage` and `parent_team_id`. These policies apply in addition to the existing lifetime and RPM caps. [Routing rules and provider limits](routing-rules.md) apply after model authorization. The [inference guide](oss-coverage.md#inference-compatibility) lists the JSON endpoints and SDK paths.
+
+Use `GET /api/governance/virtual-keys/quota` with a virtual key for its [own limits and usage](limits.md#check-your-own-key). A session cannot read this endpoint. Global administrators can use [model discovery](discovery.md) to check one configured upstream.
+
+See [team prompts](prompts.md) for versioned Playground content, publishing, inference and access rules. Explicit saves persist in state, including in zero-log mode.
 
 ## Timeouts
 
@@ -183,6 +192,8 @@ Grouped views accept any name in the group. The response includes `model_aliases
 | 30d | 86400 | 30 |
 | 90d | 86400 | 90 |
 | 365d | 86400 | 365 |
+
+SQL analytics reads batches of 25,000 rows and uses published hourly rollups for covered hours where the filters permit. For large raw-only queries the gateway checks a five-second processing budget between additional pages and sets `partial` if it stops early. Older pages are grouped into histogram summaries within each chart bucket after filtering. This can set `summary.rollup_backed` even for one-hour or status-filtered charts. The batch size does not limit request or token totals.
 
 For `24h`, `7d`, `30d`, `90d`, and `365d` (alias `1y`), Bloodfrost transparently supplements retained raw logs with durable hourly rollups (stored in `analytics_rollups` in SQLite/PostgreSQL with 365-day default retention, or `analytics_rollups.json` with 90-day retention in `file` mode) with zero double-counting via monotonic `last_log_id` and non-overlapping hour cutoffs. When older hourly rollups contribute to the window, `summary.rollup_backed` is `true` and latency percentiles blend exact samples with logarithmic rollup histograms.
 

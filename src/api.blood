@@ -1,5 +1,9 @@
 namespace mini_proxy
 
+priv fn private_json_response(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nCache-Control: no-store\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
 pub fn json_response(status: str, body: str) -> str {
     "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
 }

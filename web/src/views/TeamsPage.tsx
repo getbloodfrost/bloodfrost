@@ -1,7 +1,8 @@
 import { useState, type FormEvent, type JSX } from "react";
 import { getRouteApi, Link, useNavigate } from "@tanstack/react-router";
-import { Pencil, Plus, Trash2, UserMinus, UserPlus, Users } from "lucide-react";
+import { Pencil, Plus, RefreshCw, Trash2, UserMinus, UserPlus, Users } from "lucide-react";
 import { ModelPicker } from "@/components/ModelPicker";
+import { LimitEditor, LimitUsage, limitDrafts, limitPatch, parentChoices, validateLimits } from "@/components/UsageLimits";
 import { ConfirmDialog } from "@/components/ui/alert-dialog";
 import { Mono, RoleBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -42,6 +43,17 @@ const limits = [
 ] as const;
 
 function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () => void; onSaved: (team: Team) => void }): JSX.Element {
+  const teamsQuery = useTeams();
+  const teams = teamsQuery.data ?? [];
+  const current = teams.find(item => item.id === team?.id);
+  const parents = parentChoices(teams, team?.id);
+  const hasChildren = !!team && teams.some(item => item.parent_team_id === team.id);
+  const [parent, setParent] = useState(team?.parent_team_id ?? 0);
+  const [windows, setWindows] = useState(() => limitDrafts(team?.limits));
+  const validated = validateLimits(windows).limits;
+  const customer = parents.find(item => item.id === parent);
+  const invalidParent = !!parent && !customer;
+  const [checking, setChecking] = useState(false);
   const catalog = useModels().data ?? emptyCatalog;
   const mcp = useProviders().data?.mcp_servers ?? [];
   const createTeam = useCreateTeamMutation();
@@ -57,40 +69,79 @@ function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () =
   const [models, setModels] = useState(team?.allowed_models ?? []);
   const selected = catalog.grants(models);
   const [error, setError] = useState("");
-  const pending = createTeam.isPending || updateTeam.isPending;
+  const pending = checking || createTeam.isPending || updateTeam.isPending;
   const options = [...catalog.names, ...(mcp.length ? ["mcp:*", ...mcp.map((server) => `mcp:${server.name}`)] : [])];
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || !validated || invalidParent || pending) return;
+    const form = event.currentTarget;
     setError("");
     const body = { name: name.trim(), allowed_models: models, members_can_create_keys: allowed, ...policy };
     try {
-      const saved = team ? await updateTeam.mutateAsync({ id: team.id, ...body }) : await createTeam.mutateAsync(body);
+      let saved: Team;
+      if (team) {
+        setChecking(true);
+        const latest = (await teamsQuery.refetch({ throwOnError: true })).data?.find(item => item.id === team.id);
+        if (!form.isConnected) return;
+        const changes = limitPatch(team.limits, latest?.limits, validated);
+        const parentChanged = parent !== (team.parent_team_id ?? 0);
+        // The existing team update also writes the member policy and model list.
+        // Check these fields independently of frequently changing usage counters.
+        if (!latest || !changes || (parentChanged && team.parent_team_id !== latest.parent_team_id) ||
+            latest.name !== team.name || latest.members_can_create_keys !== team.members_can_create_keys ||
+            limits.some(([field]) => team[field] !== latest[field]) ||
+            JSON.stringify(team.allowed_models) !== JSON.stringify(latest.allowed_models)) {
+          setError("Team settings changed. Reopen this team to review them.");
+          return;
+        }
+        saved = await updateTeam.mutateAsync({
+          id: team.id, ...body, ...changes, ...(parentChanged ? { parent_team_id: parent } : {}),
+        });
+      } else {
+        saved = await createTeam.mutateAsync({ ...body, parent_team_id: parent, limits: validated });
+      }
       toast(team ? "Team updated" : "Team created", "success");
       onSaved(saved);
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setChecking(false);
     }
   };
 
   return (
-    <form className="space-y-3" onSubmit={(event) => void submit(event)}>
-      <FormError message={error} />
+    <form className="space-y-3" onSubmit={(event) => void submit(event)} aria-busy={pending}>
       <Field label="Team name">
-        {(field) => <Input {...field} autoFocus required maxLength={120} placeholder="Engineering" value={name} onChange={(event) => setName(event.target.value)} />}
+        {(field) => <Input {...field} disabled={pending} autoFocus required maxLength={120} placeholder="Engineering" value={name} onChange={(event) => setName(event.target.value)} />}
       </Field>
+      <Field
+        label="Parent team"
+        hint={hasChildren ? "Move the child teams first. Only one parent level is allowed." : "A top-level team acts as a customer. Its usage limits cover all child teams."}
+        error={invalidParent ? "Choose an available parent or detach this team." : undefined}
+      >
+        {field => (
+          <Select {...field} value={parent} disabled={pending || (hasChildren && !parent)} onChange={event => setParent(Number(event.target.value))}>
+            <option value={0}>No parent · top-level team</option>
+            {invalidParent && <option value={parent} disabled>Unavailable parent</option>}
+            {parents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </Select>
+        )}
+      </Field>
+      {customer && <LimitUsage scope={customer} title={`Shared customer limits · ${customer.name}`} />}
       <div className="space-y-1">
         <div className="flex items-baseline justify-between">
           <span className="text-table font-medium">Allowed models</span>
           <span className="text-meta text-muted">{selected.length} selected</span>
         </div>
-        <ModelPicker label="Allowed models" catalog={catalog} options={options} selected={selected} onChange={setModels} allowCustom />
+        <ModelPicker label="Allowed models" catalog={catalog} options={options} selected={selected} onChange={setModels} allowCustom disabled={pending} />
         <p className="text-meta text-muted">
           {models.length ? "Keys in this team can never call anything outside this list." : "With nothing selected, keys in this team cannot call any model."}
         </p>
       </div>
-      <fieldset className="space-y-2 border-t border-border pt-3">
+      {current && <LimitUsage scope={current} title="Current team limits" />}
+      <LimitEditor rows={windows} onChange={setWindows} team disabled={pending} />
+      <fieldset className="space-y-2 border-t border-border pt-3" disabled={pending}>
         <legend className="pr-2 text-table font-semibold">Member key policy</legend>
         <label className="flex items-center gap-2 text-table">
           <input type="checkbox" className="size-4 accent-primary" checked={allowed} onChange={(event) => setAllowed(event.target.checked)} />
@@ -110,9 +161,10 @@ function TeamForm({ team, onClose, onSaved }: { team: Team | null; onClose: () =
           Blank or zero means unlimited. New member keys inherit these limits. Members can choose lower limits. Team and global admins are exempt.
         </p>
       </fieldset>
+      <FormError message={error} />
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
-        <Button type="submit" variant="primary" disabled={!name.trim() || pending}>
+        <Button type="submit" variant="primary" disabled={!name.trim() || pending || !validated || invalidParent}>
           {pending ? "Saving…" : team ? "Save team" : "Create team"}
         </Button>
       </DialogActions>
@@ -191,6 +243,8 @@ export function TeamsPage(): JSX.Element {
 
   const teams = teamsQuery.data ?? [];
   const open = teams.find((team) => team.id === search.team);
+  const parent = admin && open?.parent_team_id ? teams.find(team => team.id === open.parent_team_id) : undefined;
+  const children = admin && open ? teams.filter(team => team.parent_team_id === open.id) : [];
   const myRole = (team: Team) => team.members.find((member) => member.user_id === user?.id)?.role;
   // The gateway hides teammates from plain members, so only wider roles get a count.
   const seesMembers = (team: Team) => admin || myRole(team) === "admin";
@@ -352,11 +406,37 @@ export function TeamsPage(): JSX.Element {
                 { label: "Your role", value: myRole(open) === "admin" ? "Team admin" : myRole(open) ? "Member" : "Not a member" },
               ]}
             />
-            <div className="flex gap-4 text-table">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-table">
               <Link to="/keys" search={{ team_id: open.id }} className="text-frost hover:underline">View keys</Link>
               <Link to="/logs" search={{ team_id: open.id }} className="text-frost hover:underline">View requests</Link>
               <Link to="/analytics" search={{ team_id: open.id }} className="text-frost hover:underline">View analytics</Link>
             </div>
+            {parent && (
+              <p className="text-table [overflow-wrap:anywhere]">
+                Parent team · <Link to="/teams" search={{ team: parent.id }} className="text-frost hover:underline">{parent.name}</Link>
+              </p>
+            )}
+            {children.length > 0 && (
+              <section>
+                <h3 className="text-table font-semibold">Child teams</h3>
+                <p className="text-meta text-muted">These teams share this customer's usage limits.</p>
+                <ul className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-table">
+                  {children.map(child => (
+                    <li key={child.id} className="min-w-0 [overflow-wrap:anywhere]">
+                      <Link to="/teams" search={{ team: child.id }} className="text-frost hover:underline">{child.name}</Link>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            <LimitUsage scope={open} title="Team usage limits" />
+            {parent && <LimitUsage scope={parent} title={`Shared customer limits · ${parent.name}`} />}
+            {admin && (open.limits?.length || parent?.limits?.length) ? (
+              <Button size="sm" disabled={teamsQuery.isFetching} onClick={() => void teamsQuery.refetch()}>
+                <RefreshCw aria-hidden="true" />
+                {teamsQuery.isFetching ? "Refreshing…" : "Refresh usage"}
+              </Button>
+            ) : null}
             <section>
               <h3 className="mb-1.5 text-table font-semibold">Allowed models</h3>
               {open.allowed_models.length ? (

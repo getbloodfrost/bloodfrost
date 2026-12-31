@@ -184,24 +184,28 @@ priv fn fold_log_entry(mut store: RollupStore, log: RequestLog) {
             cache_status: log.cache_status.clone(),
         })
     }
-    ensure_hist_len(mut store.entries[at].latency_hist)
-    store.entries[at].requests = saturating_add_u64(store.entries[at].requests, 1)
+    accumulate_rollup(mut store.entries[at], log)
+}
+
+priv fn accumulate_rollup(mut entry: RollupEntry, log: RequestLog) {
+    ensure_hist_len(mut entry.latency_hist)
+    entry.requests = saturating_add_u64(entry.requests, 1)
     if is_log_error(log) {
-        store.entries[at].errors = saturating_add_u64(store.entries[at].errors, 1)
+        entry.errors = saturating_add_u64(entry.errors, 1)
     }
-    store.entries[at].failovers = saturating_add_u64(store.entries[at].failovers, log.failovers)
+    entry.failovers = saturating_add_u64(entry.failovers, log.failovers)
     if log.cache_status == "hit" {
-        store.entries[at].cache_hits = saturating_add_u64(store.entries[at].cache_hits, 1)
+        entry.cache_hits = saturating_add_u64(entry.cache_hits, 1)
     }
-    store.entries[at].prompt_tokens = saturating_add_u64(store.entries[at].prompt_tokens, log.prompt_tokens)
-    store.entries[at].completion_tokens = saturating_add_u64(store.entries[at].completion_tokens, log.completion_tokens)
-    store.entries[at].total_tokens = saturating_add_u64(store.entries[at].total_tokens, log.total_tokens)
-    store.entries[at].cost_microusd = saturating_add_u64(store.entries[at].cost_microusd, log.cost_microusd)
+    entry.prompt_tokens = saturating_add_u64(entry.prompt_tokens, log.prompt_tokens)
+    entry.completion_tokens = saturating_add_u64(entry.completion_tokens, log.completion_tokens)
+    entry.total_tokens = saturating_add_u64(entry.total_tokens, log.total_tokens)
+    entry.cost_microusd = saturating_add_u64(entry.cost_microusd, log.cost_microusd)
     if has_latency_sample(log) {
-        store.entries[at].latency_sum_ms = saturating_add_u64(store.entries[at].latency_sum_ms, log.latency_ms)
-        store.entries[at].latency_samples = saturating_add_u64(store.entries[at].latency_samples, 1)
+        entry.latency_sum_ms = saturating_add_u64(entry.latency_sum_ms, log.latency_ms)
+        entry.latency_samples = saturating_add_u64(entry.latency_samples, 1)
         let bucket = latency_hist_bucket(log.latency_ms)
-        store.entries[at].latency_hist[bucket] = saturating_add_u64(store.entries[at].latency_hist[bucket], 1)
+        entry.latency_hist[bucket] = saturating_add_u64(entry.latency_hist[bucket], 1)
     }
 }
 
