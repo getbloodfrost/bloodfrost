@@ -357,7 +357,16 @@ priv fn fetch_upstream_bounded(
         }
         match poll_peer_or_client(client, conn, mut poller, mut events, window) {
             .Waiting => continue,
-            .ClientGone => return (conn, .Stop),
+            .ClientGone => {
+                capture.status = response.status
+                capture.response_bytes = response.response_bytes
+                if !decoded.is_empty() {
+                    if (try std.text.from_utf8_slice(decoded.view_of())) is .Ok(partial) {
+                        capture.latest = extract_usage(partial)
+                    }
+                }
+                return (conn, .Stop)
+            }
             .TimedOut => return (conn, .Retry),
             .Ready => {}
         }

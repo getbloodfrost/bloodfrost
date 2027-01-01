@@ -5,6 +5,9 @@ All notable changes to Bloodfrost follow [Conventional Commits](https://www.conv
 ## Unreleased
 
 ### Security
+- Clients that disconnect after the upstream begins a successful response without reporting final usage are now charged the fallback token/cost estimate instead of zero.
+- Disabling or demoting an administrator now immediately revokes their pending invitations (and any active impersonation sessions), and invitation lookup/acceptance re-checks inviter standing.
+- Per-member RPM caps are now enforced at request admission across all of a member's keys in the team regardless of key creation order.
 - Ambiguous request framing is refused: bare CR or LF, folded headers, invalid header names, repeated or malformed `Content-Length`, and `Content-Length` with `Transfer-Encoding` return 400. `Transfer-Encoding` alone returns 501.
 - Streaming clients can no longer turn off usage reporting with `stream_options`, and successful responses without usage are charged an estimate.
 - Plugin route overrides never carry another upstream's credentials. Plugin-authenticated requests obey team model allowlists and appear in request logs. `on_audit` now receives every committed audit entry.

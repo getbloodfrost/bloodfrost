@@ -234,7 +234,7 @@ jobs:
           python3 scripts/test_analytics_scale.py "${RUNNER_TEMP}/bloodfrost"
           python3 scripts/test_analytics_window.py "${RUNNER_TEMP}/bloodfrost"
           python3 scripts/test_oss_endpoints.py "${RUNNER_TEMP}/bloodfrost"
-          for test in limits import_windows routing_rules semantic_cache mcp_catalog ctl prompts quota deployments discovery credential_pools; do
+          for test in limits governance_security import_windows routing_rules semantic_cache mcp_catalog ctl prompts quota deployments discovery credential_pools; do
             python3 "scripts/test_${test}.py" --binary "${RUNNER_TEMP}/bloodfrost"
           done
 
