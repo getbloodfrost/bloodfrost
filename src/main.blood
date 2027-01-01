@@ -479,11 +479,32 @@ priv fn playground_body(body: str) -> Option<(u64, str)> {
     .Some((id, out))
 }
 
-// Charge an estimate when a successful upstream response reports no usage, so
-// a capped key cannot spend without being counted.
+// Charge an estimate when a successful upstream response (including one
+// abandoned by the client after upstream began responding) reports no final
+// usage, so a capped key cannot spend without being counted.
 priv fn missing_usage_fallback(endpoint: str, body: str, outcome: ForwardOutcome) -> Option<TokenUsage> {
-    if !outcome.forwarded || outcome.status >= 400 { return .None }
-    if outcome.cache is .Hit || outcome.usage.is_some() { return .None }
+    if outcome.status < 200 || outcome.status >= 400 { return .None }
+    if outcome.cache is .Hit { return .None }
+    if outcome.usage is .Some(reported) {
+        // An interrupted stream can carry partial usage (for example Anthropic's
+        // message_start input count before message_delta reports output tokens).
+        if outcome.forwarded || reported.completion_tokens > 0 || outcome.response_bytes == 0 { return .None }
+        if media_endpoint(endpoint) || count_only_endpoint(endpoint) { return .None }
+        if endpoint == "/v1/embeddings" || endpoint == "/v1/moderations" ||
+            endpoint == "/v1/rerank" || endpoint == "/v1/decisions" { return .None }
+        let estimate = estimate_request_tokens(endpoint, body)
+        let completion_tokens = outcome.response_bytes / 4
+        if estimate.output_limit > 0 && completion_tokens > estimate.output_limit {
+            completion_tokens = estimate.output_limit
+        }
+        if completion_tokens == 0 { return .None }
+        return .Some(TokenUsage {
+            prompt_tokens: reported.prompt_tokens,
+            completion_tokens: completion_tokens,
+            total_tokens: sat_add_u64(reported.prompt_tokens, completion_tokens),
+        })
+    }
+    if !outcome.forwarded && outcome.response_bytes == 0 { return .None }
     if media_endpoint(endpoint) || count_only_endpoint(endpoint) { return .Some(TokenUsage {}) }
     let estimate = estimate_request_tokens(endpoint, body)
     // Vectors are not generated tokens. Stream framing inflates the byte count,
@@ -1553,11 +1574,44 @@ test "missing usage fallback is conservative and excludes hits and errors" {
         cache: .Miss, response_bytes: 40,
     }
     assert missing_usage_fallback("/v1/chat/completions", "12345678", known).is_none()
-    let cancelled = ForwardOutcome {
-        forwarded: false, status: 200, usage: .None, failovers: 0,
+    let pre_header_cancel = ForwardOutcome {
+        forwarded: false, status: 0, usage: .None, failovers: 0,
+        cache: .Miss, response_bytes: 0,
+    }
+    assert missing_usage_fallback("/v1/chat/completions", "12345678", pre_header_cancel).is_none()
+    let error_cancel = ForwardOutcome {
+        forwarded: false, status: 500, usage: .None, failovers: 0,
         cache: .Miss, response_bytes: 40,
     }
-    assert missing_usage_fallback("/v1/chat/completions", "12345678", cancelled).is_none()
+    assert missing_usage_fallback("/v1/chat/completions", "12345678", error_cancel).is_none()
+    let empty_cancel = ForwardOutcome {
+        forwarded: false, status: 200, usage: .None, failovers: 0,
+        cache: .Miss, response_bytes: 0,
+    }
+    assert missing_usage_fallback("/v1/chat/completions", "12345678", empty_cancel).is_none()
+    let abandoned_after_content = ForwardOutcome {
+        forwarded: false, status: 200, usage: .None, failovers: 0,
+        cache: .Miss, response_bytes: 2000,
+    }
+    let .Some(abandoned_usage) = missing_usage_fallback("/v1/chat/completions", "{\"max_tokens\":100}", abandoned_after_content) else {
+        assert false
+        return
+    }
+    assert abandoned_usage.prompt_tokens > 0
+    assert abandoned_usage.completion_tokens == 100
+    assert abandoned_usage.total_tokens == abandoned_usage.prompt_tokens + 100
+    let partial_stream = ForwardOutcome {
+        forwarded: false, status: 200,
+        usage: .Some(TokenUsage { prompt_tokens: 50, completion_tokens: 0, total_tokens: 50 }),
+        failovers: 0, cache: .Bypass, response_bytes: 400,
+    }
+    let .Some(partial_usage) = missing_usage_fallback("/v1/messages", "{\"max_tokens\":200}", partial_stream) else {
+        assert false
+        return
+    }
+    assert partial_usage.prompt_tokens == 50
+    assert partial_usage.completion_tokens == 100
+    assert partial_usage.total_tokens == 150
 }
 
 test "missing usage estimates ignore vectors and respect the output cap" {

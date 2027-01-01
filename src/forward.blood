@@ -746,6 +746,14 @@ priv fn fail_translated_response(client: std.os.Fd, move conn: UpstreamConn, mut
     (conn, .Done)
 }
 
+priv fn capture_translated_sse_usage(mode: TranslateMode, oa_to_ant: OpenAiToAnthropicSse, ant_to_oa: AnthropicToOpenAiSse, mut capture: UsageCapture) {
+    capture.latest = match mode {
+        .AnthropicToOpenAi => openai_to_anthropic_sse_usage(oa_to_ant),
+        .OpenAiToAnthropic => anthropic_to_openai_sse_usage(ant_to_oa),
+        .Passthrough => .None,
+    }
+}
+
 priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, initial: std.bytes.Bytes, mode: TranslateMode, public_model: str, client_wants_stream: bool, mut capture: UsageCapture) -> (UpstreamConn, AttemptResult)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     reset_usage_capture(mut capture)
@@ -786,13 +794,19 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
                     .Passthrough => "",
                 }
                 body_buf.clear()
-                if !send_http_chunk(client, emitted) { return (conn, .Stop) }
+                if !send_http_chunk(client, emitted) {
+                    capture_translated_sse_usage(mode, oa_to_ant, ant_to_oa, mut capture)
+                    return (conn, .Stop)
+                }
             }
         }
         if done { break }
         match poll_peer_or_client(client, conn, mut poller, mut events, window) {
             .Waiting => continue,
-            .ClientGone => return (conn, .Stop),
+            .ClientGone => {
+                if sse_started { capture_translated_sse_usage(mode, oa_to_ant, ant_to_oa, mut capture) }
+                return (conn, .Stop)
+            }
             .TimedOut => return fail_translated_response(client, move conn, mut capture, sse_started),
             .Ready => {}
         }
@@ -828,14 +842,10 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
             .OpenAiToAnthropic => finish_anthropic_to_openai_sse(mut ant_to_oa),
             .Passthrough => "",
         }
+        capture_translated_sse_usage(mode, oa_to_ant, ant_to_oa, mut capture)
         if !send_http_chunk(client, tail) { return (conn, .Stop) }
         if !send_plain_str_deadline(client, "0\r\n\r\n", CLIENT_WRITE_TIMEOUT_MS) {
             return (conn, .Stop)
-        }
-        capture.latest = match mode {
-            .AnthropicToOpenAi => openai_to_anthropic_sse_usage(oa_to_ant),
-            .OpenAiToAnthropic => anthropic_to_openai_sse_usage(ant_to_oa),
-            .Passthrough => .None,
         }
         return (conn, .Done)
     }
