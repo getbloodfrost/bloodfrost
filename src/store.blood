@@ -36,6 +36,7 @@ pub struct Invitation {
     pub team_ids: Vec<u64> = [],
     pub token_hash: str,
     pub created_by: str,
+    pub created_by_user_id: u64 = 0,
     pub created_at: u64 = 0,
     pub expires_at: u64 = 0,
     pub accepted_at: u64 = 0,

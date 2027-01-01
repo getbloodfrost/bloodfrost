@@ -190,6 +190,31 @@ priv fn member_cap(per_key: u64, slots: u64) -> u64 {
     if slots == 0 { 0 } else if per_key > std.u64.MAX / slots { std.u64.MAX } else { per_key * slots }
 }
 
+priv fn is_governed_member(state: GatewayState, team: Team, owner_id: u64) -> bool {
+    if owner_id == 0 { return false }
+    let .Some(user) = session_user(state, owner_id) else { return false }
+    !is_admin(user.role) && team_member_role(team, owner_id) != .Some("admin")
+}
+
+priv fn member_rpm_cap(team: Team) -> u64 {
+    if team.default_key_rpm_limit == 0 { return 0 }
+    let slots = if team.max_keys_per_member > 0 { team.max_keys_per_member } else { 1u64 }
+    member_cap(team.default_key_rpm_limit, slots)
+}
+
+// Total requests already admitted in currently open 60-second windows across
+// all of the member's keys in this team (active and revoked).
+priv fn member_open_rpm_used(state: GatewayState, team_id: u64, owner_id: u64, now: u64) -> u64 {
+    let used = 0u64
+    for key in state.keys {
+        if key.team_id != team_id || key.owner_user_id != owner_id { continue }
+        if key.window_count > 0 && now < sat_add_u64(key.window_start, 60) {
+            used = sat_add_u64(used, key.window_count)
+        }
+    }
+    used
+}
+
 // The member's latest open rate window and the requests left for one more key.
 // Usage of revoked keys counts until its window closes, whichever key it was on.
 priv fn member_window(state: GatewayState, team: Team, owner: u64) -> Option<(u64, u64)>
@@ -212,16 +237,8 @@ priv fn member_window(state: GatewayState, team: Team, owner: u64) -> Option<(u6
             used = sat_add_u64(used, key.window_count)
         }
     }
-    let cap = member_cap(per_key, if slots > 0 { slots } else { 1u64 })
+    let cap = member_rpm_cap(team)
     .Some((start, if used >= cap { 0u64 } else { cap - used }))
-}
-
-// A replacement key continues the open window instead of starting a fresh one.
-priv fn inherit_member_window(state: GatewayState, team: Team, mut key: VirtualKey) needs { std.sys.Clock } {
-    let .Some((start, left)) = member_window(state, team, key.owner_user_id) else { return }
-    if start == 0 || key.rpm_limit <= left { return }
-    key.window_start = start
-    key.window_count = key.rpm_limit - left
 }
 
 // A revoked key that never served a request holds no usage to account for.
@@ -383,9 +400,13 @@ test "a revoked key cannot bypass the member RPM window" {
     }
 }
 
-test "a replacement key inherits the open RPM window" {
+test "a replacement key shares the open RPM window at admission" {
     provide { std.sys.Clock.Live } {
         let state = member_policy_state(0, 0, 10)
+        let member = make_user(7, NewUser { email: "member@example.test", password: "password123", role: "member" }, "salt")
+        state.users.push(member)
+        state.teams[0].allowed_models = ["chat"]
+        state.teams[0].members = [TeamMember { user_id: 7, role: "member" }]
         let start = now_epoch_secs()
         state.keys[0].owner_user_id = 7
         state.keys[0].revoked = true
@@ -396,13 +417,62 @@ test "a replacement key inherits the open RPM window" {
         let key = make_virtual_key(3, 10, "replacement", "bfrost_new")
         key.owner_user_id = 7
         key.rpm_limit = limits.rpm_limit
-        inherit_member_window(state, state.teams[0], mut key)
-        assert key.window_start == start && key.window_count == 9
-        // One request is left, then the member waits for the window to close.
-        let (first, window, count) = rpm_allows(key.rpm_limit, key.window_start, key.window_count, start)
-        assert first
-        assert !rpm_allows(key.rpm_limit, window, count, start).0
-        assert rpm_allows(key.rpm_limit, window, count, start + 60).0
+        state.keys.push(key)
+        let req = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat" }
+        // One request is left across the member's open window, then admission blocks.
+        assert admit_key(mut state, req, 1).status == 200
+        let blocked = admit_key(mut state, req, 1)
+        assert blocked.status == 429 && blocked.error == "rpm_exceeded"
+        // Once the revoked key's window closes, the remaining capacity returns.
+        state.keys[0].window_start = start - 60
+        assert admit_key(mut state, req, 1).status == 200
+    }
+}
+
+test "pre-created member keys share the team member RPM cap at admission" {
+    provide { std.sys.Clock.Live } {
+        let state = member_policy_state(0, 0, 5)
+        let member = make_user(7, NewUser { email: "member@example.test", password: "password123", role: "member" }, "salt")
+        let other = make_user(8, NewUser { email: "other@example.test", password: "password123", role: "member" }, "salt")
+        let admin = make_user(9, NewUser { email: "admin@example.test", password: "password123", role: "admin" }, "salt")
+        state.users = [member, other, admin]
+        state.teams[0].max_keys_per_member = 0
+        state.teams[0].allowed_models = ["chat"]
+        state.teams[0].members = [
+            TeamMember { user_id: 7, role: "member" },
+            TeamMember { user_id: 8, role: "member" },
+        ]
+        state.keys = []
+        // Member pre-creates six keys before sending any traffic.
+        for i in 0u64..6u64 {
+            let limits = VirtualKeyRequest { team_id: 10, name: "k$i" }
+            assert apply_member_policy(state, 0, 7, mut limits).is_none()
+            let key = make_virtual_key(i + 1, 10, "k$i", "bfrost_k$i")
+            key.owner_user_id = 7
+            key.rpm_limit = limits.rpm_limit
+            state.keys.push(key)
+        }
+        let other_key = make_virtual_key(20, 10, "other", "bfrost_other")
+        other_key.owner_user_id = 8
+        other_key.rpm_limit = 5
+        state.keys.push(other_key)
+        let admin_key = make_virtual_key(21, 10, "admin", "bfrost_admin")
+        admin_key.owner_user_id = 9
+        admin_key.rpm_limit = 0
+        state.keys.push(admin_key)
+
+        let req = AdmissionRequest { endpoint: "/v1/chat/completions", model: "chat" }
+        // Five requests spread across five distinct keys exhaust the 5 RPM member cap.
+        for i in 0u64..5u64 {
+            assert admit_key(mut state, req, i).status == 200
+        }
+        let sixth = admit_key(mut state, req, 5)
+        assert sixth.status == 429 && sixth.error == "rpm_exceeded"
+        // Another member in the same team and global admins are unaffected.
+        assert admit_key(mut state, req, 6).status == 200
+        for _ in 0u64..7u64 {
+            assert admit_key(mut state, req, 7).status == 200
+        }
     }
 }
 
@@ -485,6 +555,10 @@ priv fn set_user_role(dir: str, headers: str, body: str, id: u64) -> str
                 return json_error("409 Conflict", "last_admin", "At least one global administrator must remain enabled.")
             }
             state.users[i].role = request.role.clone()
+            if !is_admin(request.role) {
+                state.sessions.retain({ session => session.impersonated_by_user_id != id })
+                revoke_user_invitations(mut state, id, actor.email, "inviter_demoted")
+            }
             add_audit(mut state, AuditDetails {
                 actor: actor.email.clone(), action: "user.role_update", target: decimal(id), detail: request.role.clone(),
             })
