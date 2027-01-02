@@ -46,7 +46,7 @@ priv fn recv_plain_deadline(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: 
         let queued = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
         match queued {
             .Ok(count) => return if count == 0 { .Eof } else { .Data { count: count } },
-            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {},
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {},
             .Err(_) => return .Error,
         }
         let poller = std.sys.Poll.open() catch {
@@ -361,14 +361,14 @@ priv fn upstream_poll_deregister(conn: UpstreamConn, mut poller: std.sys.Poller)
 
 priv fn upstream_wants_write(conn: UpstreamConn) -> bool {
     match conn {
-        .Plain { .. } => false,
+        .Plain => false,
         .Tls { stream } => stream.wants_write(),
     }
 }
 
 priv fn upstream_has_buffered(conn: UpstreamConn) -> bool {
     match conn {
-        .Plain { .. } => false,
+        .Plain => false,
         .Tls { stream } => stream.buffered_read() > 0,
     }
 }
@@ -542,7 +542,7 @@ priv fn tls_write_all(move stream: tls.io.Stream, data: [u8], timer: std.time.Ti
                 if !wait_tls_writable(stream, timer, timeout_ms) { return (stream, false) }
             }
             .Ended => return (stream, false),
-            .Failed { .. } => return (stream, false),
+            .Failed => return (stream, false),
         }
     }
     loop {
@@ -552,7 +552,7 @@ priv fn tls_write_all(move stream: tls.io.Stream, data: [u8], timer: std.time.Ti
             .Pending => {
                 if !wait_tls_writable(stream, timer, timeout_ms) { return (stream, false) }
             }
-            .Failed { .. } => return (stream, false),
+            .Failed => return (stream, false),
         }
     }
 }
@@ -598,7 +598,7 @@ priv fn upstream_recv(move conn: UpstreamConn, mut buf: std.bytes.Bytes) -> (Ups
                 .Moved { n } => RecvStatus.Data { count: n },
                 .Blocked => RecvStatus.Blocked,
                 .Ended => RecvStatus.Eof,
-                .Failed { .. } => RecvStatus.Error,
+                .Failed => RecvStatus.Error,
             }
             (.Tls { stream: next_stream }, status)
         }
@@ -725,7 +725,7 @@ test "tls ServerName and TrustStore validate SNI hostnames" {
         assert false
         return
     }
-    assert sni == tls.ServerName.Dns { name: "api.anthropic.com" }
+    assert sni == .Dns { name: "api.anthropic.com" }
     let store = tls.TrustStore.new()
     assert store.len() == 0
 }

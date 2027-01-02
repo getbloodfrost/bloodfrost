@@ -43,7 +43,7 @@ The commercial boundary covers organization-wide identity provisioning and polic
 
 ## Reproduce the release checks
 
-Build the current console before building the gateway. Run these commands from the repository root with Bun and Blood 0.0.28 installed.
+Build the current console before building the gateway. Run these commands from the repository root with Bun and Blood 0.0.30 installed.
 
 ```sh
 bun install --cwd web --frozen-lockfile

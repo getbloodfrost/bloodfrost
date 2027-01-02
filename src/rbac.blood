@@ -401,7 +401,7 @@ test "a revoked key cannot bypass the member RPM window" {
 }
 
 test "a replacement key shares the open RPM window at admission" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, crypto.awslc.Sys, crypto.awslc.Live } {
         let state = member_policy_state(0, 0, 10)
         let member = make_user(7, NewUser { email: "member@example.test", password: "password123", role: "member" }, "salt")
         state.users.push(member)
@@ -430,7 +430,7 @@ test "a replacement key shares the open RPM window at admission" {
 }
 
 test "pre-created member keys share the team member RPM cap at admission" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, crypto.awslc.Sys, crypto.awslc.Live } {
         let state = member_policy_state(0, 0, 5)
         let member = make_user(7, NewUser { email: "member@example.test", password: "password123", role: "member" }, "salt")
         let other = make_user(8, NewUser { email: "other@example.test", password: "password123", role: "member" }, "salt")

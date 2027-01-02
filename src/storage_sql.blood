@@ -169,45 +169,45 @@ priv fn sanitize_log_for_sql(log: RequestLog) -> RequestLog {
 
 priv fn is_transient_storage_err(err: StorageError) -> bool {
     match err {
-        StorageError.Io(_) => true,
-        StorageError.Decode(_) | StorageError.Config(_) => false,
-        StorageError.Sql(e) => match e {
-            sql.Error.Connection
-            | sql.Error.Busy
-            | sql.Error.Timeout
-            | sql.Error.Transaction
-            | sql.Error.Internal => true,
-            sql.Error.UniqueViolation
-            | sql.Error.ForeignKeyViolation
-            | sql.Error.Constraint
-            | sql.Error.Syntax { .. }
-            | sql.Error.NotFound
-            | sql.Error.Decode
-            | sql.Error.MigrationMismatch { .. }
-            | sql.Error.Usage => false,
+        .Io(_) => true,
+        .Decode(_) | .Config(_) => false,
+        .Sql(e) => match e {
+            .Connection
+            | .Busy
+            | .Timeout
+            | .Transaction
+            | .Internal => true,
+            .UniqueViolation
+            | .ForeignKeyViolation
+            | .Constraint
+            | .Syntax { .. }
+            | .NotFound
+            | .Decode
+            | .MigrationMismatch { .. }
+            | .Usage => false,
         }
     }
 }
 
 priv fn format_storage_error(err: StorageError) -> str {
     match err {
-        StorageError.Io(_) => "filesystem or I/O error",
-        StorageError.Decode(msg) => msg.clone(),
-        StorageError.Config(msg) => msg.clone(),
-        StorageError.Sql(e) => match e {
-            sql.Error.Connection => "database connection failed",
-            sql.Error.Busy => "database busy",
-            sql.Error.Timeout => "database request timed out",
-            sql.Error.UniqueViolation => "database unique constraint violation",
-            sql.Error.ForeignKeyViolation => "database foreign key constraint violation",
-            sql.Error.Constraint => "database constraint violation",
-            sql.Error.Syntax { .. } => "database SQL syntax error",
-            sql.Error.NotFound => "database record not found",
-            sql.Error.Decode => "database row decode error",
-            sql.Error.Transaction => "database transaction error",
-            sql.Error.MigrationMismatch { .. } => "database schema migration mismatch",
-            sql.Error.Usage => "invalid database query usage",
-            sql.Error.Internal => "internal database driver error",
+        .Io(_) => "filesystem or I/O error",
+        .Decode(msg) => msg.clone(),
+        .Config(msg) => msg.clone(),
+        .Sql(e) => match e {
+            .Connection => "database connection failed",
+            .Busy => "database busy",
+            .Timeout => "database request timed out",
+            .UniqueViolation => "database unique constraint violation",
+            .ForeignKeyViolation => "database foreign key constraint violation",
+            .Constraint => "database constraint violation",
+            .Syntax { .. } => "database SQL syntax error",
+            .NotFound => "database record not found",
+            .Decode => "database row decode error",
+            .Transaction => "database transaction error",
+            .MigrationMismatch { .. } => "database schema migration mismatch",
+            .Usage => "invalid database query usage",
+            .Internal => "internal database driver error",
         }
     }
 }
@@ -398,14 +398,14 @@ priv fn sql_run_migrations()
             .Ok(_) => return,
             .Err(e) => {
                 let retryable = match e {
-                    sql.Error.UniqueViolation
-                    | sql.Error.Busy
-                    | sql.Error.Transaction
-                    | sql.Error.Internal => true,
+                    .UniqueViolation
+                    | .Busy
+                    | .Transaction
+                    | .Internal => true,
                     _ => false,
                 }
                 if !retryable || attempt == 5 {
-                    fail StorageError.Sql(e)
+                    fail .Sql(e)
                 }
             }
         }
@@ -417,23 +417,23 @@ priv fn sql_ensure_meta_rows(now_secs: u64)
     let now_i = u64_to_sql_i64(now_secs)
     let empty_json = std.json.encode(empty_state())
     let _ = sql"INSERT INTO storage_meta (key, value_i64, value_text) VALUES ('next_log_id', 0, '') ON CONFLICT (key) DO NOTHING".exec() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let _ = sql"INSERT INTO storage_meta (key, value_i64, value_text) VALUES ('last_rollup_log_id', 0, '') ON CONFLICT (key) DO NOTHING".exec() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let _ = sql"INSERT INTO storage_meta (key, value_i64, value_text) VALUES ('migrated_from_file', 0, '') ON CONFLICT (key) DO NOTHING".exec() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let _ = sql"INSERT INTO gateway_control_state (id, version, state_json, updated_at) VALUES (1, 1, $empty_json, $now_i) ON CONFLICT (id) DO NOTHING".exec() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
 }
 
 priv fn sql_has_control_state_row() -> bool
     needs { sql.Db } fails { StorageError } {
     let count: i64 = sql"SELECT COUNT(*) FROM gateway_control_state WHERE id = 1".scalar<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     count > 0
 }
@@ -441,7 +441,7 @@ priv fn sql_has_control_state_row() -> bool
 priv fn sql_meta_i64(key: str) -> u64
     needs { sql.Db } fails { StorageError } {
     let val: Option<i64> = sql"SELECT value_i64 FROM storage_meta WHERE key = $key".scalar_opt<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     match val {
         .Some(n) => sql_i64_to_u64(n),
@@ -453,13 +453,13 @@ priv fn sql_set_meta_i64(key: str, value: u64)
     needs { sql.Db } fails { StorageError } {
     let v = u64_to_sql_i64(value)
     let _ = sql"INSERT INTO storage_meta (key, value_i64, value_text) VALUES ($key, $v, '') ON CONFLICT (key) DO UPDATE SET value_i64 = excluded.value_i64".exec() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
 }
 
 priv fn sql_decode_state_json(raw: str) -> GatewayState fails { StorageError } {
     let state: GatewayState = std.json.decode(raw) catch {
-        std.json.Bad { .. } => fail StorageError.Decode("invalid control state json")
+        std.json.Bad { .. } => fail .Decode("invalid control state json")
     }
     state
 }
@@ -467,7 +467,7 @@ priv fn sql_decode_state_json(raw: str) -> GatewayState fails { StorageError } {
 priv fn sql_load_state_snapshot() -> (GatewayState, u64)
     needs { sql.Db } fails { StorageError } {
     let row: Option<SqlControlStateRow> = sql"SELECT state_json, version FROM gateway_control_state WHERE id = 1".query_opt<SqlControlStateRow>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let .Some(found) = row else { return (empty_state(), 0u64) }
     let state = sql_decode_state_json(found.state_json)?
@@ -477,7 +477,7 @@ priv fn sql_load_state_snapshot() -> (GatewayState, u64)
 priv fn sql_state_version() -> u64
     needs { sql.Db } fails { StorageError } {
     let row: Option<i64> = sql"SELECT version FROM gateway_control_state WHERE id = 1".scalar_opt<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     match row {
         .Some(v) => sql_i64_to_u64(v),
@@ -489,7 +489,7 @@ priv fn sql_begin_state_tx() -> (u64, GatewayState, u64)
     needs { sql.Db } fails { StorageError } {
     let mode = if sql.Db.dialect() is .Sqlite { sql.TxMode.Immediate } else { sql.TxMode.Deferred }
     let tx_id = sql.Db.begin(mode) catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let loaded = try {
         provide { sql.InTx(tx_id) } {
@@ -544,7 +544,7 @@ priv fn sql_commit_state_tx(tx_id: u64, state: GatewayState, now_secs: u64) -> u
             sql.Db.commit(tx_id) catch {
                 e => {
                     sql.Db.rollback(tx_id) ?? ()
-                    fail StorageError.Sql(e)
+                    fail .Sql(e)
                 }
             }
             v
@@ -591,11 +591,11 @@ priv fn sql_insert_request_log(raw_log: RequestLog, ignore_conflict: bool)
     let ts = u64_to_sql_i64(log.timestamp)
     if ignore_conflict {
         let _ = sql"INSERT INTO request_logs (id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp) VALUES ($id, $mv, $req_id, $endpoint, $upstream, $upstream_model, $canonical_model, $provider, $latency, $stream_i, $attempts, $failovers, $cache_status, $usage_known, $error_code, $outcome, $key_id, $team_id, $model, $status, $pt, $ct, $tt, $cost, $ts) ON CONFLICT (id) DO NOTHING".exec() catch {
-            e => fail StorageError.Sql(e)
+            e => fail .Sql(e)
         }
     } else {
         let _ = sql"INSERT INTO request_logs (id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp) VALUES ($id, $mv, $req_id, $endpoint, $upstream, $upstream_model, $canonical_model, $provider, $latency, $stream_i, $attempts, $failovers, $cache_status, $usage_known, $error_code, $outcome, $key_id, $team_id, $model, $status, $pt, $ct, $tt, $cost, $ts)".exec() catch {
-            e => fail StorageError.Sql(e)
+            e => fail .Sql(e)
         }
     }
 }
@@ -633,7 +633,7 @@ priv fn sql_upsert_rollup_entry(entry: RollupEntry)
     let h10 = hist_slot(entry.latency_hist, 10)
     let h11 = hist_slot(entry.latency_hist, 11)
     let _ = sql"INSERT INTO analytics_rollups (hour_ts, team_id, key_id, model, upstream, provider, outcome, cache_status, requests, errors, failovers, cache_hits, prompt_tokens, completion_tokens, total_tokens, cost_microusd, latency_sum_ms, latency_samples, hist_0, hist_1, hist_2, hist_3, hist_4, hist_5, hist_6, hist_7, hist_8, hist_9, hist_10, hist_11) VALUES ($hour_ts, $team_id, $key_id, $model, $upstream, $provider, $outcome, $cache_status, $requests, $errors, $failovers, $cache_hits, $pt, $ct, $tt, $cost, $lsum, $lsamp, $h0, $h1, $h2, $h3, $h4, $h5, $h6, $h7, $h8, $h9, $h10, $h11) ON CONFLICT (hour_ts, team_id, key_id, model, upstream, provider, outcome, cache_status) DO UPDATE SET requests = CASE WHEN analytics_rollups.requests > 9223372036854775807 - excluded.requests THEN 9223372036854775807 ELSE analytics_rollups.requests + excluded.requests END, errors = CASE WHEN analytics_rollups.errors > 9223372036854775807 - excluded.errors THEN 9223372036854775807 ELSE analytics_rollups.errors + excluded.errors END, failovers = CASE WHEN analytics_rollups.failovers > 9223372036854775807 - excluded.failovers THEN 9223372036854775807 ELSE analytics_rollups.failovers + excluded.failovers END, cache_hits = CASE WHEN analytics_rollups.cache_hits > 9223372036854775807 - excluded.cache_hits THEN 9223372036854775807 ELSE analytics_rollups.cache_hits + excluded.cache_hits END, prompt_tokens = CASE WHEN analytics_rollups.prompt_tokens > 9223372036854775807 - excluded.prompt_tokens THEN 9223372036854775807 ELSE analytics_rollups.prompt_tokens + excluded.prompt_tokens END, completion_tokens = CASE WHEN analytics_rollups.completion_tokens > 9223372036854775807 - excluded.completion_tokens THEN 9223372036854775807 ELSE analytics_rollups.completion_tokens + excluded.completion_tokens END, total_tokens = CASE WHEN analytics_rollups.total_tokens > 9223372036854775807 - excluded.total_tokens THEN 9223372036854775807 ELSE analytics_rollups.total_tokens + excluded.total_tokens END, cost_microusd = CASE WHEN analytics_rollups.cost_microusd > 9223372036854775807 - excluded.cost_microusd THEN 9223372036854775807 ELSE analytics_rollups.cost_microusd + excluded.cost_microusd END, latency_sum_ms = CASE WHEN analytics_rollups.latency_sum_ms > 9223372036854775807 - excluded.latency_sum_ms THEN 9223372036854775807 ELSE analytics_rollups.latency_sum_ms + excluded.latency_sum_ms END, latency_samples = CASE WHEN analytics_rollups.latency_samples > 9223372036854775807 - excluded.latency_samples THEN 9223372036854775807 ELSE analytics_rollups.latency_samples + excluded.latency_samples END, hist_0 = CASE WHEN analytics_rollups.hist_0 > 9223372036854775807 - excluded.hist_0 THEN 9223372036854775807 ELSE analytics_rollups.hist_0 + excluded.hist_0 END, hist_1 = CASE WHEN analytics_rollups.hist_1 > 9223372036854775807 - excluded.hist_1 THEN 9223372036854775807 ELSE analytics_rollups.hist_1 + excluded.hist_1 END, hist_2 = CASE WHEN analytics_rollups.hist_2 > 9223372036854775807 - excluded.hist_2 THEN 9223372036854775807 ELSE analytics_rollups.hist_2 + excluded.hist_2 END, hist_3 = CASE WHEN analytics_rollups.hist_3 > 9223372036854775807 - excluded.hist_3 THEN 9223372036854775807 ELSE analytics_rollups.hist_3 + excluded.hist_3 END, hist_4 = CASE WHEN analytics_rollups.hist_4 > 9223372036854775807 - excluded.hist_4 THEN 9223372036854775807 ELSE analytics_rollups.hist_4 + excluded.hist_4 END, hist_5 = CASE WHEN analytics_rollups.hist_5 > 9223372036854775807 - excluded.hist_5 THEN 9223372036854775807 ELSE analytics_rollups.hist_5 + excluded.hist_5 END, hist_6 = CASE WHEN analytics_rollups.hist_6 > 9223372036854775807 - excluded.hist_6 THEN 9223372036854775807 ELSE analytics_rollups.hist_6 + excluded.hist_6 END, hist_7 = CASE WHEN analytics_rollups.hist_7 > 9223372036854775807 - excluded.hist_7 THEN 9223372036854775807 ELSE analytics_rollups.hist_7 + excluded.hist_7 END, hist_8 = CASE WHEN analytics_rollups.hist_8 > 9223372036854775807 - excluded.hist_8 THEN 9223372036854775807 ELSE analytics_rollups.hist_8 + excluded.hist_8 END, hist_9 = CASE WHEN analytics_rollups.hist_9 > 9223372036854775807 - excluded.hist_9 THEN 9223372036854775807 ELSE analytics_rollups.hist_9 + excluded.hist_9 END, hist_10 = CASE WHEN analytics_rollups.hist_10 > 9223372036854775807 - excluded.hist_10 THEN 9223372036854775807 ELSE analytics_rollups.hist_10 + excluded.hist_10 END, hist_11 = CASE WHEN analytics_rollups.hist_11 > 9223372036854775807 - excluded.hist_11 THEN 9223372036854775807 ELSE analytics_rollups.hist_11 + excluded.hist_11 END".exec() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
 }
 
@@ -642,7 +642,7 @@ priv fn sql_append_telemetry_batch(logs: Vec<RequestLog>, rollup_delta: RollupSt
     if logs.is_empty() && rollup_delta.entries.is_empty() { return sql_meta_i64("next_log_id")? }
     let mode = if sql.Db.dialect() is .Sqlite { sql.TxMode.Immediate } else { sql.TxMode.Deferred }
     let tx_id = sql.Db.begin(mode) catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let result = try {
         provide { sql.InTx(tx_id) } {
@@ -679,7 +679,7 @@ priv fn sql_append_telemetry_batch(logs: Vec<RequestLog>, rollup_delta: RollupSt
             sql.Db.commit(tx_id) catch {
                 e => {
                     sql.Db.rollback(tx_id) ?? ()
-                    fail StorageError.Sql(e)
+                    fail .Sql(e)
                 }
             }
             last_id
@@ -695,7 +695,7 @@ priv fn sql_import_explicit_telemetry(logs: Vec<RequestLog>, rollups: RollupStor
     needs { sql.Db } fails { StorageError } {
     let mode = if sql.Db.dialect() is .Sqlite { sql.TxMode.Immediate } else { sql.TxMode.Deferred }
     let tx_id = sql.Db.begin(mode) catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let result = try {
         provide { sql.InTx(tx_id) } {
@@ -728,7 +728,7 @@ priv fn sql_import_explicit_telemetry(logs: Vec<RequestLog>, rollups: RollupStor
             sql.Db.commit(tx_id) catch {
                 e => {
                     sql.Db.rollback(tx_id) ?? ()
-                    fail StorageError.Sql(e)
+                    fail .Sql(e)
                 }
             }
             last_id
@@ -745,11 +745,11 @@ priv fn sql_lock_next_log_id(tx_id: u64) -> u64
     provide { sql.InTx(tx_id) } {
         let cur_i64: Option<i64> = if sql.Db.dialect() is .Postgres {
             sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id' FOR UPDATE".scalar_opt<i64>() catch {
-                e => fail StorageError.Sql(e)
+                e => fail .Sql(e)
             }
         } else {
             sql"SELECT value_i64 FROM storage_meta WHERE key = 'next_log_id'".scalar_opt<i64>() catch {
-                e => fail StorageError.Sql(e)
+                e => fail .Sql(e)
             }
         }
         match cur_i64 {
@@ -822,7 +822,7 @@ priv fn sql_commit_import_atomic(tx_id: u64, state: GatewayState, logs: Vec<Requ
             sql.Db.commit(tx_id) catch {
                 e => {
                     sql.Db.rollback(tx_id) ?? ()
-                    fail StorageError.Sql(e)
+                    fail .Sql(e)
                 }
             }
             last_id
@@ -977,7 +977,7 @@ priv fn sql_query_log_by_id(id: u64) -> Option<RequestLog>
     needs { sql.Db } fails { StorageError } {
     let id_i = u64_to_sql_i64(id)
     let row: Option<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs WHERE id = $id_i".query_opt<SqlRequestLogRow>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     match row {
         .Some(r) => .Some(sql_row_to_request_log(r)),
@@ -992,12 +992,12 @@ priv fn sql_query_logs_page(spec: SqlLogQuerySpec) -> SqlLogPage
         .None => sql"",
     }
     let total_retained_i: i64 = sql"SELECT COUNT(*) FROM request_logs $rbac_where".scalar<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let filter_parts = sql_filter_clauses(spec)
     let full_where = sql.where_all(filter_parts.view_of())
     let total_matched_i: i64 = sql"SELECT COUNT(*) FROM request_logs $full_where".scalar<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let page_parts = filter_parts.clone()
     if spec.query.before_id > 0 {
@@ -1006,7 +1006,7 @@ priv fn sql_query_logs_page(spec: SqlLogQuerySpec) -> SqlLogPage
         cursor_parts.push(sql"id = $bid")
         let cursor_where = sql.where_all(cursor_parts.view_of())
         let cursor_opt: Option<SqlCursorRow> = sql"SELECT timestamp, id FROM request_logs $cursor_where".query_opt<SqlCursorRow>() catch {
-            e => fail StorageError.Sql(e)
+            e => fail .Sql(e)
         }
         if cursor_opt is .Some(cursor) {
             let cts = cursor.timestamp
@@ -1026,7 +1026,7 @@ priv fn sql_query_logs_page(spec: SqlLogQuerySpec) -> SqlLogPage
     let limit = if spec.bare { SQL_BARE_LOG_LIMIT } else { spec.query.limit }
     let fetch_limit = u64_to_sql_i64(sat_add_u64(limit, 1))
     let rows: Vec<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs $page_where ORDER BY timestamp DESC, id DESC LIMIT $fetch_limit".query_as<SqlRequestLogRow>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let has_more = !spec.bare && rows.len() > limit
     let take = if rows.len() > limit { limit } else { rows.len() }
@@ -1070,7 +1070,7 @@ priv fn sql_query_logs_window(spec: SqlLogQuerySpec, since: u64, until: u64, cap
     parts.push(sql"timestamp <= $until_i")
     let where_q = sql.where_all(parts.view_of())
     let rows: Vec<SqlRequestLogRow> = sql"SELECT id, metadata_version, request_id, endpoint, upstream, upstream_model, canonical_model, provider, latency_ms, stream, attempts, failovers, cache_status, usage_known, error_code, outcome, key_id, team_id, model, status, prompt_tokens, completion_tokens, total_tokens, cost_microusd, timestamp FROM request_logs $where_q ORDER BY id DESC LIMIT $fetch".query_as<SqlRequestLogRow>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let truncated = rows.len() > cap
     let take = if rows.len() > cap { cap } else { rows.len() }
@@ -1092,7 +1092,7 @@ priv fn sql_query_rollups(rbac: SqlRbacScope, since_hour: u64, until_hour: u64) 
     if sql_rbac_clause(rbac) is .Some(rc) { parts.push(rc) }
     let where_q = sql.where_all(parts.view_of())
     let rows: Vec<SqlRollupRow> = sql"SELECT hour_ts, team_id, key_id, model, upstream, provider, outcome, cache_status, requests, errors, failovers, cache_hits, prompt_tokens, completion_tokens, total_tokens, cost_microusd, latency_sum_ms, latency_samples, hist_0, hist_1, hist_2, hist_3, hist_4, hist_5, hist_6, hist_7, hist_8, hist_9, hist_10, hist_11 FROM analytics_rollups $where_q ORDER BY hour_ts ASC".query_as<SqlRollupRow>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let entries: Vec<RollupEntry> = Vec.with_capacity<RollupEntry>(rows.len())
     for i in 0..rows.len() {
@@ -1113,10 +1113,10 @@ priv fn sql_oldest_log_timestamp(rbac: SqlRbacScope) -> u64
     let log_where = sql.where_all(log_parts.view_of())
     let rollup_where = sql.where_all(rollup_parts.view_of())
     let min_log: Option<i64> = sql"SELECT MIN(timestamp) FROM request_logs $log_where".scalar_opt<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let min_rollup: Option<i64> = sql"SELECT MIN(hour_ts) FROM analytics_rollups $rollup_where".scalar_opt<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let a = match min_log { .Some(v) => sql_i64_to_u64(v), .None => 0u64 }
     let b = match min_rollup { .Some(v) => sql_i64_to_u64(v), .None => 0u64 }
@@ -1133,7 +1133,7 @@ priv fn sql_prune_expired(cfg: SqlStorageConfig, now_secs: u64) -> (u64, u64)
         if now_secs > span {
             let cutoff = u64_to_sql_i64(now_secs - span)
             let n = sql"DELETE FROM request_logs WHERE timestamp > 0 AND timestamp < $cutoff".exec() catch {
-                e => fail StorageError.Sql(e)
+                e => fail .Sql(e)
             }
             pruned_logs = sql_i64_to_u64(n)
         }
@@ -1143,7 +1143,7 @@ priv fn sql_prune_expired(cfg: SqlStorageConfig, now_secs: u64) -> (u64, u64)
         if now_secs > span {
             let cutoff = u64_to_sql_i64(((now_secs - span) / 3600) * 3600)
             let n = sql"DELETE FROM analytics_rollups WHERE hour_ts > 0 AND hour_ts < $cutoff".exec() catch {
-                e => fail StorageError.Sql(e)
+                e => fail .Sql(e)
             }
             pruned_rollups = sql_i64_to_u64(n)
         }
@@ -1154,16 +1154,16 @@ priv fn sql_prune_expired(cfg: SqlStorageConfig, now_secs: u64) -> (u64, u64)
 priv fn sql_storage_info(cfg: SqlStorageConfig) -> StorageInfo
     needs { sql.Db } fails { StorageError } {
     let total_logs_i: i64 = sql"SELECT COUNT(*) FROM request_logs".scalar<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let total_rollups_i: i64 = sql"SELECT COUNT(*) FROM analytics_rollups".scalar<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let oldest_i: Option<i64> = sql"SELECT MIN(timestamp) FROM request_logs WHERE timestamp > 0".scalar_opt<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let newest_i: Option<i64> = sql"SELECT MAX(timestamp) FROM request_logs WHERE timestamp > 0".scalar_opt<i64>() catch {
-        e => fail StorageError.Sql(e)
+        e => fail .Sql(e)
     }
     let migrated = sql_meta_i64("migrated_from_file")? > 0
     StorageInfo {

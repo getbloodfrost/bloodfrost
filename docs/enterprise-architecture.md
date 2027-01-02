@@ -1,6 +1,6 @@
 # Bloodfrost Enterprise Plugin Architecture
 
-This document defines the clean-room open-core architecture, OSS vs. Enterprise feature boundary, Blood `0.0.28` plugin hook contract (`src/plugin.blood`), and signed license/entitlement interface for **Bloodfrost**.
+This document defines the clean-room open-core architecture, OSS vs. Enterprise feature boundary, Blood `0.0.30` plugin hook contract (`src/plugin.blood`), and signed license/entitlement interface for **Bloodfrost**.
 
 ---
 
@@ -8,7 +8,7 @@ This document defines the clean-room open-core architecture, OSS vs. Enterprise 
 
 Bloodfrost follows a **three-repository open-core topology** comparable to modern high-performance AI gateways while keeping every core operational capability genuinely open source:
 
-- **`getbloodfrost/bloodfrost` (Public — Apache-2.0):** The complete, zero-dependency, single-binary LLM gateway in Blood `0.0.28` — streaming SSE proxy, model alias rewriting, `--config` multi-upstream failover (`GET /api/providers`), Argon2id accounts, teams, basic RBAC, `bfrost_` virtual keys with rotation, live JSON + SSE token accounting & RPM limits, audit/request logs, embedded `/admin` console v2, and the clean-room plugin hook & entitlement SDK (`src/plugin.blood`).
+- **`getbloodfrost/bloodfrost` (Public — Apache-2.0):** The complete, zero-dependency, single-binary LLM gateway in Blood `0.0.30` — streaming SSE proxy, model alias rewriting, `--config` multi-upstream failover (`GET /api/providers`), Argon2id accounts, teams, basic RBAC, `bfrost_` virtual keys with rotation, live JSON + SSE token accounting & RPM limits, audit/request logs, embedded `/admin` console v2, and the clean-room plugin hook & entitlement SDK (`src/plugin.blood`).
 - **`getbloodfrost/bloodfrost-enterprise` (Private — Commercial License):** Commercial enterprise plugins (signed `bflic1` Ed25519 licensing, OIDC/SAML SSO, SCIM 2.0, in-flight PII/DLP & prompt-injection guardrails, custom RBAC policies, multi-node HA clustering, SIEM/webhook compliance exports, federated MCP policies) layered cleanly on top of the unmodified Apache-2.0 `mini_proxy` core package, compiling into a single `bloodfrost-enterprise` native binary.
 - **`getbloodfrost/bloodfrost-cloud` (Private — Commercial Managed Cloud):** EU-sovereign multi-tenant control plane and Hetzner Germany infrastructure orchestrating both a shared multi-tenant gateway pool and isolated dedicated single-tenant silos running the `bloodfrost-enterprise` binary.
 
@@ -40,7 +40,7 @@ Bloodfrost follows a **three-repository open-core topology** comparable to moder
 
 ---
 
-## 3. Composition Model in Blood 0.0.28
+## 3. Composition Model in Blood 0.0.30
 
 ### 3.1 Primary Model: Compile-Time Native Composition
 
@@ -244,7 +244,7 @@ When `getbloodfrost/bloodfrost-enterprise` (private) is initialized, it will use
 bloodfrost-enterprise/
 ├── LICENSE                         # Commercial Bloodfrost Enterprise License
 ├── README.md                       # Enterprise build, licensing, and deployment guide
-├── AGENTS.md                       # Blood 0.0.28 + security + clean-room conventions
+├── AGENTS.md                       # Blood 0.0.30 + security + clean-room conventions
 ├── core/                           # Git submodule pinned to getbloodfrost/bloodfrost (Apache-2.0)
 ├── src/
 │   ├── package.blood               # entry: "bloodfrost_enterprise.main"
@@ -263,5 +263,5 @@ bloodfrost-enterprise/
 │   └── bflic-keygen/               # Offline Ed25519 license generator CLI (internal release tooling)
 └── .github/
     └── workflows/
-        └── ci.yml                  # Blood 0.0.28 check, zero-advice lint, test, release binary build
+        └── ci.yml                  # Blood 0.0.30 check, zero-advice lint, test, release binary build
 ```

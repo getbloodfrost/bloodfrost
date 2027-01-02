@@ -2,7 +2,7 @@
   "$schema": "https://t3.codes/schema/t3.json",
   "scripts": [
     {
-      "name": "Check, Lint & Test (Blood 0.0.28)",
+      "name": "Check, Lint & Test (Blood 0.0.30)",
       "command": "cd src && TERM=dumb blood check && TERM=dumb blood --json lint && TERM=dumb blood test",
       "icon": "test",
       "runOnWorktreeCreate": false

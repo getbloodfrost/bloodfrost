@@ -35,38 +35,38 @@ priv layer FileStorage: Storage {
     fn try_acquire_db_slot() -> bool { true }
     fn release_db_slot() {}
     fn load_state_snapshot() -> (GatewayState, u64) fails { StorageError } {
-        fail StorageError.Config("file storage uses filesystem state helpers")
+        fail .Config("file storage uses filesystem state helpers")
     }
     fn state_version() -> u64 fails { StorageError } {
-        fail StorageError.Config("file storage uses filesystem stat")
+        fail .Config("file storage uses filesystem stat")
     }
     fn begin_state_tx() -> (u64, GatewayState, u64) fails { StorageError } {
-        fail StorageError.Config("file storage uses flock transactions")
+        fail .Config("file storage uses flock transactions")
     }
     fn commit_state_tx(_tx_id: u64, _state: GatewayState) -> u64 fails { StorageError } {
-        fail StorageError.Config("file storage uses flock transactions")
+        fail .Config("file storage uses flock transactions")
     }
     fn rollback_state_tx(_tx_id: u64) {}
     fn append_telemetry_batch(_logs: Vec<RequestLog>, _rollup_delta: RollupStore) -> u64 fails { StorageError } {
-        fail StorageError.Config("file storage uses jsonl journal")
+        fail .Config("file storage uses jsonl journal")
     }
     fn import_explicit_telemetry(_logs: Vec<RequestLog>, _rollups: RollupStore, _mark_migrated: bool) -> u64 fails { StorageError } {
-        fail StorageError.Config("file storage uses jsonl journal")
+        fail .Config("file storage uses jsonl journal")
     }
     fn query_log_by_id(_id: u64) -> Option<RequestLog> fails { StorageError } {
-        fail StorageError.Config("file storage uses in-memory history")
+        fail .Config("file storage uses in-memory history")
     }
     fn query_logs_page(_spec: SqlLogQuerySpec) -> SqlLogPage fails { StorageError } {
-        fail StorageError.Config("file storage uses in-memory history")
+        fail .Config("file storage uses in-memory history")
     }
     fn query_logs_window(_spec: SqlLogQuerySpec, _since: u64, _until: u64, _cap: u64) -> (Vec<RequestLog>, bool) fails { StorageError } {
-        fail StorageError.Config("file storage uses in-memory history")
+        fail .Config("file storage uses in-memory history")
     }
     fn query_rollups(_rbac: SqlRbacScope, _since_hour: u64, _until_hour: u64) -> RollupStore fails { StorageError } {
-        fail StorageError.Config("file storage uses json rollups")
+        fail .Config("file storage uses json rollups")
     }
     fn oldest_log_timestamp(_rbac: SqlRbacScope) -> u64 fails { StorageError } {
-        fail StorageError.Config("file storage uses in-memory history")
+        fail .Config("file storage uses in-memory history")
     }
     fn prune_expired(_now_secs: u64) -> (u64, u64) fails { StorageError } { (0, 0) }
     fn storage_info() -> StorageInfo fails { StorageError } {
@@ -350,9 +350,9 @@ priv fn migrate_legacy_files_to_sql(dir: str, now_secs: u64) -> bool
     let s_path = state_file(dir)
     let j_path = journal_path(dir)
     let r_path = rollups_path(dir)
-    let has_any = (std.sys.Fs.exists(s_path) catch { e => fail StorageError.Io(e) })
-        || (std.sys.Fs.exists(j_path) catch { e => fail StorageError.Io(e) })
-        || (std.sys.Fs.exists(r_path) catch { e => fail StorageError.Io(e) })
+    let has_any = (std.sys.Fs.exists(s_path) catch { e => fail .Io(e) })
+        || (std.sys.Fs.exists(j_path) catch { e => fail .Io(e) })
+        || (std.sys.Fs.exists(r_path) catch { e => fail .Io(e) })
     if !has_any { return false }
 
     // Hold exclusive state.lock across eligibility check, SQL commit, and
@@ -401,7 +401,7 @@ priv fn migrate_legacy_files_to_sql(dir: str, now_secs: u64) -> bool
                 if !seen.contains(item.id) { records.push(item.clone()) }
             }
             records.sort_by({ a, b =>
-                if a.id < b.id { Ordering.Less } else if a.id == b.id { Ordering.Equal } else { Ordering.Greater }
+                if a.id < b.id { .Less } else if a.id == b.id { .Equal } else { .Greater }
             })
             state.request_logs = []
         }
@@ -505,11 +505,11 @@ priv fn migrate_legacy_files_to_sql(dir: str, now_secs: u64) -> bool
         std.sys.Stdio.eprintln("bloodfrost: migrated legacy file state (${records.len()} logs, ${rollups.entries.len()} rollups) to sql storage")
         true
     }) catch {
-        std.sys.IoError { kind, path } => fail StorageError.Io(std.sys.io(kind, path)),
-        StorageError.Io(e) => fail StorageError.Io(e),
-        StorageError.Sql(e) => fail StorageError.Sql(e),
-        StorageError.Decode(m) => fail StorageError.Decode(m),
-        StorageError.Config(m) => fail StorageError.Config(m),
+        std.sys.IoError { kind, path } => fail .Io(std.sys.io(kind, path)),
+        StorageError.Io(e) => fail .Io(e),
+        StorageError.Sql(e) => fail .Sql(e),
+        StorageError.Decode(m) => fail .Decode(m),
+        StorageError.Config(m) => fail .Config(m),
     }
 }
 

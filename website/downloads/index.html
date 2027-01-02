@@ -88,7 +88,7 @@
         </a>
       </div>
 
-      <p class="note" style="margin-top: 1.75rem"><strong>Pre-alpha.</strong> Blood 0.0.28 uses unaudited cryptography. Terminate TLS at a hardened reverse proxy and keep management endpoints private. <a href="/docs/architecture/#security">Security guidance</a></p>
+      <p class="note" style="margin-top: 1.75rem"><strong>Pre-alpha.</strong> Blood 0.0.30 uses unaudited cryptography. Terminate TLS at a hardened reverse proxy and keep management endpoints private. <a href="/docs/architecture/#security">Security guidance</a></p>
 
       <h2 id="binaries">Prebuilt binaries</h2>
       <p>Download the archive for your platform and verify it against <code>SHA256SUMS.txt</code> before running. Linux archives link dynamically against <code>glibc 2.34+</code> (use Docker or build from source on musl/Alpine).</p>
@@ -183,7 +183,7 @@ cd "$pkg"</code></pre>
       <p>Save <code>gateway.json</code> using the <a href="/docs/configuration/#example">configuration guide</a> and pass any referenced <code>api_key_env</code> variables with <code>-e</code>. Inside a container, <code>127.0.0.1</code> points to the container itself — use a container-reachable address for local model or MCP servers, or omit local targets when routing only to hosted APIs. A floating <code>:alpha</code> channel tag is also published alongside immutable version and <code>:sha-&lt;short&gt;</code> tags.</p>
 
       <h2 id="source">Build from source</h2>
-      <p>Install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.28">Blood 0.0.28</a>, then compile the release binary from a fresh checkout.</p>
+      <p>Install <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30">Blood 0.0.30</a>, then compile the release binary from a fresh checkout.</p>
       <div class="sample" data-copy-target="source">
         <div class="sample-bar">Shell</div>
         <pre class="code-card"><code>git clone https://github.com/getbloodfrost/bloodfrost.git

@@ -123,12 +123,18 @@ pub fn valid_endpoint(endpoint: str, allow_zero: bool) -> bool {
     allow_zero || port != 0
 }
 
-priv fn empty_file_config(listen: str, state_dir: str, zero_log: bool, allow_signup: bool) -> FileGatewayConfig {
+@derive(Copy)
+priv struct EmptyFileConfigFlags {
+    zero_log: bool = false,
+    allow_signup: bool = false,
+}
+
+priv fn empty_file_config(listen: str, state_dir: str, flags: EmptyFileConfigFlags) -> FileGatewayConfig {
     FileGatewayConfig {
         listen: listen.clone(),
         state_dir: state_dir.clone(),
-        zero_log: zero_log,
-        allow_signup: allow_signup,
+        zero_log: flags.zero_log,
+        allow_signup: flags.allow_signup,
         upstreams: [],
         routes: [],
     }
@@ -253,7 +259,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
             allow_signup: allow_signup,
             metrics_labeled: metrics_labeled,
             check_updates: check_updates,
-            file_config: empty_file_config(listen, state_dir, zero_log, allow_signup),
+            file_config: empty_file_config(listen, state_dir, EmptyFileConfigFlags { zero_log: zero_log, allow_signup: allow_signup }),
         })
     }
 
@@ -300,7 +306,7 @@ pub fn parse_cli(args: Vec<str>) -> Option<GatewayConfig> {
         allow_signup: allow_signup,
         metrics_labeled: metrics_labeled,
         check_updates: check_updates,
-        file_config: empty_file_config(listen, state_dir, zero_log, allow_signup),
+        file_config: empty_file_config(listen, state_dir, EmptyFileConfigFlags { zero_log: zero_log, allow_signup: allow_signup }),
     })
 }
 
@@ -485,7 +491,7 @@ priv fn run_healthcheck_cli(addr: str) -> u8
         let used = timer.elapsed_ms()
         if used >= HEALTHCHECK_TIMEOUT_MS { break }
         match recv_plain_deadline(fd, mut buf, 4096 - buf.len(), HEALTHCHECK_TIMEOUT_MS - used) {
-            .Data { .. } => {},
+            .Data => {},
             .Eof => break,
             .Timeout | .Error => {
                 std.sys.Stdio.eprintln("bloodfrost: healthcheck read failed for $addr")

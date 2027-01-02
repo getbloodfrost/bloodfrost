@@ -134,11 +134,11 @@ priv fn canonicalize_node(node: std.json.DocNode, depth: u64, mut budget: Canoni
             ordinal += 1
         }
         pairs.sort_by({ a, b =>
-            if a.0 < b.0 { Ordering.Less }
-            else if a.0 > b.0 { Ordering.Greater }
-            else if a.1 < b.1 { Ordering.Less }
-            else if a.1 > b.1 { Ordering.Greater }
-            else { Ordering.Equal }
+            if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else if a.1 < b.1 { .Less }
+            else if a.1 > b.1 { .Greater }
+            else { .Equal }
         })
         // Reject duplicate object keys rather than guessing first- vs last-wins,
         // so cache keys can never diverge from the upstream JSON parser.
@@ -373,7 +373,7 @@ priv fn fetch_upstream_bounded(
         let (next_conn, status) = upstream_recv(move conn, mut incoming)
         conn = next_conn
         match status {
-            .Blocked | .Data { .. } => continue,
+            .Blocked | .Data => continue,
             .Error => return (conn, .Retry),
             .Eof => {
                 if body_start == 0 || response.state != UNFRAMED { return (conn, .Retry) }

@@ -105,35 +105,77 @@ priv fn cose_key(data: [u8]) -> Option<CoseKey> fails { cbor.Error } {
         point.push_byte(4u8)
         point.push_bytes(x)
         point.push_bytes(y)
-        if !tls.ec_point_valid(.P256, point) { return .None }
-        return .Some(CoseKey { alg: alg, point: point.into_vec() })
+        let bytes = point.into_vec()
+        if !tls.ec_point_valid(.P256, bytes) { return .None }
+        if (try crypto.p256.PublicKey.from_uncompressed(bytes)) is .Err(_) { return .None }
+        return .Some(CoseKey { alg: alg, point: bytes })
     }
     if size == 4 && kty == 1 && alg == -8 && curve == 6 && x.len() == 32 {
+        let public = [0u8; 32]
+        for i in 0..32 { public[i] = x[i] }
+        if !std.crypto.ed25519_public_key_valid(public) { return .None }
         return .Some(CoseKey { alg: alg, point: x })
     }
-    if size == 4 && kty == 3 && alg == -257 && n.len() >= 256 && n.len() <= 512 && tls.rsa_key_ok(n, x) {
+    if size == 4 && kty == 3 && alg == -257 && n.len() >= 256 && n.len() <= 512 {
+        if (try crypto.rsa.PublicKey.from_components(n, x)) is .Err(_) { return .None }
         return .Some(CoseKey { alg: alg, point: n, exponent: x })
     }
     .None
 }
 
-priv fn valid_signature(key: CoseKey, auth: [u8], client: [u8], signature: [u8]) -> bool {
+// Strict ASN.1 DER INTEGER reader for positive 1..=32-byte P-256 ECDSA scalars.
+priv fn read_der_p256_int(der: [u8], pos: u64, mut out: [u8; 64], dst_offset: u64) -> Option<u64> {
+    if pos + 2 > der.len() || der[pos] != 2u8 { return .None }
+    let orig_len = der[pos + 1].to_u64()
+    if orig_len == 0 || orig_len >= 128 || pos + 2 + orig_len > der.len() { return .None }
+    let start = pos + 2
+    let len = orig_len
+    if (der[start] & 128u8) != 0 { return .None }
+    if der[start] == 0u8 {
+        if len == 1 || (der[start + 1] & 128u8) == 0 { return .None }
+        start += 1
+        len -= 1
+    }
+    if len == 0 || len > 32 { return .None }
+    let pad = 32u64 - len
+    for i in 0..len {
+        out[dst_offset + pad + i] = der[start + i]
+    }
+    .Some(pos + 2 + orig_len)
+}
+
+// Converts a strict DER-encoded ECDSA-Sig-Value into 64-byte IEEE P1363 r || s.
+priv fn der_ecdsa_p256_to_raw(der: [u8]) -> Option<[u8; 64]> {
+    if der.len() < 8 || der[0] != 48u8 { return .None }
+    let seq_len = der[1].to_u64()
+    if seq_len >= 128 || 2 + seq_len != der.len() { return .None }
+    let out = [0u8; 64]
+    let .Some(next) = read_der_p256_int(der, 2, mut out, 0) else { return .None }
+    let .Some(end) = read_der_p256_int(der, next, mut out, 32) else { return .None }
+    if end != der.len() { return .None }
+    .Some(out)
+}
+
+priv fn valid_signature(key: CoseKey, auth: [u8], client: [u8], signature: [u8]) -> bool needs { crypto.Crypto } {
     let message = std.bytes.Bytes.new()
     message.push_bytes(auth)
     message.push_bytes(std.crypto.sha256(client))
-    if key.alg == -8 && key.point.len() == 32 {
-        let public = [0u8; 32]
-        for i in 0..32 { public[i] = key.point[i] }
-        return std.crypto.ed25519_verify_bytes(public, message, signature) is .Valid
+    if key.alg == -8 {
+        let pk = crypto.ed25519.PublicKey.from_bytes(key.point) ?? return false
+        let sig = crypto.ed25519.Signature.from_bytes(signature) ?? return false
+        return pk.verify(message, sig)
     }
-    let digest = std.crypto.sha256(message)
     if key.alg == -7 {
-        // Blood's TLS verifier takes the DER ECDSA-Sig-Value directly.
-        tls.ecdsa_verify(.P256, key.point, digest, signature) catch { tls.BadSignature { .. } => return false }
-    } else if key.alg == -257 {
-        tls.rsa_pkcs1_verify(key.point, key.exponent, .Sha256, digest, signature) catch { tls.BadSignature { .. } => return false }
-    } else { return false }
-    true
+        let .Some(raw_sig) = der_ecdsa_p256_to_raw(signature) else { return false }
+        let pk = crypto.p256.PublicKey.from_uncompressed(key.point) ?? return false
+        let sig = crypto.p256.Signature.from_bytes(raw_sig) ?? return false
+        return pk.verify(message, sig) ?? false
+    }
+    if key.alg == -257 {
+        let pk = crypto.rsa.PublicKey.from_components(key.point, key.exponent) ?? return false
+        return pk.verify(.Pkcs1v15, .Sha256, message, signature) ?? false
+    }
+    false
 }
 
 priv fn attestation_data(raw: [u8]) -> Option<Vec<u8>> fails { cbor.Error } {

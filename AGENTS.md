@@ -4,11 +4,11 @@ Engineering, security, and contribution rules for humans and coding agents worki
 
 ## Project Summary
 
-**Bloodfrost** is a clean-room, Apache-2.0, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.28** (`src/`). It provides streaming SSE proxying, model alias rewriting, Argon2id accounts, teams & RBAC, `bfrost_` virtual keys, request/token budgets, audit logging, and an embedded `/admin` console.
+**Bloodfrost** is a clean-room, Apache-2.0, zero-dependency, single-binary OpenAI-compatible LLM gateway written in **Blood 0.0.30** (`src/`). It provides streaming SSE proxying, model alias rewriting, Argon2id accounts, teams & RBAC, `bfrost_` virtual keys, request/token budgets, audit logging, and an embedded `/admin` console.
 
 ## Toolchain & Verification Gate
 
-All changes to `src/` must target **Blood 0.0.28** and pass the full verification gate with **zero** errors, warnings, or advice:
+All changes to `src/` must target **Blood 0.0.30** and pass the full verification gate with **zero** errors, warnings, or advice:
 
 ```sh
 cd src
@@ -22,7 +22,7 @@ TERM=dumb blood build --release -o /tmp/bloodfrost
 - Never weaken tests, assertions, or lint gates to make a check pass.
 - Derive a failing unit test or black-box acceptance check before editing production code when fixing bugs or adding features.
 
-## Blood 0.0.28 Coding Conventions
+## Blood 0.0.30 Coding Conventions
 
 - Keep package namespace `mini_proxy` across `src/*.blood`.
 - Mark module-internal helpers `priv fn` unless they are explicitly part of the package public API (`unwired_export` warns on unreachable `pub fn`).
@@ -38,10 +38,10 @@ TERM=dumb blood build --release -o /tmp/bloodfrost
    - Enforce the 16 MiB incoming request body limit (`413 Payload Too Large`).
    - Use a single reused `std.os.Poll` / `poll` loop for downstream disconnect cleanup while upstream is idle.
 2. **Auth, RBAC & Persistence:**
-   - Hash passwords with salted Argon2id (`std.crypto.argon2id`) and verify secrets in constant time.
+   - Hash passwords with salted Argon2id via `crypto.Crypto` (`crypto.argon2.hash` backed by `crypto.awslc.Live`) and verify secrets in constant time.
    - Enforce 24-hour session TTL (`expires_at`), strict team isolation, and admin-only access for user management and audit logs.
    - Keep browser sessions in the host-only HttpOnly SameSite=Lax cookie. Set Secure for HTTPS and enforce same-origin CSRF checks on mutations, including Playground and provider health. Never persist session tokens in browser storage or accept virtual keys from cookies.
-   - Scope WebAuthn to the request host and exact origin. Consume five-minute challenges under the state lock even on failed proof verification. Use Blood's CBOR and built-in cryptographic verifiers.
+   - Scope WebAuthn to the request host and exact origin. Consume five-minute challenges under the state lock even on failed proof verification. Use Blood's CBOR and AWS-LC `crypto.Crypto` verifiers (`crypto.p256`, `crypto.ed25519`, `crypto.rsa`).
    - Prefix newly issued virtual keys with `bfrost_` for proxy coexistence; verification remains prefix-agnostic so existing keys continue to authenticate.
    - Persist state atomically with file locks and `fsync` durability under `--state DIR`.
 3. **Embedded Admin Console (`web/` → `src/admin_ui.blood`):**

@@ -119,7 +119,7 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
         }
         let remaining = REQUEST_HEADER_TIMEOUT_MS - elapsed
         match recv_plain_deadline(client, mut bytes, 4096, remaining) {
-            .Data { .. } => {},
+            .Data => {},
             .Eof | .Error => return .None,
             .Timeout => {
                 reply(client, "408 Request Timeout")?
@@ -173,7 +173,7 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
         let left = REQUEST_BODY_TOTAL_TIMEOUT_MS - elapsed
         let timeout_ms = if left < REQUEST_BODY_IDLE_TIMEOUT_MS { left } else { REQUEST_BODY_IDLE_TIMEOUT_MS }
         match recv_plain_deadline(client, mut bytes, 4096, timeout_ms) {
-            .Data { .. } => {},
+            .Data => {},
             .Eof | .Error => return .None,
             .Timeout => {
                 reply(client, "408 Request Timeout")?
@@ -242,18 +242,18 @@ priv const DRAIN_MS: u64 = 8000
 
 priv fn prepare_file_server(dir: str, max_logs: u64, lease: std.os.Fd) -> (bool, HotStore, History)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StorageError } {
-    let shared = claim_directory(dir, lease) catch { e => fail StorageError.Io(e) }
+    let shared = claim_directory(dir, lease) catch { e => fail .Io(e) }
     let (initial, records) = prepare_journal(dir, max_logs) catch {
-        std.sys.IoError { .. } => fail StorageError.Decode("failed to prepare journal"),
-        std.Malformed { .. } => fail StorageError.Decode("malformed state"),
-        std.json.Bad { .. } => fail StorageError.Decode("invalid state json"),
+        std.sys.IoError { .. } => fail .Decode("failed to prepare journal"),
+        std.Malformed { .. } => fail .Decode("malformed state"),
+        std.json.Bad { .. } => fail .Decode("invalid state json"),
     }
     initial.shared_files = shared
     (shared, initial, records)
 }
 
 priv fn serve_stateful(cfg: GatewayConfig)
-    needs { Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
+    needs { Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
     let lease = private_open(std.path.join(cfg.state_dir, "server.lock"), .ReadWriteCreateNoFollow)?
     let (shared, initial, records) = prepare_file_server(cfg.state_dir, cfg.max_logs, lease) catch {
         err => {
@@ -266,7 +266,7 @@ priv fn serve_stateful(cfg: GatewayConfig)
 }
 
 priv fn serve_stateful_sql(cfg: GatewayConfig, sql_cfg: SqlStorageConfig, db_path: str)
-    needs { sql.Db, Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
+    needs { sql.Db, Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
     let (initial, records) = prepare_sql_storage(cfg.state_dir, sql_cfg, cfg.max_logs) catch {
         err => {
             std.sys.Stdio.eprintln("bloodfrost: storage startup failed: ${format_storage_error(err)}")
@@ -302,7 +302,7 @@ priv fn serve_stateful_loop(
     move records: History,
     move lease_opt: Option<std.os.Fd>,
     initial_shared: bool,
-) needs { Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
+) needs { Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
     defer close_optional_fd(move lease_opt)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -417,7 +417,7 @@ priv fn accept_loop_stateful(
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>,
-) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, tls.Tls, PluginHost } {
+) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls, PluginHost } {
     defer std.sync.Shared.with_mutex(store, { mut hot => hot.workers -= 1 })
     provide { std.sys.Poll.Live } {
         let poller = std.sys.Poll.open() ?? return
@@ -855,7 +855,7 @@ priv fn handle_client_stateful(
     window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>,
-) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
+) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, crypto.Crypto, tls.Tls, PluginHost } fails { std.sys.IoError } {
     metrics_inc_active(metrics)
     defer metrics_dec_active(metrics)
     defer std.sys.Net.close_quiet(move client)
@@ -1424,7 +1424,7 @@ test "streaming playground requests ask for usage" {
     assert !plain.contains("stream_options")
 }
 
-layer RejectForwardPlugin: PluginHost {
+priv layer RejectForwardPlugin: PluginHost {
     fn is_active() -> bool { true }
     fn before_auth(req: HookRequest) -> AuthDecision {
         if req.path == "/v1/messages" {
@@ -1456,7 +1456,7 @@ layer RejectForwardPlugin: PluginHost {
 }
 
 test "plugin rejections after admission release reserved budget" {
-    provide { std.sys.Host, FileStorage, tls.awslc.Sys, tls.awslc.Live, RejectForwardPlugin } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, RejectForwardPlugin } {
         std.test.with_temp_dir("plugin_reservation_release", { dir =>
             let store = std.sync.Shared.new_mutex(reservation_fixture(dir, 10)?)
             defer std.sync.Shared.release_mutex(move store)
@@ -1712,7 +1712,7 @@ test "plugin team forwarding records logs without key usage" {
     }
 }
 
-layer RecordAudits(events: view std.sync.Shared<std.sync.Mutex<Vec<AuditContext>>>): PluginHost {
+priv layer RecordAudits(events: view std.sync.Shared<std.sync.Mutex<Vec<AuditContext>>>): PluginHost {
     fn is_active() -> bool { true }
     fn before_auth(_req: HookRequest) -> AuthDecision { .Pass }
     fn before_route(ctx: RouteContext) -> RouteResult {
@@ -1732,7 +1732,7 @@ layer RecordAudits(events: view std.sync.Shared<std.sync.Mutex<Vec<AuditContext>
 }
 
 test "management mutations reach on_audit exactly once" {
-    provide { std.sys.Host, FileStorage, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
         std.test.with_temp_dir("plugin_audit_events", { dir =>
             let (hot, records) = prepare_journal(dir, 10)?
             let store = std.sync.Shared.new_mutex(hot)

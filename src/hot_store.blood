@@ -660,7 +660,7 @@ priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
 
 priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     history: view std.sync.Shared<std.sync.Mutex<History>>, dir: str, move request: ManagementRequest) -> Option<str>
-    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto } {
     if Storage.is_sql() {
         if !Storage.try_acquire_db_slot() {
             return .Some(json_error("503 Service Unavailable", "storage_busy", "storage backend busy"))

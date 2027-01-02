@@ -669,15 +669,15 @@ priv fn add_grouped_record(mut grouped: Vec<GroupedAccumulator>, state: GatewayS
 }
 
 priv fn dimension_order(a: DimensionAccumulator, b: DimensionAccumulator) -> Ordering {
-    if a.values.total_tokens > b.values.total_tokens { return Ordering.Less }
-    if a.values.total_tokens < b.values.total_tokens { return Ordering.Greater }
-    if a.values.requests > b.values.requests { return Ordering.Less }
-    if a.values.requests < b.values.requests { return Ordering.Greater }
-    if a.label < b.label { return Ordering.Less }
-    if a.label > b.label { return Ordering.Greater }
-    if a.key < b.key { return Ordering.Less }
-    if a.key > b.key { return Ordering.Greater }
-    Ordering.Equal
+    if a.values.total_tokens > b.values.total_tokens { return .Less }
+    if a.values.total_tokens < b.values.total_tokens { return .Greater }
+    if a.values.requests > b.values.requests { return .Less }
+    if a.values.requests < b.values.requests { return .Greater }
+    if a.label < b.label { return .Less }
+    if a.label > b.label { return .Greater }
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    .Equal
 }
 
 priv fn sort_dimensions(mut dimensions: Vec<DimensionAccumulator>) {
@@ -692,17 +692,17 @@ priv fn grouped_metric_value(acc: AnalyticsAccumulator, metric: str) -> u64 {
 }
 
 priv fn grouped_order(a: GroupedAccumulator, b: GroupedAccumulator) -> Ordering {
-    if a.metric_value > b.metric_value { return Ordering.Less }
-    if a.metric_value < b.metric_value { return Ordering.Greater }
-    if a.dimension.values.total_tokens > b.dimension.values.total_tokens { return Ordering.Less }
-    if a.dimension.values.total_tokens < b.dimension.values.total_tokens { return Ordering.Greater }
-    if a.dimension.values.requests > b.dimension.values.requests { return Ordering.Less }
-    if a.dimension.values.requests < b.dimension.values.requests { return Ordering.Greater }
-    if a.dimension.label < b.dimension.label { return Ordering.Less }
-    if a.dimension.label > b.dimension.label { return Ordering.Greater }
-    if a.dimension.key < b.dimension.key { return Ordering.Less }
-    if a.dimension.key > b.dimension.key { return Ordering.Greater }
-    Ordering.Equal
+    if a.metric_value > b.metric_value { return .Less }
+    if a.metric_value < b.metric_value { return .Greater }
+    if a.dimension.values.total_tokens > b.dimension.values.total_tokens { return .Less }
+    if a.dimension.values.total_tokens < b.dimension.values.total_tokens { return .Greater }
+    if a.dimension.values.requests > b.dimension.values.requests { return .Less }
+    if a.dimension.values.requests < b.dimension.values.requests { return .Greater }
+    if a.dimension.label < b.dimension.label { return .Less }
+    if a.dimension.label > b.dimension.label { return .Greater }
+    if a.dimension.key < b.dimension.key { return .Less }
+    if a.dimension.key > b.dimension.key { return .Greater }
+    .Equal
 }
 
 priv fn sort_grouped(mut grouped: Vec<GroupedAccumulator>, metric: str) {
@@ -1039,31 +1039,37 @@ priv fn timeseries(logs: Vec<RequestLog>, rows: Vec<LogRow>, window: str, covera
     timeseries_with_rollups(state, actor, logs, rows, RollupStore {}, q, coverage, now, limit)
 }
 
-priv fn render_page(state: GatewayState, move rows: Vec<LogRow>, q: LogQuery, retained: u64, audit: bool, bare: bool) -> str {
+@derive(Copy)
+priv struct PageRenderOptions {
+    audit: bool = false,
+    bare: bool = false,
+}
+
+priv fn render_page(state: GatewayState, move rows: Vec<LogRow>, q: LogQuery, retained: u64, opts: PageRenderOptions) -> str {
     rows.sort_by({ a, b =>
-        if a.timestamp > b.timestamp || (a.timestamp == b.timestamp && a.id > b.id) { Ordering.Less }
-        else if a.timestamp == b.timestamp && a.id == b.id { Ordering.Equal }
-        else { Ordering.Greater }
+        if a.timestamp > b.timestamp || (a.timestamp == b.timestamp && a.id > b.id) { .Less }
+        else if a.timestamp == b.timestamp && a.id == b.id { .Equal }
+        else { .Greater }
     })
     let start = 0u64
     if q.before_id > 0 {
         while start < rows.len() && rows[start].id != q.before_id { start += 1 }
         if start < rows.len() { start += 1 }
     }
-    let end = if bare || start + q.limit >= rows.len() { rows.len() } else { start + q.limit }
-    let body = if audit && !bare { "{\"audit_logs\":[" } else { "{\"logs\":[" }
+    let end = if opts.bare || start + q.limit >= rows.len() { rows.len() } else { start + q.limit }
+    let body = if opts.audit && !opts.bare { "{\"audit_logs\":[" } else { "{\"logs\":[" }
     for i in start..end {
         if i > start { body.push(",") }
         let at = rows[i].index
-        if audit { body.push(std.json.encode(state.audit_logs[at])) }
+        if opts.audit { body.push(std.json.encode(state.audit_logs[at])) }
         else { body.push(std.json.encode(state.request_logs[at])) }
     }
     body.push("]")
-    if bare && !audit {
+    if opts.bare && !opts.audit {
         body.push(",\"retention_limit\":")
         body.push_u64(q.max_logs)
     }
-    if !bare {
+    if !opts.bare {
         body.push(",\"total_matched\":")
         body.push_u64(rows.len())
         body.push(",\"next_before_id\":")
@@ -1073,7 +1079,7 @@ priv fn render_page(state: GatewayState, move rows: Vec<LogRow>, q: LogQuery, re
         } else {
             body.push("null,\"has_more\":false")
         }
-        if !audit {
+        if !opts.audit {
             body.push(",\"total_retained\":")
             body.push_u64(retained)
             body.push(",\"retention_limit\":")
@@ -1197,7 +1203,7 @@ priv fn render_governance_sql(state: GatewayState, header: str, route: Governanc
             if !q.search.is_empty() && !std.text.ascii_lower_str(std.json.encode(entry)).contains(q.search) { continue }
             rows.push(LogRow { index: i, timestamp: entry.timestamp, id: entry.id })
         }
-        return render_page(state, move rows, q, 0, true, route.query.is_empty())
+        return render_page(state, move rows, q, 0, PageRenderOptions { audit: true, bare: route.query.is_empty() })
     }
     let detail = id_after(route.path, "/api/governance/logs/") ?? 0
     if detail > 0 {
@@ -1306,7 +1312,7 @@ priv fn render_governance_with_rollups(state: GatewayState, header: str, route: 
             if !q.search.is_empty() && !std.text.ascii_lower_str(std.json.encode(entry)).contains(q.search) { continue }
             rows.push(LogRow { index: i, timestamp: entry.timestamp, id: entry.id })
         }
-        return render_page(state, move rows, q, 0, true, route.query.is_empty())
+        return render_page(state, move rows, q, 0, PageRenderOptions { audit: true, bare: route.query.is_empty() })
     }
     q.max_logs = route.max_logs
     let detail = id_after(route.path, "/api/governance/logs/") ?? 0
@@ -1324,7 +1330,7 @@ priv fn render_governance_with_rollups(state: GatewayState, header: str, route: 
         return timeseries_with_rollups(state, actor, state.request_logs, rows, rollups, q, coverage, now_epoch_secs(), route.max_logs)
     }
     if route.path != "/api/governance/logs" { return json_error("404 Not Found", "not_found", "log not found") }
-    render_page(state, move rows, q, retained, false, route.query.is_empty())
+    render_page(state, move rows, q, retained, PageRenderOptions { audit: false, bare: route.query.is_empty() })
 }
 
 priv fn governance_test_state() -> GatewayState {

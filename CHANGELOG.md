@@ -5,6 +5,7 @@ All notable changes to Bloodfrost follow [Conventional Commits](https://www.conv
 ## Unreleased
 
 ### Security
+- Upgraded to Blood 0.0.30 and migrated password hashing (Argon2id), WebAuthn passkey verification (ES256, Ed25519 with small-order/non-canonical public-key rejection, RS256), and Ed25519 license verification from unaudited pure-Blood primitives onto Blood's `crypto.Crypto` AWS-LC provider (`crypto.awslc.Live`), with strict ASN.1 DER decoding for ECDSA passkey signatures.
 - Clients that disconnect after the upstream begins a successful response without reporting final usage are now charged the fallback token/cost estimate instead of zero.
 - Disabling or demoting an administrator now immediately revokes their pending invitations (and any active impersonation sessions), and invitation lookup/acceptance re-checks inviter standing.
 - Per-member RPM caps are now enforced at request admission across all of a member's keys in the team regardless of key creation order.

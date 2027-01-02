@@ -217,13 +217,19 @@ pub fn valid_password_hash(hash: str) -> bool {
     hash.len() == 73 && hash.starts_with("argon2id$")
 }
 
-pub fn hash_password(password: str, salt: str) -> str {
+pub fn hash_password(password: str, salt: str) -> str needs { crypto.Crypto } {
     let password_bytes = std.bytes.of_str(password)
     let salt_bytes = std.bytes.of_str(salt)
     if salt_bytes.len() < 8 {
         salt_bytes.resize_u8(8, 0u8)
     }
-    let tag: Vec<u8> = std.crypto.argon2id(password_bytes, salt_bytes, 16384u32, 2u32, 1u32, 32u64) ?? return ""
+    let params = crypto.argon2.Params {
+        mem_kib: 16384u32,
+        iterations: 2u32,
+        parallelism: 1u32,
+        variant: .Argon2id,
+    }
+    let tag = crypto.argon2.hash(password_bytes, salt_bytes, params, 32u64) ?? return ""
     let encoded = "argon2id$"
     encoded.push(std.enc.hex_str(tag))
     encoded
@@ -288,7 +294,7 @@ pub fn make_virtual_key(id: u64, team_id: u64, name: str, secret: str) -> Virtua
     }
 }
 
-pub fn verify_password(user: User, password: str) -> bool {
+pub fn verify_password(user: User, password: str) -> bool needs { crypto.Crypto } {
     if !valid_password_hash(user.password_hash) { return false }
     let candidate = hash_password(password, user.password_salt)
     if !valid_password_hash(candidate) { return false }
@@ -302,7 +308,7 @@ pub struct NewUser {
     pub password_hash: str = "",
 }
 
-pub fn make_user(id: u64, move request: NewUser, salt: str) -> User {
+pub fn make_user(id: u64, move request: NewUser, salt: str) -> User needs { crypto.Crypto } {
     let NewUser { email, password, role, password_hash } = request
     let encoded = if password_hash.is_empty() { hash_password(password, salt) } else { password_hash }
     User {
@@ -397,35 +403,53 @@ pub fn transact(dir: str, f: (mut GatewayState) -> str from { f }) -> str
 }
 
 test "password hashing does not contain plaintext" {
-    let hash = hash_password("plaintext-secret", "test-salt")
-    assert !hash.contains("plaintext-secret")
-    assert hash.len() == 73
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let hash = hash_password("plaintext-secret", "test-salt")
+        assert !hash.contains("plaintext-secret")
+        assert hash.len() == 73
+        // AWS-LC Argon2id must match RFC 9106 std.crypto.argon2id output byte-for-byte.
+        let legacy_tag: Vec<u8> = std.crypto.argon2id(
+            std.bytes.of_str("plaintext-secret"),
+            std.bytes.of_str("test-salt"),
+            16384u32,
+            2u32,
+            1u32,
+            32u64,
+        ) ?? []
+        let expected = "argon2id$"
+        expected.push(std.enc.hex_str(legacy_tag))
+        assert hash == expected
+    }
 }
 
 test "password verification uses the stored salt" {
-    let user = User {
-        id: 1,
-        email: "user@example.test",
-        password_salt: "test-salt",
-        password_hash: hash_password("correct-secret", "test-salt"),
-        role: "member",
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let user = User {
+            id: 1,
+            email: "user@example.test",
+            password_salt: "test-salt",
+            password_hash: hash_password("correct-secret", "test-salt"),
+            role: "member",
+        }
+        assert verify_password(user, "correct-secret")
+        assert !verify_password(user, "wrong-secret")
     }
-    assert verify_password(user, "correct-secret")
-    assert !verify_password(user, "wrong-secret")
 }
 
 test "password verification rejects malformed Argon2id hashes" {
-    let user = User {
-        id: 1,
-        email: "user@example.test",
-        password_salt: "test-salt",
-        password_hash: "argon2id$",
-        role: "member",
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let user = User {
+            id: 1,
+            email: "user@example.test",
+            password_salt: "test-salt",
+            password_hash: "argon2id$",
+            role: "member",
+        }
+        assert !valid_password_hash(user.password_hash)
+        assert !verify_password(user, "secret")
+        let valid = hash_password("secret", "test-salt")
+        assert valid_password_hash(valid)
     }
-    assert !valid_password_hash(user.password_hash)
-    assert !verify_password(user, "secret")
-    let valid = hash_password("secret", "test-salt")
-    assert valid_password_hash(valid)
 }
 
 test "user disabled defaults to false" {
@@ -462,14 +486,16 @@ test "user disabled JSON round trip preserves fields" {
 }
 
 test "argon2id prefix and session expiration" {
-    let hash = hash_password("secret", "tiny")
-    assert hash.starts_with("argon2id$")
-    assert hash.len() == 73
-    let session = Session { token: "token", user_id: 1, expires_at: 100 }
-    assert session_active(session, 99)
-    assert !session_active(session, 100)
-    assert !session_active(Session { token: "legacy", user_id: 1, expires_at: 0 }, 100)
-    assert !session_active(Session { token: "zero", user_id: 1 }, 100)
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let hash = hash_password("secret", "tiny")
+        assert hash.starts_with("argon2id$")
+        assert hash.len() == 73
+        let session = Session { token: "token", user_id: 1, expires_at: 100 }
+        assert session_active(session, 99)
+        assert !session_active(session, 100)
+        assert !session_active(Session { token: "legacy", user_id: 1, expires_at: 0 }, 100)
+        assert !session_active(Session { token: "zero", user_id: 1 }, 100)
+    }
 }
 
 test "session tokens are hashed with legacy fallback and pruning" {
@@ -497,49 +523,51 @@ test "session tokens are hashed with legacy fallback and pruning" {
 }
 
 test "gateway state JSON round trip preserves records" {
-    let state = GatewayState {
-        users: [User {
-            id: 1,
-            email: "user@example.test",
-            password_salt: "salt",
-            password_hash: hash_password("secret", "salt"),
-            role: "admin",
-        }],
-        sessions: [Session { token: "token", user_id: 1 }],
-        teams: [Team {
-            id: 2,
-            name: "team",
-            allowed_models: ["model-a", "model-b"],
-            members: [TeamMember { user_id: 1, role: "admin" }],
-        }],
-        keys: [VirtualKey {
-            id: 3,
-            team_id: 2,
-            name: "key",
-            secret_hash: hash_secret("secret", "3"),
-            revoked: false,
-        }],
-        audit_logs: [AuditEntry {
-            id: 4,
-            actor: "user@example.test",
-            action: "create",
-            target: "team",
-            detail: "detail",
-        }],
-        next_id: 5,
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let state = GatewayState {
+            users: [User {
+                id: 1,
+                email: "user@example.test",
+                password_salt: "salt",
+                password_hash: hash_password("secret", "salt"),
+                role: "admin",
+            }],
+            sessions: [Session { token: "token", user_id: 1 }],
+            teams: [Team {
+                id: 2,
+                name: "team",
+                allowed_models: ["model-a", "model-b"],
+                members: [TeamMember { user_id: 1, role: "admin" }],
+            }],
+            keys: [VirtualKey {
+                id: 3,
+                team_id: 2,
+                name: "key",
+                secret_hash: hash_secret("secret", "3"),
+                revoked: false,
+            }],
+            audit_logs: [AuditEntry {
+                id: 4,
+                actor: "user@example.test",
+                action: "create",
+                target: "team",
+                detail: "detail",
+            }],
+            next_id: 5,
+        }
+        let encoded = std.json.encode(state)
+        let decoded: GatewayState = std.json.decode(encoded)?
+        assert decoded.users.len() == 1
+        assert decoded.users[0].id == 1
+        assert decoded.users[0].password_hash == hash_password("secret", "salt")
+        assert decoded.sessions[0].token == "token"
+        assert decoded.teams[0].allowed_models.len() == 2
+        assert decoded.teams[0].members[0].user_id == 1
+        assert decoded.keys[0].max_requests == 0
+        assert decoded.keys[0].requests == 0
+        assert decoded.audit_logs[0].action == "create"
+        assert decoded.next_id == 5
     }
-    let encoded = std.json.encode(state)
-    let decoded: GatewayState = std.json.decode(encoded)?
-    assert decoded.users.len() == 1
-    assert decoded.users[0].id == 1
-    assert decoded.users[0].password_hash == hash_password("secret", "salt")
-    assert decoded.sessions[0].token == "token"
-    assert decoded.teams[0].allowed_models.len() == 2
-    assert decoded.teams[0].members[0].user_id == 1
-    assert decoded.keys[0].max_requests == 0
-    assert decoded.keys[0].requests == 0
-    assert decoded.audit_logs[0].action == "create"
-    assert decoded.next_id == 5
 }
 
 test "virtual key token and RPM defaults are zero" {
