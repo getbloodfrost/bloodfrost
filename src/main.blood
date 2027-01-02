@@ -118,7 +118,7 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
             return .None
         }
         let remaining = REQUEST_HEADER_TIMEOUT_MS - elapsed
-        match recv_plain_deadline(client, mut bytes, 4096, remaining) {
+        match recv_plain_nb_deadline(client, mut bytes, 16384, remaining) {
             .Data => {},
             .Eof | .Error => return .None,
             .Timeout => {
@@ -132,12 +132,12 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
         reply(client, "400 Bad Request")?
         return .None
     }
-    let lines = header.split("\r\n")
-    if lines.is_empty() {
+    if header.is_empty() {
         reply(client, "400 Bad Request")?
         return .None
     }
-    let request_line = lines[0].clone()
+    let line_end = header.find("\r\n") ?? header.len()
+    let request_line = header[0..line_end].clone()
     let body_limit = request_body_limit(request_line)
     let (content_length, header_status) = inspect_request_headers(header, body_limit)
     if header_status == 413 {
@@ -172,7 +172,9 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
         }
         let left = REQUEST_BODY_TOTAL_TIMEOUT_MS - elapsed
         let timeout_ms = if left < REQUEST_BODY_IDLE_TIMEOUT_MS { left } else { REQUEST_BODY_IDLE_TIMEOUT_MS }
-        match recv_plain_deadline(client, mut bytes, 4096, timeout_ms) {
+        let want = length - (bytes.len() - body_start) + 1
+        let chunk_max = if want < 65536 { want } else { 65536u64 }
+        match recv_plain_nb_deadline(client, mut bytes, chunk_max, timeout_ms) {
             .Data => {},
             .Eof | .Error => return .None,
             .Timeout => {
@@ -202,11 +204,15 @@ priv fn read_request(client: std.os.Fd) -> Option<(str, str, str)>
     .Some((request_line, header, body))
 }
 
+priv const WORKER_COUNT: u64 = 64
+priv const ACCEPT_QUEUE_CAPACITY: u64 = 512
+priv const LISTEN_BACKLOG: i32 = 1024
+
 // The fixture accepts one HTTP/1.1 request with canonical Content-Length.
 // The parsed configuration supplies listener, upstream, and public model aliases.
 priv fn serve(cfg: GatewayConfig)
     needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } fails { std.sys.IoError, std.Malformed } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions { backlog: LISTEN_BACKLOG })?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
     defer std.sync.Shared.release_mutex(move cache)
@@ -214,26 +220,14 @@ priv fn serve(cfg: GatewayConfig)
         exporting: telemetry_enabled(cfg.file_config.telemetry),
     })
     defer std.sync.Shared.release_mutex(move metrics)
+    let queue = std.sync.Channel.new<std.os.Fd>(ACCEPT_QUEUE_CAPACITY)
+    defer std.sync.Channel.close_drain(move queue, { move fd => std.sys.Net.close_quiet(move fd) })
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("$port\n")?
     let _ = all {
         telemetry_loop(cfg, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
-        accept_loop(listener, cfg, cache, metrics),
+        accept_dispatch_loop(listener, queue),
+        std.tasks.parallel_for(WORKER_COUNT, { _ => worker_loop_stateless(queue, cfg, cache, metrics) }),
     }
 }
 
@@ -304,7 +298,7 @@ priv fn serve_stateful_loop(
     initial_shared: bool,
 ) needs { Storage, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls, PluginHost } fails { std.sys.IoError, std.Malformed } {
     defer close_optional_fd(move lease_opt)
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions {})?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(cfg.listen)?, std.sys.ListenOptions { backlog: LISTEN_BACKLOG })?
     defer std.sys.Net.close_quiet(move listener)
     let cache = std.sync.Shared.new_mutex(new_response_cache(cache_config_from_gateway(cfg)))
     defer std.sync.Shared.release_mutex(move cache)
@@ -315,11 +309,14 @@ priv fn serve_stateful_loop(
     let window = std.sync.Shared.new_mutex(LoginWindow {})
     defer std.sync.Shared.release_mutex(move window)
     let shared = initial_shared
-    initial.workers = 17
+    // 64 request workers + 1 dedicated acceptor + 1 update_check_loop.
+    initial.workers = WORKER_COUNT + 2
     let store = std.sync.Shared.new_mutex(move initial)
     defer std.sync.Shared.release_mutex(move store)
     let history = std.sync.Shared.new_mutex(move records)
     defer std.sync.Shared.release_mutex(move history)
+    let queue = std.sync.Channel.new<std.os.Fd>(ACCEPT_QUEUE_CAPACITY)
+    defer std.sync.Channel.close_drain(move queue, { move fd => std.sys.Net.close_quiet(move fd) })
     let watcher = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move watcher) ?? ()
     std.sys.Net.set_nonblocking(listener, true)?
@@ -328,22 +325,8 @@ priv fn serve_stateful_loop(
     scope {
         let workers = fork {
             let _ = all {
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
-                accept_loop_stateful(listener, cfg, cache, metrics, window, store, history),
+                accept_dispatch_loop_stateful(listener, queue, store),
+                run_workers_64_stateful(queue, cfg, cache, metrics, window, store, history),
                 update_check_loop(cfg, store),
                 run_stateful_exporter(cfg, metrics),
             }
@@ -360,6 +343,7 @@ priv fn serve_stateful_loop(
             let _ = flush_all(cfg.state_dir, history, store, cfg.max_logs, false)
         }
         std.sync.Shared.with_mutex(store, { mut hot => hot.stopping = true })
+        std.sync.Channel.close(queue)
         // An idle client or a long stream can hold a worker indefinitely. Keep
         // publishing while draining, then leave before a supervisor sends SIGKILL.
         let timer = std.time.Timer.start()
@@ -392,25 +376,126 @@ priv fn serve_stateful_loop(
     if counters is .Err(err) { fail err }
 }
 
-priv fn accept_loop(
+priv fn accept_dispatch_loop(
     listener: std.os.Fd,
+    queue: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Net } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => continue
+        }
+        match std.sync.Channel.send(queue, move client) {
+            .Ok(_) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                std.sys.Net.close_quiet(move item)
+                return
+            }
+        }
+    }
+}
+
+priv fn worker_loop_stateless(
+    queue: std.sync.Channel<std.os.Fd>,
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
+    let poller = std.sys.Poll.open() ?? return
+    defer std.sys.Poll.close(mut poller) ?? ()
     loop {
-        if std.tasks.scope_cancelled() { return }
-        let client = std.sys.Net.accept(listener) catch {
-            std.sys.IoError { .. } => continue
+        let client = std.sync.Channel.recv(queue) catch {
+            std.sync.ChannelClosed => return
         }
-        handle_client(move client, cfg, cache, metrics) catch {
+        handle_client_with_poller(move client, mut poller, cfg, cache, metrics) catch {
             std.sys.IoError { .. } => continue
         }
     }
 }
 
-priv fn accept_loop_stateful(
+priv fn accept_dispatch_loop_stateful(
     listener: std.os.Fd,
+    queue: std.sync.Channel<std.os.Fd>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+) needs { std.sys.Net } {
+    defer std.sync.Shared.with_mutex(store, { mut hot => hot.workers -= 1 })
+    provide { std.sys.Poll.Live } {
+        let poller = std.sys.Poll.open() ?? return
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return
+        let events = Vec.new<std.sys.PollEvent>()
+        loop {
+            if std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(store, { mut hot => hot.stopping }) { return }
+            let accepted_any = false
+            loop {
+                let client = std.sys.Net.accept_nonblocking(listener) catch {
+                    std.sys.IoError { .. } => break
+                }
+                accepted_any = true
+                match std.sync.Channel.send(queue, move client) {
+                    .Ok(_) => {},
+                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        return
+                    }
+                }
+                if std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(store, { mut hot => hot.stopping }) { return }
+            }
+            if !accepted_any {
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(50000000)) ?? 0
+            }
+        }
+    }
+}
+
+priv fn run_workers_16_stateful(
+    queue: std.sync.Channel<std.os.Fd>,
+    cfg: GatewayConfig,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    history: view std.sync.Shared<std.sync.Mutex<History>>,
+) needs { Storage, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls, PluginHost } {
+    let _ = all {
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+        worker_loop_stateful(queue, cfg, cache, metrics, window, store, history),
+    }
+}
+
+priv fn run_workers_64_stateful(
+    queue: std.sync.Channel<std.os.Fd>,
+    cfg: GatewayConfig,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    history: view std.sync.Shared<std.sync.Mutex<History>>,
+) needs { Storage, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls, PluginHost } {
+    let _ = all {
+        run_workers_16_stateful(queue, cfg, cache, metrics, window, store, history),
+        run_workers_16_stateful(queue, cfg, cache, metrics, window, store, history),
+        run_workers_16_stateful(queue, cfg, cache, metrics, window, store, history),
+        run_workers_16_stateful(queue, cfg, cache, metrics, window, store, history),
+    }
+}
+
+priv fn worker_loop_stateful(
+    queue: std.sync.Channel<std.os.Fd>,
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
@@ -422,22 +507,11 @@ priv fn accept_loop_stateful(
     provide { std.sys.Poll.Live } {
         let poller = std.sys.Poll.open() ?? return
         defer std.sys.Poll.close(mut poller) ?? ()
-        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return
-        let events = Vec.new<std.sys.PollEvent>()
         loop {
-            if std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(store, { mut hot => hot.stopping }) { return }
-            let client = std.sys.Net.accept(listener) catch {
-                std.sys.IoError { .. } => {
-                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(50000000)) ?? 0
-                    continue
-                }
+            let client = std.sync.Channel.recv(queue) catch {
+                std.sync.ChannelClosed => return
             }
-            // Darwin clients inherit O_NONBLOCK from the listener.
-            if (try std.sys.Net.set_nonblocking(client, false)) is .Err(_) {
-                std.sys.Net.close_quiet(move client)
-                continue
-            }
-            handle_client_stateful(move client, cfg, cache, metrics, window, store, history) catch {
+            handle_client_stateful_with_poller(move client, mut poller, cfg, cache, metrics, window, store, history) catch {
                 std.sys.IoError { .. } => continue
             }
         }
@@ -562,33 +636,24 @@ priv fn metrics_admin_authorized(store: view std.sync.Shared<std.sync.Mutex<HotS
     })
 }
 
-priv fn record_admission_metric(metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
-    team: str, model: str, status: u64) {
-    let outcome = if status == 429 { "rate_limited" } else if status == 403 { "forbidden" } else { "error" }
-    metrics_record_event(metrics, MetricEvent {
-        team: team.clone(), model: model.clone(), outcome: outcome, has_latency: false,
-    })
-}
-
-priv fn forward_admitted(
-    client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
-    endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+priv fn forward_admitted_with_poller(
+    client: std.os.Fd, mut poller: std.sys.Poller, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str,
+    targets: Vec<ResolvedTarget>, request: CacheForwardRequest, endpoint: str, team_name: str,
+    reservation: TokenReservation, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, pricing: ModelPricing, telemetry: TelemetryConfig,
 ) -> ForwardOutcome needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
     let timer = std.time.Timer.start()
-    let result = forward_with_cache(client, targets, request, cache, now_epoch_secs())
+    let result = forward_with_cache(client, mut poller, targets, request, cache, now_epoch_secs())
     if missing_usage_fallback(endpoint, request.body, result) is .Some(usage) {
         result.usage = .Some(usage)
     }
     let elapsed = timer.elapsed_ms()
-    metrics_inc_failovers(metrics, result.failovers)
-    metrics_add_tokens(metrics, result.usage)
     let status = if result.status > 0 { result.status } else if !result.forwarded { 499u64 } else { 502u64 }
     let upstream_limited = status == 429 && result.attempts == 0
     let entry = RequestLog {
         id: 0, key_id: request.key_id, team_id: request.team_id,
         model: request.model.clone(), canonical_model: request.canonical_model.clone(), endpoint: endpoint.clone(), status: status,
-        stream: request_wants_stream(request.body), latency_ms: elapsed,
+        stream: request.stream, latency_ms: elapsed,
         attempts: result.attempts, failovers: result.failovers,
         upstream: result.upstream.clone(), upstream_model: result.upstream_model.clone(), provider: result.provider.clone(),
         cache_status: match result.cache { .Hit => "hit", .Miss => "miss", .Bypass => "bypass" },
@@ -602,9 +667,14 @@ priv fn forward_admitted(
         entry.completion_tokens = tokens.completion_tokens
         entry.total_tokens = tokens.total_tokens
     }
+    let resolved_team = if !team_name.is_empty() {
+        team_name.clone()
+    } else {
+        metric_team_name(store, entry.team_id)
+    }
     let ev = MetricEvent {
         trace_parent: incoming_trace(telemetry, request.header_block),
-        team: metric_team_name(store, entry.team_id),
+        team: resolved_team,
         model: entry.canonical_model.clone(),
         provider: entry.provider.clone(),
         outcome: normalized_log_outcome(entry),
@@ -617,9 +687,25 @@ priv fn forward_admitted(
         cache_hit: is_cache_hit(result.cache),
     }
     let usage_for_key: Option<TokenUsage> = if request.key_id == 0 { .None } else { result.usage }
-    hot_complete(store, dir, move entry, usage_for_key)
-    metrics_record_event(metrics, ev)
+    hot_finish(store, dir, move entry, usage_for_key, reservation)
+    metrics_record_completed(metrics, result.failovers, result.usage, ev)
     result
+}
+
+priv fn forward_admitted(
+    client: std.os.Fd, store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, targets: Vec<ResolvedTarget>, request: CacheForwardRequest,
+    endpoint: str, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, pricing: ModelPricing, telemetry: TelemetryConfig,
+) -> ForwardOutcome needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
+    let _ = std.sys.Net.set_nonblocking(client, true) ?? ()
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return ForwardOutcome { forwarded: false, status: 502, usage: .None, failovers: 0 }
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    forward_admitted_with_poller(
+        client, mut poller, store, dir, targets, request, endpoint, "",
+        TokenReservation { key_id: 0, amount: 0, cost: 0 }, cache, metrics, pricing, telemetry,
+    )
 }
 
 priv fn plugin_route_target(cfg: FileGatewayConfig, upstream: str, model: str) -> ResolvedTarget {
@@ -712,9 +798,10 @@ priv fn deliver_audits(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, di
     }
 }
 
-priv fn handle_v1_with_plugins(
+priv fn handle_v1_with_plugins_poller(
     store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
     client: std.os.Fd,
+    mut poller: std.sys.Poller,
     cfg: GatewayConfig,
     req: HookRequest,
     admission: AdmissionRequest,
@@ -731,10 +818,12 @@ priv fn handle_v1_with_plugins(
     let principal_role = ""
     let key_id = 0u64
     let team_id = 0u64
+    let team_name = ""
     let reserved = 0u64
     // Plugin hooks can reject after admission, so every return must release.
     let reserved_cost = 0u64
-    defer hot_release(store, key_id, reserved, reserved_cost)
+    let released = false
+    defer if !released { hot_release(store, key_id, reserved, reserved_cost) }
     let auth = if admission.playground_key > 0 { AuthDecision.Pass } else { PluginHost.before_auth(req) }
     match auth {
         .Reject(rej) => {
@@ -763,13 +852,13 @@ priv fn handle_v1_with_plugins(
         .Pass => {
             let access = hot_admit(store, cfg.state_dir, req.header_block, admission)
             if access.status != 200 {
-                if access.status == 429 { metrics_inc_rate_limited(metrics) }
-                record_admission_metric(metrics, metric_team_name(store, access.team_id), admission.model, access.status)
+                metrics_record_admission_rejection(metrics, metric_team_name(store, access.team_id), admission.model, access.status)
                 send_client_deadline(client, admission_error(access))?
                 return
             }
             key_id = access.key_id
             team_id = access.team_id
+            team_name = access.context.team_name.clone()
             reserved = access.reserved
             reserved_cost = access.reserved_cost
         },
@@ -832,23 +921,67 @@ priv fn handle_v1_with_plugins(
         send_client_deadline(client, rejection_http_response(rej))?
         return
     }
-    let outcome = forward_admitted(client, store, cfg.state_dir, effective_targets, CacheForwardRequest {
+    let fwd_stream = if fwd.body == req.body { admission.stream } else { request_wants_stream(fwd.body) }
+    let outcome = forward_admitted_with_poller(client, mut poller, store, cfg.state_dir, effective_targets, CacheForwardRequest {
         path: req.path.clone(), model: req.model.clone(), canonical_model: admission.model.clone(), header_block: req.header_block.clone(),
-        body: fwd.body, team_id: team_id, key_id: key_id, bypass: true,
-    }, admission.endpoint, cache, metrics, route_pricing(cfg.file_config, admission.model), cfg.file_config.telemetry)
+        body: fwd.body, team_id: team_id, key_id: key_id, bypass: true, stream: fwd_stream, cache_enabled: false,
+    }, admission.endpoint, team_name, TokenReservation { key_id: key_id, amount: reserved, cost: reserved_cost },
+        cache, metrics, route_pricing(cfg.file_config, admission.model), cfg.file_config.telemetry)
+    released = true
     let _ = PluginHost.after_response(ResponseContext {
         path: req.path.clone(),
         upstream: routed.upstream.clone(),
         model: routed.upstream_model.clone(),
         status_code: outcome.status,
-        streaming: admission.stream,
+        streaming: fwd_stream,
         principal_subject: principal_subject,
         team_id: team_id,
     }, fwd.executed)
 }
 
+priv fn handle_v1_with_plugins(
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    client: std.os.Fd,
+    cfg: GatewayConfig,
+    req: HookRequest,
+    admission: AdmissionRequest,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls, PluginHost } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(client, true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    handle_v1_with_plugins_poller(store, client, mut poller, cfg, req, admission, cache, metrics)?
+}
+
 priv fn handle_client_stateful(
     move client: std.os.Fd,
+    cfg: GatewayConfig,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    window: view std.sync.Shared<std.sync.Mutex<LoginWindow>>,
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    history: view std.sync.Shared<std.sync.Mutex<History>>,
+) needs { Storage, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, crypto.Crypto, tls.Tls, PluginHost } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(client, true) catch {
+        err => {
+            std.sys.Net.close_quiet(move client)
+            fail err
+        }
+    }
+    let poller = std.sys.Poll.open() catch {
+        err => {
+            std.sys.Net.close_quiet(move client)
+            fail err
+        }
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    handle_client_stateful_with_poller(move client, mut poller, cfg, cache, metrics, window, store, history)?
+}
+
+priv fn handle_client_stateful_with_poller(
+    move client: std.os.Fd,
+    mut poller: std.sys.Poller,
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
@@ -1034,19 +1167,20 @@ priv fn handle_client_stateful(
         } else {
             (0u64, body)
         }
-        let model = model_name(payload) ?? ""
+        let inspected = inspect_inference_body(path, payload)
+        let model = inspected.model
         let identity = model_identity(cfg.file_config, model)
-        let estimate = estimate_request_tokens(path, payload)
+        let estimate = inspected.estimate
         let admission = AdmissionRequest {
             endpoint: path.clone(), model: identity.canonical.clone(), requested_model: model.clone(), aliases: identity.aliases,
-            stream: request_wants_stream(payload), playground_key: key, deployment: binding,
+            stream: inspected.stream, playground_key: key, deployment: binding,
             tokens: estimate.reserved, required_tokens: estimate.required,
             pricing: route_pricing(cfg.file_config, identity.canonical), prompt_tokens: estimate.prompt,
             output_limit: estimate.output_limit,
         }
         let upstream_path = if playground { "/v1/chat/completions" } else { path }
         if PluginHost.is_active() {
-            handle_v1_with_plugins(store, client, cfg, HookRequest {
+            handle_v1_with_plugins_poller(store, client, mut poller, cfg, HookRequest {
                 method: method, path: upstream_path, header_block: header, body: payload, model: model,
                 canonical_model: admission.model.clone(),
             }, admission, cache, metrics)?
@@ -1060,21 +1194,25 @@ priv fn handle_client_stateful(
         metrics_inc_requests(metrics)
         let access = hot_admit(store, cfg.state_dir, header, admission)
         if access.status != 200 {
-            if access.status == 429 { metrics_inc_rate_limited(metrics) }
-            record_admission_metric(metrics, metric_team_name(store, access.team_id), identity.canonical, access.status)
+            metrics_record_admission_rejection(metrics, metric_team_name(store, access.team_id), identity.canonical, access.status)
             send_client_deadline(client, admission_error(access))?
             return
         }
-        defer hot_release(store, access.key_id, access.reserved, access.reserved_cost)
+        let released = false
+        defer if !released { hot_release(store, access.key_id, access.reserved, access.reserved_cost) }
         targets = select_route_targets(cfg.file_config, identity.canonical, header, RouteFacts {
             team_id: access.team_id, key_id: access.key_id, stream: admission.stream,
             path: upstream_path.clone(), body_bytes: payload.len(),
         }, move targets)?
         let pricing = admission.pricing
-        let _ = forward_admitted(client, store, cfg.state_dir, targets, CacheForwardRequest {
+        let cache_enabled = cfg.file_config.cache_max_entries > 0 && cfg.file_config.cache_ttl_secs > 0
+        let _ = forward_admitted_with_poller(client, mut poller, store, cfg.state_dir, targets, CacheForwardRequest {
             path: upstream_path, model: model, canonical_model: identity.canonical, header_block: header, body: payload,
-            team_id: access.team_id, key_id: access.key_id,
-        }, admission.endpoint, cache, metrics, pricing, cfg.file_config.telemetry)
+            team_id: access.team_id, key_id: access.key_id, stream: admission.stream, cache_enabled: cache_enabled,
+        }, admission.endpoint, access.context.team_name,
+            TokenReservation { key_id: access.key_id, amount: access.reserved, cost: access.reserved_cost },
+            cache, metrics, pricing, cfg.file_config.telemetry)
+        released = true
         return
     }
     if path.starts_with("/api/") {
@@ -1112,8 +1250,9 @@ priv fn handle_client_stateful(
     return
 }
 
-priv fn handle_client(
+priv fn handle_client_with_poller(
     move client: std.os.Fd,
+    mut poller: std.sys.Poller,
     cfg: GatewayConfig,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     metrics: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
@@ -1157,7 +1296,7 @@ priv fn handle_client(
         send_client_deadline(client, handle_mcp_stateless(cfg, body))?
         return
     }
-    let model = model_name(body) ?? ""
+    let (model, wants_stream) = inspect_model_and_stream(body)
     let identity = model_identity(cfg.file_config, model)
     let aliases = configured_model_aliases(cfg)
     if !accepts(request_line, identity.canonical, aliases) {
@@ -1175,13 +1314,15 @@ priv fn handle_client(
     }
     metrics_inc_requests(metrics)
     targets = select_route_targets(cfg.file_config, identity.canonical, header, RouteFacts {
-        stream: request_wants_stream(body), path: path.clone(), body_bytes: body.len(),
+        stream: wants_stream, path: path.clone(), body_bytes: body.len(),
     }, move targets)?
     let pricing = route_pricing(cfg.file_config, identity.canonical)
     let trace_parent = incoming_trace(cfg.file_config.telemetry, header)
+    let cache_enabled = cfg.file_config.cache_max_entries > 0 && cfg.file_config.cache_ttl_secs > 0
     let timer = std.time.Timer.start()
     let outcome = forward_with_cache(
         client,
+        mut poller,
         targets,
         CacheForwardRequest {
             path: path,
@@ -1189,13 +1330,13 @@ priv fn handle_client(
             canonical_model: identity.canonical.clone(),
             header_block: header,
             body: body,
+            stream: wants_stream,
+            cache_enabled: cache_enabled,
         },
         cache,
         now_epoch_secs(),
     )
     let elapsed = timer.elapsed_ms()
-    metrics_inc_failovers(metrics, outcome.failovers)
-    metrics_add_tokens(metrics, outcome.usage)
     let status = if outcome.status > 0 { outcome.status } else if !outcome.forwarded { 499u64 } else { 502u64 }
     let prompt_tokens = 0u64
     let completion_tokens = 0u64
@@ -1205,7 +1346,7 @@ priv fn handle_client(
         completion_tokens = tokens.completion_tokens
         cost_microusd = compute_cost_microusd(tokens.prompt_tokens, tokens.completion_tokens, pricing, is_cache_hit(outcome.cache))
     }
-    metrics_record_event(metrics, MetricEvent {
+    metrics_record_completed(metrics, outcome.failovers, outcome.usage, MetricEvent {
         trace_parent: trace_parent,
         team: "",
         model: identity.canonical,

@@ -3,13 +3,18 @@ namespace mini_proxy
 priv const DEFAULT_ANTHROPIC_MAX_TOKENS: u64 = 4096
 
 priv fn request_wants_stream(body: str) -> bool {
-    let doc = std.json.Doc.parse(body) catch {
-        std.json.Bad { .. } => return false
+    let cursor = std.json.Cursor.new(body)
+    let wants = false
+    loop {
+        let .Some(field) = cursor.next_field() catch {
+            std.json.Bad { .. } => return false
+        } else { break }
+        if field.key_eq("stream") {
+            wants = field.value.as_bool() ?? false
+        }
     }
-    if doc.root().get("stream") is .Some(node) {
-        return node.as_bool() ?? false
-    }
-    false
+    if !cursor.at_end() { return false }
+    wants
 }
 
 priv fn map_openai_finish_reason(reason: str) -> str {

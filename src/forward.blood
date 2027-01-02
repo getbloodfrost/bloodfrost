@@ -44,6 +44,11 @@ priv fn reset_usage_capture(mut capture: UsageCapture) {
 }
 
 priv fn usage_from_bytes(bytes: [u8], previous: Option<TokenUsage>) -> Option<TokenUsage> {
+    if bytes.len() < 7 { return .None }
+    if std.bytes.find(bytes, 0, bytes.len(), "usage") == bytes.len() &&
+        std.bytes.find(bytes, 0, bytes.len(), "\\u") == bytes.len() {
+        return .None
+    }
     let payload = std.text.from_utf8_slice(bytes) catch {
         std.Malformed { .. } => return .None
     }
@@ -52,25 +57,64 @@ priv fn usage_from_bytes(bytes: [u8], previous: Option<TokenUsage>) -> Option<To
     extract_usage(payload)
 }
 
-priv fn push_usage_byte(mut capture: UsageCapture, c: u8) {
-    capture.tail.push(c)
-    if capture.tail.len() > USAGE_TAIL * 2 {
-        capture.tail.drop_front(USAGE_TAIL)
-    }
-    if c == '\n' {
-        if !capture.line_overflow && usage_from_bytes(capture.line.view_of(), capture.latest) is .Some(usage) {
-            capture.latest = .Some(usage)
+priv fn push_usage_slice(mut capture: UsageCapture, slice: [u8]) {
+    if slice.is_empty() { return }
+    if slice.len() >= USAGE_TAIL * 2 {
+        capture.tail.clear()
+        let start = slice.len() - USAGE_TAIL
+        for j in start..slice.len() {
+            capture.tail.push(slice[j])
         }
-        capture.line.clear()
-        capture.line_overflow = false
-    } else if !capture.line_overflow {
-        if capture.line.len() >= MAX_USAGE_LINE {
+    } else {
+        for j in 0..slice.len() {
+            capture.tail.push(slice[j])
+        }
+        if capture.tail.len() > USAGE_TAIL * 2 {
+            capture.tail.drop_front(capture.tail.len() - USAGE_TAIL)
+        }
+    }
+    let pos = 0u64
+    while pos < slice.len() {
+        let nl = std.bytes.find_byte(slice, pos, slice.len(), '\n')
+        if nl < slice.len() {
+            if !capture.line_overflow {
+                if capture.line.is_empty() {
+                    if nl - pos <= MAX_USAGE_LINE {
+                        if usage_from_bytes(slice[pos..nl], capture.latest) is .Some(usage) {
+                            capture.latest = .Some(usage)
+                        }
+                    }
+                } else if capture.line.len() + (nl - pos) <= MAX_USAGE_LINE {
+                    for j in pos..nl {
+                        capture.line.push(slice[j])
+                    }
+                    if usage_from_bytes(capture.line.view_of(), capture.latest) is .Some(usage) {
+                        capture.latest = .Some(usage)
+                    }
+                }
+            }
             capture.line.clear()
-            capture.line_overflow = true
+            capture.line_overflow = false
+            pos = nl + 1
         } else {
-            capture.line.push(c)
+            if !capture.line_overflow {
+                let rem = slice.len() - pos
+                if capture.line.len() + rem > MAX_USAGE_LINE {
+                    capture.line.clear()
+                    capture.line_overflow = true
+                } else {
+                    for j in pos..slice.len() {
+                        capture.line.push(slice[j])
+                    }
+                }
+            }
+            break
         }
     }
+}
+
+priv fn push_usage_byte(mut capture: UsageCapture, c: u8) {
+    push_usage_slice(mut capture, [c])
 }
 
 // A long single-line completion may start before the retained tail. Parse
@@ -345,9 +389,42 @@ priv fn append_line(mut response: Response, mut line: std.bytes.Bytes, c: u8) ->
 
 priv fn consume(mut response: Response, mut line: std.bytes.Bytes, mut capture: UsageCapture, data: [u8]) -> (u64, bool) {
     let before = response.response_bytes
-    for i in 0..data.len() {
-        let c = data[i]
+    let i = 0u64
+    while i < data.len() {
         let state = response.state
+        if state == LENGTH {
+            response.body_seen = true
+            let avail = data.len() - i
+            let take = if response.remaining < avail { response.remaining } else { avail }
+            push_usage_slice(mut capture, data[i..i + take])
+            response.remaining -= take
+            i += take
+            if response.remaining == 0 {
+                response.state = DONE
+                response.response_bytes = sat_add_u64(before, i)
+                capture.response_bytes = response.response_bytes
+                return (i, true)
+            }
+            continue
+        }
+        if state == CHUNK_DATA {
+            response.body_seen = true
+            let avail = data.len() - i
+            let take = if response.remaining < avail { response.remaining } else { avail }
+            push_usage_slice(mut capture, data[i..i + take])
+            response.remaining -= take
+            i += take
+            if response.remaining == 0 { response.state = CHUNK_CR }
+            continue
+        }
+        if state == UNFRAMED {
+            response.body_seen = true
+            push_usage_slice(mut capture, data[i..data.len()])
+            i = data.len()
+            break
+        }
+        let c = data[i]
+        i += 1
         if state == HEADERS || state == TRAILERS || state == CHUNK_SIZE {
             if append_line(mut response, mut line, c) {
                 let end = line.len() - 2
@@ -370,19 +447,6 @@ priv fn consume(mut response: Response, mut line: std.bytes.Bytes, mut capture: 
                 }
                 line.clear()
             }
-        } else if state == LENGTH {
-            response.body_seen = true
-            push_usage_byte(mut capture, c)
-            if response.remaining > 0 { response.remaining -= 1 }
-            if response.remaining == 0 { response.state = DONE }
-        } else if state == CHUNK_DATA {
-            response.body_seen = true
-            push_usage_byte(mut capture, c)
-            if response.remaining > 0 { response.remaining -= 1 }
-            if response.remaining == 0 { response.state = CHUNK_CR }
-        } else if state == UNFRAMED {
-            response.body_seen = true
-            push_usage_byte(mut capture, c)
         } else if state == CHUNK_CR {
             if c == '\r' {
                 response.state = CHUNK_LF
@@ -397,9 +461,9 @@ priv fn consume(mut response: Response, mut line: std.bytes.Bytes, mut capture: 
             }
         }
         if response.state == DONE {
-            response.response_bytes = sat_add_u64(before, i + 1)
+            response.response_bytes = sat_add_u64(before, i)
             capture.response_bytes = response.response_bytes
-            return (i + 1, true)
+            return (i, true)
         }
     }
     response.response_bytes = sat_add_u64(before, data.len())
@@ -580,7 +644,8 @@ priv fn client_disconnected(client: std.os.Fd, events: Vec<std.sys.PollEvent>) -
         if event.token.raw == 0 && event.readable {
             let probe = std.bytes.Bytes.new()
             let count = std.sys.Net.recv_upto(client, mut probe, 1) catch {
-                std.sys.IoError { .. } => return true
+                std.sys.IoError { kind: .WouldBlock, .. } => return false,
+                std.sys.IoError { .. } => return true,
             }
             if count == 0 { return true }
         }
@@ -598,6 +663,7 @@ priv struct ReadWindow {
     idle_ms: u64 = UPSTREAM_IDLE_READ_TIMEOUT_MS,
     timer: std.time.Timer,
     body_started: bool = false,
+    poll_writable: bool = false,
 }
 
 priv fn window_limit(window: ReadWindow) -> u64 {
@@ -618,17 +684,21 @@ priv enum PeerEvent { Waiting, Ready, ClientGone, TimedOut }
 
 priv fn poll_peer_or_client(
     client: std.os.Fd, conn: UpstreamConn, mut poller: std.sys.Poller,
-    mut events: Vec<std.sys.PollEvent>, window: ReadWindow,
+    mut events: Vec<std.sys.PollEvent>, mut window: ReadWindow,
 ) -> PeerEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if upstream_has_buffered(conn) { return .Ready }
     let .Some(slice_ms) = deadline_slice(window.timer, window_limit(window)) else { return .TimedOut }
-    let interest = std.sys.Interest.of(.Readable)
-    if upstream_wants_write(conn) {
-        interest = interest.with(.Writable)
-    }
-    upstream_poll_modify(conn, mut poller, std.sys.Token { raw: 1 }, interest) catch {
-        std.sys.IoError { .. } => return .ClientGone
+    let want_write = upstream_wants_write(conn)
+    if want_write != window.poll_writable {
+        let interest = std.sys.Interest.of(.Readable)
+        if want_write {
+            interest = interest.with(.Writable)
+        }
+        upstream_poll_modify(conn, mut poller, std.sys.Token { raw: 1 }, interest) catch {
+            std.sys.IoError { .. } => return .ClientGone
+        }
+        window.poll_writable = want_write
     }
     let ready = std.sys.Poll.wait(mut poller, mut events, .Some(slice_ms * 1000000)) catch {
         std.sys.IoError { .. } => return .ClientGone
@@ -646,7 +716,7 @@ priv fn consume_and_send(client: std.os.Fd, bytes: [u8], mut response: Response,
     let (forward_len, done) = consume(mut response, mut line, mut capture, bytes)
     capture.status = response.status
     if forward_len > 0 {
-        if !send_plain_slice_deadline(client, bytes[0..forward_len], CLIENT_WRITE_TIMEOUT_MS) {
+        if !send_plain_slice_nb_deadline(client, bytes[0..forward_len], CLIENT_WRITE_TIMEOUT_MS) {
             return (false, false)
         }
     }
@@ -660,12 +730,12 @@ priv struct StatusReadOptions {
 }
 
 // A fallback attempt retains bytes only until the status line is known.
-priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, window: ReadWindow, opts: StatusReadOptions) -> (UpstreamConn, AttemptResult, std.bytes.Bytes)
+priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, mut window: ReadWindow, opts: StatusReadOptions) -> (UpstreamConn, AttemptResult, std.bytes.Bytes)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let incoming = std.bytes.Bytes.new()
     let events = Vec.new<std.sys.PollEvent>()
     loop {
-        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+        match poll_peer_or_client(client, conn, mut poller, mut events, mut window) {
             .Waiting => continue,
             .ClientGone => return (conn, .Stop, incoming),
             .TimedOut => return (conn, .Retry, incoming),
@@ -709,7 +779,7 @@ priv fn stream_response_passthrough(
     window_advance(mut window, response)
     let events = Vec.new<std.sys.PollEvent>()
     loop {
-        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+        match poll_peer_or_client(client, conn, mut poller, mut events, mut window) {
             .Waiting => continue,
             .ClientGone => return (conn, .Stop),
             // Nothing reached the client yet, so the caller can still answer 502.
@@ -807,7 +877,7 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
             }
         }
         if done { break }
-        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+        match poll_peer_or_client(client, conn, mut poller, mut events, mut window) {
             .Waiting => continue,
             .ClientGone => {
                 if sse_started { capture_translated_sse_usage(mode, oa_to_ant, ant_to_oa, mut capture) }
@@ -891,14 +961,43 @@ priv fn select_translate_mode(client_path: str, provider: str) -> (TranslateMode
     }
 }
 
+// Checks whether a single stream_options object cleanly specifies include_usage: true
+// without duplicate keys.
+priv fn stream_options_include_usage_true(mut opt_cursor: std.json.Cursor) -> bool {
+    let saw_include = 0u64
+    let is_true = false
+    loop {
+        let .Some(field) = opt_cursor.next_field() catch {
+            std.json.Bad { .. } => return false
+        } else { break }
+        if field.key_eq("include_usage") {
+            saw_include += 1
+            is_true = field.value.as_bool() ?? false
+        }
+    }
+    opt_cursor.at_end() && saw_include == 1 && is_true
+}
+
 // OpenAI-style servers omit the final usage chunk of a stream unless asked for it.
 priv fn request_stream_usage(body: str) -> str {
-    let doc = std.json.Doc.parse(body) catch {
-        std.json.Bad { .. } => return body.clone()
+    let cursor = std.json.Cursor.new(body)
+    let wants_stream = false
+    let stream_opts_count = 0u64
+    let clean_include_usage = false
+    loop {
+        let .Some(field) = cursor.next_field() catch {
+            std.json.Bad { .. } => return body.clone()
+        } else { break }
+        if field.key_eq("stream") {
+            wants_stream = field.value.as_bool() ?? false
+        } else if field.key_eq("stream_options") {
+            stream_opts_count += 1
+            let opt_cursor = field.value
+            clean_include_usage = stream_opts_count == 1 && stream_options_include_usage_true(mut opt_cursor)
+        }
     }
-    let root = doc.root()
-    if !root.is_object() || !request_wants_stream(body) { return body.clone() }
-    if root.get("stream_options").is_none() {
+    if !cursor.at_end() || !wants_stream { return body.clone() }
+    if stream_opts_count == 0 {
         // A valid streaming object is non-empty, so splice before its closing brace.
         let end = body.len()
         while end > 0 && body.byte(end - 1) != '}' {
@@ -909,6 +1008,15 @@ priv fn request_stream_usage(body: str) -> str {
         out.push(body[end - 1..].clone())
         return out
     }
+    if stream_opts_count == 1 && clean_include_usage {
+        return body.clone()
+    }
+
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => return body.clone()
+    }
+    let root = doc.root()
+    if !root.is_object() { return body.clone() }
 
     // Rebuild a supplied options value instead of trusting a client's false or
     // null setting. Preserve other options and top-level fields as JSON values.
@@ -964,8 +1072,9 @@ priv fn prepare_outbound_body(mode: TranslateMode, body: str, public_model: str,
 
 priv fn forward_target(
     client: std.os.Fd, mut poller: std.sys.Poller, target: ResolvedTarget,
-    body: str, public_model: str, client_path: str, has_fallback: bool,
+    body: str, public_model: str, client_path: str, wants_stream: bool, has_fallback: bool,
     mut capture: UsageCapture, mut candidate: CacheCandidate,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
 ) -> AttemptResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let .Some(ep) = resolve_target_endpoint(target) else { return .Retry }
@@ -973,12 +1082,12 @@ priv fn forward_target(
     let .Some(prepared) = prepare_outbound_body(mode, body, public_model, target.model) else {
         return .Retry
     }
-    let outbound = if reports_stream_usage_on_request(target.provider, effective_client_path) {
+    let outbound = if wants_stream && reports_stream_usage_on_request(target.provider, effective_client_path) {
         request_stream_usage(prepared)
     } else {
         prepared
     }
-    let .Some(conn) = connect_upstream(ep) else { return .Retry }
+    let .Some(conn) = connect_upstream_cached(ep, cache, now_epoch_secs()) else { return .Retry }
     let upstream_path = build_upstream_request_path(UpstreamPathSpec {
         host: ep.host.clone(),
         provider: target.provider.clone(),
@@ -1011,8 +1120,9 @@ priv fn forward_target(
     let active_conn = conn_after_send
     let pooled = !target.credentials.is_empty()
     if has_fallback || pooled {
+        let status_window = ReadWindow { timer: std.time.Timer.start() }
         let (next_conn, status, buffered) = read_status(client, move active_conn, mut poller,
-            ReadWindow { timer: std.time.Timer.start() }, StatusReadOptions { has_fallback: has_fallback, pooled: pooled })
+            mut status_window, StatusReadOptions { has_fallback: has_fallback, pooled: pooled })
         active_conn = next_conn
         if !(status is .Done) {
             upstream_poll_deregister(active_conn, mut poller)
@@ -1022,7 +1132,6 @@ priv fn forward_target(
         initial = buffered
     }
 
-    let wants_stream = request_wants_stream(body)
     let (done_conn, result) = if candidate.limit > 0 {
         fetch_upstream_bounded(client, move active_conn, mut poller, move initial, mut candidate, mut capture)
     } else {
@@ -1067,83 +1176,71 @@ priv fn take_upstream_slot(mut windows: Vec<UpstreamWindow>, name: str, limit: u
 }
 
 priv fn forward(
-    client: std.os.Fd, targets: Vec<ResolvedTarget>, body: str, public_model: str, path: str,
-    mut candidate: CacheCandidate, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
-) -> ForwardOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    client: std.os.Fd, mut poller: std.sys.Poller, targets: Vec<ResolvedTarget>, body: str, public_model: str, path: str,
+    wants_stream: bool, mut candidate: CacheCandidate, cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+) -> ForwardOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
     let capture = new_usage_capture()
     let outcome = ForwardOutcome { forwarded: false, status: 0, usage: .None, failovers: 0 }
-    provide { std.sys.Poll.Live } {
-        let poller = std.sys.Poll.open() catch {
-            std.sys.IoError { .. } => {
-                outcome.status = 502
-                reply(client, "502 Bad Gateway") catch {
-                    std.sys.IoError { .. } => return outcome
-                }
-                outcome.forwarded = true
-                return outcome
+    std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => return outcome
+    }
+    defer std.sys.Poll.deregister_fd(mut poller, client.borrow()) ?? ()
+    let throttled = false
+    for i in 0..targets.len() {
+        let target = targets[i].clone()
+        let tried: Vec<u64> = []
+        loop {
+            // Charge just before each attempt. Never hold the lock over network I/O.
+            if !target.credentials.is_empty() {
+                let now = now_epoch_secs()
+                let selected = std.sync.Shared.with_mutex(cache, { mut c => take_pooled_slot(mut c, target, now, tried) })
+                let .Some(at) = selected else { break }
+                tried.push(at)
+                target.api_key = target.credentials[at].api_key.clone()
+            } else if target.rpm_limit > 0 {
+                let now = now_epoch_secs()
+                let admitted = std.sync.Shared.with_mutex(cache, { mut c =>
+                    take_upstream_slot(mut c.provider_windows, target.name, target.rpm_limit, now)
+                })
+                if !admitted { break }
             }
-        }
-        defer std.sys.Poll.close(mut poller) ?? ()
-        std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch {
-            std.sys.IoError { .. } => return outcome
-        }
-        let throttled = false
-        for i in 0..targets.len() {
-            let target = targets[i].clone()
-            let tried: Vec<u64> = []
-            loop {
-                // Charge just before each attempt. Never hold the lock over network I/O.
-                if !target.credentials.is_empty() {
-                    let now = now_epoch_secs()
-                    let selected = std.sync.Shared.with_mutex(cache, { mut c => take_pooled_slot(mut c, target, now, tried) })
-                    let .Some(at) = selected else { break }
-                    tried.push(at)
-                    target.api_key = target.credentials[at].api_key.clone()
-                } else if target.rpm_limit > 0 {
-                    let now = now_epoch_secs()
-                    let admitted = std.sync.Shared.with_mutex(cache, { mut c =>
-                        take_upstream_slot(mut c.provider_windows, target.name, target.rpm_limit, now)
-                    })
-                    if !admitted { break }
-                }
-                outcome.upstream = target.name.clone()
-                outcome.upstream_model = target.model.clone()
-                outcome.provider = target.provider.clone()
-                outcome.failovers = outcome.attempts
-                outcome.attempts += 1
-                let has_fallback = i + 1 < targets.len()
-                let result = forward_target(client, mut poller, target, body, public_model, path, has_fallback, mut capture, mut candidate)
-                throttled = result is .Throttled
-                if throttled {
-                    let now = now_epoch_secs()
-                    let at = tried[tried.len() - 1]
-                    std.sync.Shared.with_mutex(cache, { mut c => pause_credential(mut c, target.name, at, now) })
-                    continue
-                }
-                if result is .Retry { break }
-                if capture.response_bytes == 0 && candidate.body is .Some(buffered) {
-                    capture.response_bytes = buffered.len()
-                }
-                outcome.forwarded = result is .Done
-                outcome.status = capture.status
-                outcome.usage = capture.latest
-                outcome.response_bytes = capture.response_bytes
-                return outcome
+            outcome.upstream = target.name.clone()
+            outcome.upstream_model = target.model.clone()
+            outcome.provider = target.provider.clone()
+            outcome.failovers = outcome.attempts
+            outcome.attempts += 1
+            let has_fallback = i + 1 < targets.len()
+            let result = forward_target(client, mut poller, target, body, public_model, path, wants_stream, has_fallback, mut capture, mut candidate, cache)
+            throttled = result is .Throttled
+            if throttled {
+                let now = now_epoch_secs()
+                let at = tried[tried.len() - 1]
+                std.sync.Shared.with_mutex(cache, { mut c => pause_credential(mut c, target.name, at, now) })
+                continue
             }
-        }
-        if (outcome.attempts == 0 && !targets.is_empty()) || throttled {
-            outcome.status = 429
-            let response = json_error("429 Too Many Requests", "upstream_rate_limited", "All matching upstreams are at their request limit.")
-            outcome.forwarded = send_plain_str_deadline(client, response, CLIENT_WRITE_TIMEOUT_MS)
+            if result is .Retry { break }
+            if capture.response_bytes == 0 && candidate.body is .Some(buffered) {
+                capture.response_bytes = buffered.len()
+            }
+            outcome.forwarded = result is .Done
+            outcome.status = capture.status
+            outcome.usage = capture.latest
+            outcome.response_bytes = capture.response_bytes
             return outcome
         }
-        outcome.status = 502
-        reply(client, "502 Bad Gateway") catch {
-            std.sys.IoError { .. } => return outcome
-        }
-        outcome.forwarded = true
-        outcome
     }
+    if (outcome.attempts == 0 && !targets.is_empty()) || throttled {
+        outcome.status = 429
+        let response = json_error("429 Too Many Requests", "upstream_rate_limited", "All matching upstreams are at their request limit.")
+        outcome.forwarded = send_plain_str_deadline(client, response, CLIENT_WRITE_TIMEOUT_MS)
+        return outcome
+    }
+    outcome.status = 502
+    reply(client, "502 Bad Gateway") catch {
+        std.sys.IoError { .. } => return outcome
+    }
+    outcome.forwarded = true
+    outcome
 }
 
 test "upstream RPM meters share names, isolate other names and reopen at 60 seconds" {
@@ -1427,4 +1524,36 @@ test "stalled upstreams end at their deadline and slow first bodies survive" {
         assert coalesced is .Stop
         assert elapsed < 2000
     }
+}
+
+test "request_stream_usage handles clean include_usage and duplicate options safely" {
+    let clean = "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    assert request_stream_usage(clean) == clean
+    let dup_opts = "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stream_options\":{\"include_usage\":false}}"
+    assert request_stream_usage(dup_opts) == "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    let dup_field = "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true,\"include_usage\":false}}"
+    assert request_stream_usage(dup_field) == "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+}
+
+test "push_usage_slice handles split chunks, unicode-escaped usage keys, and oversized lines" {
+    let capture = new_usage_capture()
+    push_usage_slice(mut capture, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n")
+    assert capture.latest.is_none()
+    // Split a single SSE usage line across two chunks.
+    push_usage_slice(mut capture, "data: {\"us")
+    push_usage_slice(mut capture, "age\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n")
+    let .Some(split_u) = capture.latest else {
+        assert false
+        return
+    }
+    assert split_u.prompt_tokens == 11 && split_u.completion_tokens == 7 && split_u.total_tokens == 18
+
+    // Unicode-escaped key must not be skipped by the byte pre-filter.
+    let esc = new_usage_capture()
+    push_usage_slice(mut esc, "data: {\"\\u0075sage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5}}\n")
+    let .Some(esc_u) = esc.latest else {
+        assert false
+        return
+    }
+    assert esc_u.prompt_tokens == 2 && esc_u.completion_tokens == 3 && esc_u.total_tokens == 5
 }

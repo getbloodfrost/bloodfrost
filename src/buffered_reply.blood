@@ -27,7 +27,7 @@ priv fn read_buffered_reply(client: std.os.Fd, move conn: UpstreamConn, timer: s
     let header = std.bytes.Bytes.new()
     loop {
         if timer.elapsed_ms() >= limits.timeout_ms { return .None }
-        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+        match poll_peer_or_client(client, conn, mut poller, mut events, mut window) {
             .Waiting => continue,
             .ClientGone | .TimedOut => return .None,
             .Ready => {}

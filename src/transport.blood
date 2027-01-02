@@ -33,45 +33,51 @@ priv enum PlainDeadlineRecv {
     Error,
 }
 
+// Nonblocking receive with deadline on an fd already in O_NONBLOCK mode.
+priv fn recv_plain_nb_deadline(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64, timeout_ms: u64) -> PlainDeadlineRecv
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    // Most reads are already queued. Only an idle peer needs a poller.
+    let queued = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
+    match queued {
+        .Ok(count) => return if count == 0 { .Eof } else { .Data { count: count } },
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {},
+        .Err(_) => return .Error,
+    }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return .Error
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => return .Error
+    }
+    defer std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+    let events = Vec.new<std.sys.PollEvent>()
+    let timer = std.time.Timer.start()
+    loop {
+        let .Some(slice_ms) = deadline_slice(timer, timeout_ms) else { return .Timeout }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(slice_ms * 1000000)) catch {
+            std.sys.IoError { .. } => return .Error
+        }
+        if ready == 0 { continue }
+        let count = std.sys.Net.recv_upto(fd, mut buf, max_bytes) catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => continue,
+            std.sys.IoError { .. } => return .Error,
+        }
+        if count == 0 { return .Eof }
+        return .Data { count: count }
+    }
+}
+
 // Wait for one plain-socket read, returning Timeout instead of leaving a
 // worker stuck on a peer that never sends again. Blocking mode is restored
 // before returning so existing Net.send/recv callers keep their behavior.
 priv fn recv_plain_deadline(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64, timeout_ms: u64) -> PlainDeadlineRecv
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-        std.sys.Net.set_nonblocking(fd, true) catch {
-            std.sys.IoError { .. } => return .Error
-        }
-        defer std.sys.Net.set_nonblocking(fd, false) ?? ()
-        // Most reads are already queued. Only an idle peer needs a poller.
-        let queued = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
-        match queued {
-            .Ok(count) => return if count == 0 { .Eof } else { .Data { count: count } },
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {},
-            .Err(_) => return .Error,
-        }
-        let poller = std.sys.Poll.open() catch {
-            std.sys.IoError { .. } => return .Error
-        }
-        defer std.sys.Poll.close(mut poller) ?? ()
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
-            std.sys.IoError { .. } => return .Error
-        }
-        defer std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
-        let events = Vec.new<std.sys.PollEvent>()
-        let timer = std.time.Timer.start()
-        loop {
-            let .Some(slice_ms) = deadline_slice(timer, timeout_ms) else { return .Timeout }
-            let ready = std.sys.Poll.wait(mut poller, mut events, .Some(slice_ms * 1000000)) catch {
-                std.sys.IoError { .. } => return .Error
-            }
-            if ready == 0 { continue }
-            let count = std.sys.Net.recv_upto(fd, mut buf, max_bytes) catch {
-                std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => continue,
-                std.sys.IoError { .. } => return .Error,
-            }
-            if count == 0 { return .Eof }
-            return .Data { count: count }
-        }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => return .Error
+    }
+    defer std.sys.Net.set_nonblocking(fd, false) ?? ()
+    recv_plain_nb_deadline(fd, mut buf, max_bytes, timeout_ms)
 }
 
 // Send one buffer without losing the count after a partial nonblocking write.
@@ -104,6 +110,73 @@ priv fn send_plain_buffer_deadline(
     true
 }
 
+// Vectored nonblocking write on an fd already in O_NONBLOCK mode.
+priv fn send_plain_vectored_nb_deadline(
+    fd: std.os.Fd,
+    a: [u8],
+    b: [u8],
+    timer: std.time.Timer,
+    timeout_ms: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let total = a.len() + b.len()
+    if total == 0 { return true }
+    let sent = 0u64
+    while sent < total {
+        let count = if sent < a.len() {
+            std.sys.Net.send_vectored2(fd, a[sent..], b) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => break,
+                std.sys.IoError { .. } => return false,
+            }
+        } else {
+            let b_off = sent - a.len()
+            std.sys.Net.send_vectored2(fd, b[b_off..], []) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => break,
+                std.sys.IoError { .. } => return false,
+            }
+        }
+        if count == 0 { return false }
+        sent += count
+    }
+    if sent >= total { return true }
+    let remaining = std.bytes.Bytes.with_capacity(total - sent)
+    if sent < a.len() {
+        remaining.push_bytes(a[sent..])
+        remaining.push_bytes(b)
+    } else {
+        remaining.push_bytes(b[sent - a.len()..])
+    }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+    let events = Vec.new<std.sys.PollEvent>()
+    send_plain_buffer_deadline(fd, remaining, 0, mut poller, mut events, timer, timeout_ms)
+}
+
+// Nonblocking vectored write with a single total deadline. Sends both slices
+// in one syscall with zero copies on the fast path, only opening a poller if
+// the kernel send buffer fills.
+priv fn send_plain_vectored_deadline(
+    fd: std.os.Fd,
+    a: [u8],
+    b: [u8],
+    timer: std.time.Timer,
+    timeout_ms: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if a.len() + b.len() == 0 { return true }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Net.set_nonblocking(fd, false) ?? ()
+    send_plain_vectored_nb_deadline(fd, a, b, timer, timeout_ms)
+}
+
 // A single timer covers both the header and body, so a slow peer cannot reset
 // the write deadline by accepting an occasional byte.
 priv fn send_plain_request_deadline(
@@ -114,76 +187,19 @@ priv fn send_plain_request_deadline(
     timeout_ms: u64,
 ) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    std.sys.Net.set_nonblocking(fd, true) catch {
-        std.sys.IoError { .. } => return false
-    }
-    defer std.sys.Net.set_nonblocking(fd, false) ?? ()
-    let poller = std.sys.Poll.open() catch {
-        std.sys.IoError { .. } => return false
-    }
-    defer std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch {
-        std.sys.IoError { .. } => return false
-    }
-    defer std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
-    let events = Vec.new<std.sys.PollEvent>()
-    let head_bytes = std.bytes.Bytes.new()
-    head_bytes.push_str(head)
-    if !send_plain_buffer_deadline(fd, head_bytes, 0, mut poller, mut events, timer, timeout_ms) {
-        return false
-    }
-    if body.is_empty() { return true }
-    let body_bytes = std.bytes.Bytes.new()
-    body_bytes.push_str(body)
-    send_plain_buffer_deadline(fd, body_bytes, 0, mut poller, mut events, timer, timeout_ms)
-}
-
-// Nonblocking client write with a total deadline so unread responses cannot pin workers.
-priv fn send_plain_bytes_deadline(fd: std.os.Fd, data: std.bytes.Bytes, timeout_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    if data.is_empty() { return true }
-    std.sys.Net.set_nonblocking(fd, true) catch {
-        std.sys.IoError { .. } => return false
-    }
-    defer std.sys.Net.set_nonblocking(fd, false) ?? ()
-    let sent = 0u64
-    // Fast path: most responses fit into the socket send buffer without polling.
-    while sent < data.len() {
-        let count = std.sys.Net.send_from(fd, data, sent) catch {
-            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => break,
-            std.sys.IoError { .. } => return false,
-        }
-        if count == 0 { return false }
-        sent += count
-    }
-    if sent >= data.len() { return true }
-    let poller = std.sys.Poll.open() catch {
-        std.sys.IoError { .. } => return false
-    }
-    defer std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch {
-        std.sys.IoError { .. } => return false
-    }
-    defer std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
-    let events = Vec.new<std.sys.PollEvent>()
-    let timer = std.time.Timer.start()
-    send_plain_buffer_deadline(fd, data, sent, mut poller, mut events, timer, timeout_ms)
+    send_plain_vectored_deadline(fd, head, body, timer, timeout_ms)
 }
 
 priv fn send_plain_str_deadline(fd: std.os.Fd, data: str, timeout_ms: u64) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if data.is_empty() { return true }
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(data)
-    send_plain_bytes_deadline(fd, bytes, timeout_ms)
+    send_plain_vectored_deadline(fd, data, [], std.time.Timer.start(), timeout_ms)
 }
 
-priv fn send_plain_slice_deadline(fd: std.os.Fd, data: [u8], timeout_ms: u64) -> bool
+priv fn send_plain_slice_nb_deadline(fd: std.os.Fd, data: [u8], timeout_ms: u64) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if data.is_empty() { return true }
-    let bytes = std.bytes.Bytes.new()
-    for i in 0..data.len() { bytes.push_byte(data[i]) }
-    send_plain_bytes_deadline(fd, bytes, timeout_ms)
+    send_plain_vectored_nb_deadline(fd, data, [], std.time.Timer.start(), timeout_ms)
 }
 
 priv fn send_client_deadline(client: std.os.Fd, data: str)
@@ -471,9 +487,85 @@ priv fn connect_tcp(addrs: Vec<std.sys.SocketAddr>, timer: std.time.Timer, timeo
     .None
 }
 
-priv fn connect_upstream(ep: ParsedEndpoint) -> Option<UpstreamConn>
+priv fn resolve_socket_addrs_cached(
+    host: str,
+    port: u16,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    now_secs: u64,
+) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Dns } {
+    let parsed = try std.sys.SocketAddr.parse_ip(host, port)
+    if parsed is .Ok(direct) {
+        return [direct]
+    }
+    let cached = std.sync.Shared.with_mutex(cache, { mut c =>
+        dns_cache_lookup(c.dns_cache, host, port, now_secs)
+    })
+    if cached is .Some(addrs) { return addrs }
+    let resolved = resolve_socket_addrs(host, port)
+    if !resolved.is_empty() {
+        let copy = resolved.clone()
+        std.sync.Shared.with_mutex(cache, { mut c =>
+            dns_cache_store(mut c.dns_cache, move host.clone(), move copy, now_secs)
+        })
+    }
+    resolved
+}
+
+priv fn cached_system_roots(cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>) -> Option<tls.TrustStore>
+    needs { std.sys.TlsRoots } {
+    let existing = std.sync.Shared.with_mutex(cache, { mut c => c.system_roots.clone() })
+    if existing is .Some(roots) { return .Some(roots) }
+    let roots = tls.TrustStore.system() catch {
+        tls.Error.Cert { .. }
+        | tls.Error.Alert { .. }
+        | tls.Error.Protocol { .. }
+        | tls.Error.Truncated { .. }
+        | tls.Error.Io { .. }
+        | tls.Error.Disabled => return .None
+    }
+    let copy = roots.clone()
+    std.sync.Shared.with_mutex(cache, { mut c =>
+        if c.system_roots.is_none() {
+            c.system_roots = .Some(copy)
+        }
+    })
+    .Some(roots)
+}
+
+priv fn connect_upstream_cached(
+    ep: ParsedEndpoint,
+    cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
+    now_secs: u64,
+) -> Option<UpstreamConn>
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
-    dial_endpoint(ep, UPSTREAM_CONNECT_TIMEOUT_MS)
+    let timeout = UPSTREAM_CONNECT_TIMEOUT_MS
+    let timer = std.time.Timer.start()
+    let addrs = resolve_socket_addrs_cached(ep.host, ep.port, cache, now_secs)
+    if addrs.is_empty() { return .None }
+    let .Some(fd) = connect_tcp(addrs, timer, timeout) else { return .None }
+    if !ep.tls {
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+        }
+        return .Some(.Plain { fd: fd })
+    }
+    let .Some(roots) = cached_system_roots(cache) else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let elapsed = timer.elapsed_ms()
+    if elapsed >= timeout {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let .Some(stream) = complete_tls_handshake(move fd, ep.host, move roots, timeout - elapsed) else {
+        return .None
+    }
+    .Some(.Tls { stream: stream })
 }
 
 priv fn dial_endpoint(ep: ParsedEndpoint, timeout: u64) -> Option<UpstreamConn>
@@ -483,6 +575,12 @@ priv fn dial_endpoint(ep: ParsedEndpoint, timeout: u64) -> Option<UpstreamConn>
     if addrs.is_empty() { return .None }
     let .Some(fd) = connect_tcp(addrs, timer, timeout) else { return .None }
     if !ep.tls {
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+        }
         return .Some(.Plain { fd: fd })
     }
     let roots = tls.TrustStore.system() catch {
@@ -566,7 +664,7 @@ priv fn send_upstream_timed(move conn: UpstreamConn, head: str, body: str, timer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match conn {
         .Plain { fd } => {
-            let ok = send_plain_request_deadline(fd, head, body, timer, timeout)
+            let ok = send_plain_vectored_nb_deadline(fd, head, body, timer, timeout)
             (.Plain { fd: fd }, ok)
         }
         .Tls { stream } => {
@@ -583,8 +681,9 @@ priv fn upstream_recv(move conn: UpstreamConn, mut buf: std.bytes.Bytes) -> (Ups
     needs { std.sys.Net, tls.Tls } {
     match conn {
         .Plain { fd } => {
-            let count = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {
-                std.sys.IoError { .. } => return (.Plain { fd: fd }, .Error)
+            let count = std.sys.Net.recv_upto(fd, mut buf, 16384) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => return (.Plain { fd: fd }, .Blocked),
+                std.sys.IoError { .. } => return (.Plain { fd: fd }, .Error),
             }
             if count == 0 {
                 (.Plain { fd: fd }, .Eof)
@@ -728,4 +827,31 @@ test "tls ServerName and TrustStore validate SNI hostnames" {
     assert sni == .Dns { name: "api.anthropic.com" }
     let store = tls.TrustStore.new()
     assert store.len() == 0
+}
+
+test "resolve_socket_addrs_cached reuses DNS entries across ports until TTL expires" {
+    provide { std.sys.Dns.Memory } {
+        let cache = std.sync.Shared.new_mutex(new_response_cache(CacheConfig {
+            max_entries: 0, ttl_secs: 0, max_entry_bytes: 0, default_enabled: false,
+        }))
+        defer std.sync.Shared.release_mutex(move cache)
+        std.sys.DnsTable.set("cached.upstream.test", ["127.0.0.1"])
+        let first = resolve_socket_addrs_cached("cached.upstream.test", 443, cache, 100)
+        assert first.len() == 1 && first[0].port() == 443
+
+        // Update DNS table before TTL expiry: cached entry is reused with the new requested port.
+        std.sys.DnsTable.set("cached.upstream.test", ["127.0.0.2"])
+        let hit = resolve_socket_addrs_cached("cached.upstream.test", 8443, cache, 129)
+        assert hit.len() == 1 && hit[0].port() == 8443 && hit[0].text() == "127.0.0.1:8443"
+
+        // After 30s TTL expiry, fresh DNS lookup sees the updated IP.
+        let refreshed = resolve_socket_addrs_cached("cached.upstream.test", 8443, cache, 130)
+        assert refreshed.len() == 1 && refreshed[0].text() == "127.0.0.2:8443"
+
+        // Failed lookups are never cached.
+        assert resolve_socket_addrs_cached("missing.upstream.test", 443, cache, 130).is_empty()
+        std.sys.DnsTable.set("missing.upstream.test", ["127.0.0.3"])
+        let recovered = resolve_socket_addrs_cached("missing.upstream.test", 443, cache, 131)
+        assert recovered.len() == 1 && recovered[0].text() == "127.0.0.3:443"
+    }
 }
