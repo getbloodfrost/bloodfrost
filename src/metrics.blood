@@ -124,6 +124,62 @@ priv fn metric_overflow_index(series: Vec<DimMetricSeries>) -> u64 {
     } else { series.len() }
 }
 
+priv fn record_event_locked(mut snap: MetricsSnapshot, ev: MetricEvent, labels: MetricLabels) {
+    if snap.exporting && ev.has_latency {
+        if snap.pending.len() < 1024 && labels.model.len() <= 512 && labels.provider.len() <= 128 {
+            snap.pending.push(InferenceEvent {
+                parent: ev.trace_parent,
+                row: InferenceRow {
+                    end_ns: ev.end_ns, model: labels.model.clone(), provider: labels.provider.clone(),
+                    outcome: labels.outcome.clone(), latency_ms: ev.latency_ms, cache_hit: ev.cache_hit,
+                    prompt_tokens: ev.prompt_tokens, completion_tokens: ev.completion_tokens, cost_microusd: ev.cost_microusd,
+                },
+            })
+        } else {
+            snap.export_drops = sat_add_u64(snap.export_drops, 1)
+        }
+    }
+    snap.cost_microusd_total = saturating_add_u64(snap.cost_microusd_total, ev.cost_microusd)
+    if ev.cache_hit { snap.cache_hits_total = saturating_add_u64(snap.cache_hits_total, 1) }
+
+    let index = metric_series_index(snap.series, labels)
+    if index == snap.series.len() {
+        if snap.series.len() < MAX_METRIC_SERIES {
+            snap.series.push(DimMetricSeries {
+                team: labels.team.clone(),
+                model: labels.model.clone(),
+                provider: labels.provider.clone(),
+                outcome: labels.outcome.clone(),
+            })
+            index = snap.series.len() - 1
+        } else {
+            let overflow = metric_overflow_index(snap.series)
+            if overflow == snap.series.len() {
+                snap.series.push(DimMetricSeries {
+                    team: "_other", model: "_other", provider: "_other", outcome: "_other",
+                })
+                index = snap.series.len() - 1
+            } else {
+                index = overflow
+            }
+        }
+    }
+    snap.series[index].requests = saturating_add_u64(snap.series[index].requests, 1)
+    snap.series[index].prompt_tokens = saturating_add_u64(snap.series[index].prompt_tokens, ev.prompt_tokens)
+    snap.series[index].completion_tokens = saturating_add_u64(snap.series[index].completion_tokens, ev.completion_tokens)
+    snap.series[index].cost_microusd = saturating_add_u64(snap.series[index].cost_microusd, ev.cost_microusd)
+
+    if ev.has_latency {
+        let bounds = latency_bucket_bounds()
+        let bucket = for i in 0..bounds.len() {
+            if ev.latency_ms <= bounds[i] { break i }
+        } else { bounds.len() }
+        snap.latency_buckets[bucket] = saturating_add_u64(snap.latency_buckets[bucket], 1)
+        snap.latency_sum_ms = saturating_add_u64(snap.latency_sum_ms, ev.latency_ms)
+        snap.latency_count = saturating_add_u64(snap.latency_count, 1)
+    }
+}
+
 priv fn metrics_record_event(m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>, ev: MetricEvent) {
     let labels = MetricLabels {
         team: metric_label(ev.team),
@@ -132,59 +188,59 @@ priv fn metrics_record_event(m: view std.sync.Shared<std.sync.Mutex<MetricsSnaps
         outcome: metric_label(ev.outcome),
     }
     std.sync.Shared.with_mutex(m, { mut snap =>
-        if snap.exporting && ev.has_latency {
-            if snap.pending.len() < 1024 && labels.model.len() <= 512 && labels.provider.len() <= 128 {
-                snap.pending.push(InferenceEvent {
-                    parent: ev.trace_parent,
-                    row: InferenceRow {
-                        end_ns: ev.end_ns, model: labels.model.clone(), provider: labels.provider.clone(),
-                        outcome: labels.outcome.clone(), latency_ms: ev.latency_ms, cache_hit: ev.cache_hit,
-                        prompt_tokens: ev.prompt_tokens, completion_tokens: ev.completion_tokens, cost_microusd: ev.cost_microusd,
-                    },
-                })
-            } else {
-                snap.export_drops = sat_add_u64(snap.export_drops, 1)
-            }
-        }
-        snap.cost_microusd_total = saturating_add_u64(snap.cost_microusd_total, ev.cost_microusd)
-        if ev.cache_hit { snap.cache_hits_total = saturating_add_u64(snap.cache_hits_total, 1) }
+        record_event_locked(mut snap, ev, labels)
+    })
+}
 
-        let index = metric_series_index(snap.series, labels)
-        if index == snap.series.len() {
-            if snap.series.len() < MAX_METRIC_SERIES {
-                snap.series.push(DimMetricSeries {
-                    team: labels.team.clone(),
-                    model: labels.model.clone(),
-                    provider: labels.provider.clone(),
-                    outcome: labels.outcome.clone(),
-                })
-                index = snap.series.len() - 1
-            } else {
-                let overflow = metric_overflow_index(snap.series)
-                if overflow == snap.series.len() {
-                    snap.series.push(DimMetricSeries {
-                        team: "_other", model: "_other", provider: "_other", outcome: "_other",
-                    })
-                    index = snap.series.len() - 1
-                } else {
-                    index = overflow
-                }
-            }
+// Batches failover counters, token totals, and dimensional event recording
+// into a single mutex acquisition on request completion.
+priv fn metrics_record_completed(
+    m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    failovers: u64,
+    usage: Option<TokenUsage>,
+    ev: MetricEvent,
+) {
+    let labels = MetricLabels {
+        team: metric_label(ev.team),
+        model: metric_label(ev.model),
+        provider: metric_label(ev.provider),
+        outcome: metric_label(ev.outcome),
+    }
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        if failovers > 0 {
+            snap.upstream_failovers_total = saturating_add_u64(snap.upstream_failovers_total, failovers)
         }
-        snap.series[index].requests = saturating_add_u64(snap.series[index].requests, 1)
-        snap.series[index].prompt_tokens = saturating_add_u64(snap.series[index].prompt_tokens, ev.prompt_tokens)
-        snap.series[index].completion_tokens = saturating_add_u64(snap.series[index].completion_tokens, ev.completion_tokens)
-        snap.series[index].cost_microusd = saturating_add_u64(snap.series[index].cost_microusd, ev.cost_microusd)
+        if usage is .Some(u) {
+            let total = if u.total_tokens > 0 { u.total_tokens } else { saturating_add_u64(u.prompt_tokens, u.completion_tokens) }
+            snap.prompt_tokens_total = saturating_add_u64(snap.prompt_tokens_total, u.prompt_tokens)
+            snap.completion_tokens_total = saturating_add_u64(snap.completion_tokens_total, u.completion_tokens)
+            snap.tokens_total = saturating_add_u64(snap.tokens_total, total)
+        }
+        record_event_locked(mut snap, ev, labels)
+    })
+}
 
-        if ev.has_latency {
-            let bounds = latency_bucket_bounds()
-            let bucket = for i in 0..bounds.len() {
-                if ev.latency_ms <= bounds[i] { break i }
-            } else { bounds.len() }
-            snap.latency_buckets[bucket] = saturating_add_u64(snap.latency_buckets[bucket], 1)
-            snap.latency_sum_ms = saturating_add_u64(snap.latency_sum_ms, ev.latency_ms)
-            snap.latency_count = saturating_add_u64(snap.latency_count, 1)
+priv fn metrics_record_admission_rejection(
+    m: view std.sync.Shared<std.sync.Mutex<MetricsSnapshot>>,
+    team: str,
+    model: str,
+    status: u64,
+) {
+    let outcome = if status == 429 { "rate_limited" } else if status == 403 { "forbidden" } else { "error" }
+    let ev = MetricEvent {
+        team: team.clone(), model: model.clone(), outcome: outcome, has_latency: false,
+    }
+    let labels = MetricLabels {
+        team: metric_label(ev.team),
+        model: metric_label(ev.model),
+        provider: metric_label(ev.provider),
+        outcome: metric_label(ev.outcome),
+    }
+    std.sync.Shared.with_mutex(m, { mut snap =>
+        if status == 429 {
+            snap.rate_limited_total = saturating_add_u64(snap.rate_limited_total, 1)
         }
+        record_event_locked(mut snap, ev, labels)
     })
 }
 

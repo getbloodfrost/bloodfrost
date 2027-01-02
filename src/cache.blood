@@ -4,6 +4,14 @@ priv const DEFAULT_CACHE_MAX_ENTRY_BYTES: u64 = 1048576
 priv const MAX_CANON_DEPTH: u64 = 64
 // Bounds canonicalization work without excluding long chats or large tool schemas.
 priv const MAX_CANON_NODES: u64 = 16384
+priv const DNS_CACHE_TTL_SECS: u64 = 30
+priv const DNS_CACHE_MAX_ENTRIES: u64 = 64
+
+priv struct DnsCacheEntry {
+    host: str,
+    addrs: Vec<std.sys.SocketAddr>,
+    expires_at: u64,
+}
 
 priv struct CacheConfig {
     max_entries: u64,
@@ -31,12 +39,50 @@ priv struct ResponseCache {
     provider_windows: Vec<UpstreamWindow> = [],
     pools: Vec<PoolMeter> = [],
     bindings: Vec<SessionBinding> = [],
+    system_roots: Option<tls.TrustStore> = .None,
+    dns_cache: Vec<DnsCacheEntry> = [],
     config: CacheConfig,
     entries: Vec<CacheEntry>,
     tick: u64,
     hits: u64,
     misses: u64,
     evictions: u64,
+}
+
+priv fn dns_cache_lookup(entries: Vec<DnsCacheEntry>, host: str, port: u16, now_secs: u64) -> Option<Vec<std.sys.SocketAddr>> {
+    for i in 0..entries.len() {
+        if entries[i].host == host && entries[i].expires_at > now_secs {
+            let out: Vec<std.sys.SocketAddr> = []
+            for j in 0..entries[i].addrs.len() {
+                out.push(entries[i].addrs[j].with_port(port))
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn dns_cache_store(mut entries: Vec<DnsCacheEntry>, move host: str, move addrs: Vec<std.sys.SocketAddr>, now_secs: u64) {
+    if addrs.is_empty() { return }
+    let expires_at = saturating_add_u64(now_secs, DNS_CACHE_TTL_SECS)
+    for i in 0..entries.len() {
+        if entries[i].host == host {
+            entries[i].addrs = addrs
+            entries[i].expires_at = expires_at
+            return
+        }
+    }
+    // Prune one expired entry before growing or evicting the oldest entry.
+    for i in 0..entries.len() {
+        if entries[i].expires_at <= now_secs {
+            entries[i] = DnsCacheEntry { host: host, addrs: addrs, expires_at: expires_at }
+            return
+        }
+    }
+    if entries.len() >= DNS_CACHE_MAX_ENTRIES {
+        entries.drop_front(1)
+    }
+    entries.push(DnsCacheEntry { host: host, addrs: addrs, expires_at: expires_at })
 }
 
 priv fn cache_config_from_gateway(cfg: GatewayConfig) -> CacheConfig {
@@ -355,7 +401,7 @@ priv fn fetch_upstream_bounded(
                 break
             }
         }
-        match poll_peer_or_client(client, conn, mut poller, mut events, window) {
+        match poll_peer_or_client(client, conn, mut poller, mut events, mut window) {
             .Waiting => continue,
             .ClientGone => {
                 capture.status = response.status
@@ -409,6 +455,8 @@ priv struct CacheForwardRequest {
     team_id: u64 = 0,
     key_id: u64 = 0,
     bypass: bool = false,
+    stream: bool = false,
+    cache_enabled: bool = true,
     path: str,
     model: str,
     canonical_model: str = "",
@@ -465,48 +513,77 @@ priv fn targets_support_plain_cache(targets: Vec<ResolvedTarget>, path: str) -> 
 
 priv fn forward_with_cache(
     client: std.os.Fd,
+    mut poller: std.sys.Poller,
     targets: Vec<ResolvedTarget>,
     request: CacheForwardRequest,
     cache: view std.sync.Shared<std.sync.Mutex<ResponseCache>>,
     now_secs: u64,
 ) -> ForwardOutcome
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, tls.Tls } {
-    let scoped_request = request.clone()
-    scoped_request.targets = targets.clone()
-    let affinity = session_hint(scoped_request)
+    let candidate = CacheCandidate {}
+    // Fast path: when response caching is off and there is only one target,
+    // skip cloning request/targets and avoid locking ResponseCache entirely.
+    if request.bypass || (!request.cache_enabled && targets.len() < 2) {
+        return forward(client, mut poller, targets, request.body, request.model, request.path, request.stream, mut candidate, cache)
+    }
+    let active_targets = targets.clone()
+    let affinity: Option<SessionHint> = if targets.len() >= 2 {
+        let hint_req = CacheForwardRequest {
+            team_id: request.team_id,
+            key_id: request.key_id,
+            bypass: request.bypass,
+            stream: request.stream,
+            cache_enabled: request.cache_enabled,
+            path: request.path.clone(),
+            model: request.model.clone(),
+            canonical_model: request.canonical_model.clone(),
+            header_block: request.header_block.clone(),
+            body: "",
+            targets: targets.clone(),
+        }
+        session_hint(hint_req)
+    } else {
+        .None
+    }
     if affinity is .Some(hint) {
         let primary = std.sync.Shared.with_mutex(cache, { mut c =>
             session_primary(c.bindings, hint, targets, now_secs)
         })
-        scoped_request.targets = promote_target(targets.clone(), primary)
+        active_targets = promote_target(targets.clone(), primary)
     }
-    let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config.clone() })
-    let key: Option<str> = if !request.bypass && cache_policy_allows(cfg, request.header_block, request.body) &&
-        targets_support_plain_cache(targets, request.path) { scoped_cache_key(scoped_request) } else { .None }
-    let candidate = CacheCandidate {}
+    let key: Option<str> = .None
     let semantic: Option<SemanticIndex> = .None
-    if key is .Some(cache_key) {
-        let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, cache_key.clone(), now_secs) })
-        // Never hold the cache lock while waiting for the embeddings service.
-        if hit.is_none() && cfg.semantic is .Some(target) &&
-            semantic_prompt(scoped_request) is .Some((scope, input)) &&
-            embed_prompt(client, target, input) is .Some(vector) {
-            let index = SemanticIndex { scope: scope, vector: vector }
-            let now = now_epoch_secs()
-            hit = std.sync.Shared.with_mutex(cache, { mut c => semantic_lookup(mut c, index, target.threshold, now) })
-            semantic = .Some(index)
-        }
-        if hit is .Some(entry) {
-            let response = cached_http_response(entry, "HIT")
-            let sent = send_plain_str_deadline(client, response, CLIENT_WRITE_TIMEOUT_MS)
-            return ForwardOutcome {
-                forwarded: sent, status: entry.status, usage: .None, failovers: 0, cache: .Hit,
-                upstream: entry.upstream, upstream_model: entry.upstream_model, provider: entry.provider,
+    if request.cache_enabled {
+        let cfg = std.sync.Shared.with_mutex(cache, { mut c => c.config.clone() })
+        if cache_policy_allows(cfg, request.header_block, request.body) &&
+            targets_support_plain_cache(targets, request.path) {
+            let scoped_request = request.clone()
+            scoped_request.targets = targets.clone()
+            key = scoped_cache_key(scoped_request)
+            if key is .Some(cache_key) {
+                let hit = std.sync.Shared.with_mutex(cache, { mut c => cache_get(mut c, cache_key.clone(), now_secs) })
+                // Never hold the cache lock while waiting for the embeddings service.
+                if hit.is_none() && cfg.semantic is .Some(target) &&
+                    semantic_prompt(scoped_request) is .Some((scope, input)) &&
+                    embed_prompt(client, target, input) is .Some(vector) {
+                    let index = SemanticIndex { scope: scope, vector: vector }
+                    let now = now_epoch_secs()
+                    hit = std.sync.Shared.with_mutex(cache, { mut c => semantic_lookup(mut c, index, target.threshold, now) })
+                    semantic = .Some(index)
+                }
+                if hit is .Some(entry) {
+                    let response = cached_http_response(entry, "HIT")
+                    let sent = send_plain_str_deadline(client, response, CLIENT_WRITE_TIMEOUT_MS)
+                    return ForwardOutcome {
+                        forwarded: sent, status: entry.status, usage: .None, failovers: 0, cache: .Hit,
+                        upstream: entry.upstream, upstream_model: entry.upstream_model, provider: entry.provider,
+                    }
+                }
+                candidate.limit = cfg.max_entry_bytes
             }
         }
-        candidate.limit = cfg.max_entry_bytes
     }
-    let result = forward(client, scoped_request.targets, request.body, request.model, request.path, mut candidate, cache)
+    let result = forward(client, mut poller, active_targets, request.body, request.model, request.path, request.stream, mut candidate, cache)
     if affinity is .Some(hint) && result.forwarded && result.status >= 200 && result.status < 300 {
         let completed = now_epoch_secs()
         std.sync.Shared.with_mutex(cache, { mut c => bind_session(mut c.bindings, hint, result, completed) })

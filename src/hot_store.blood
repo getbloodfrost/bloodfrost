@@ -19,12 +19,50 @@ priv struct PendingUsageDelta {
     last_used_at: u64,
 }
 
+// O(1) lookup index rebuilt whenever HotStore's state snapshot changes.
+// Preserves exact fail-closed duplicate and revoked key detection by indexing
+// both active and revoked keys under their 13-byte key_prefix plus an
+// unindexed bucket for legacy/imported prefix-less keys.
+priv struct HotIndex {
+    built: bool = false,
+    keys_by_prefix: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
+    unindexed_keys: Vec<u64> = [],
+    key_by_id: Map<u64, u64> = Map.new<u64, u64>(),
+    team_by_id: Map<u64, u64> = Map.new<u64, u64>(),
+}
+
+priv fn rebuild_hot_index(state: GatewayState) -> HotIndex {
+    let idx = HotIndex { built: true }
+    for i in 0..state.teams.len() {
+        idx.team_by_id.insert(state.teams[i].id, i)
+    }
+    for i in 0..state.keys.len() {
+        let key = state.keys[i]
+        idx.key_by_id.insert(key.id, i)
+        if key.key_prefix.len() == 13 {
+            let bucket = idx.keys_by_prefix.lookup(key.key_prefix) ?? []
+            bucket.push(i)
+            idx.keys_by_prefix.insert(key.key_prefix.clone(), bucket)
+        } else {
+            idx.unindexed_keys.push(i)
+        }
+    }
+    idx
+}
+
+priv fn ensure_hot_index(mut hot: HotStore) {
+    if !hot.index.built {
+        hot.index = rebuild_hot_index(hot.state)
+    }
+}
+
 // One mutex per listener. Never hold it across upstream I/O, journal encoding,
 // fsync, or waiting for a file lock. Only the publisher owns state.lock.
 // The baseline is the last published set of counters, not an auth snapshot.
 priv struct HotStore {
     state: GatewayState,
     base: Vec<VirtualKey>,
+    index: HotIndex = HotIndex {},
     stamp: Option<std.sys.Stat> = .None,
     state_version: u64 = 0,
     publishing: bool = false,
@@ -150,6 +188,7 @@ priv fn refresh_store(dir: str, mut hot: HotStore)
         if hot.dirty { merge_usage(mut state, hot.state, hot.base) }
         hot.state = state
         hot.base = base
+        hot.index.built = false
         hot.stamp = .Some(after)
         return
     }
@@ -175,6 +214,7 @@ priv fn refresh_store_sql_locked(store: view std.sync.Shared<std.sync.Mutex<HotS
         if hot.dirty { merge_usage(mut merged, hot.state, hot.base) }
         hot.state = merged
         hot.base = base
+        hot.index.built = false
         hot.state_version = new_ver
     })
 }
@@ -227,6 +267,7 @@ priv fn sql_flush_usage(store: view std.sync.Shared<std.sync.Mutex<HotStore>>)
                 if hot.dirty { merge_usage(mut merged, hot.state, local_state.keys) }
                 hot.state = merged
                 hot.base = db_state.keys.clone()
+                hot.index.built = false
                 if new_ver > hot.state_version { hot.state_version = new_ver }
             })
         }
@@ -433,25 +474,31 @@ priv fn hold_reservation(mut hot: HotStore, access: Admission) {
     hot.reservations.push(TokenReservation { key_id: access.key_id, amount: access.reserved, cost: access.reserved_cost })
 }
 
+priv fn release_reservation_locked(mut hot: HotStore, key_id: u64, amount: u64, cost: u64) {
+    if amount == 0 && cost == 0 { return }
+    for i in 0..hot.reservations.len() {
+        if hot.reservations[i].key_id == key_id && hot.reservations[i].amount == amount && hot.reservations[i].cost == cost {
+            let _ = hot.reservations.swap_remove(i) catch {
+                std.NotFound { .. } => return
+            }
+            return
+        }
+    }
+}
+
 // Every admission pairs with exactly one release, deferred by the caller so
 // that rejections, disconnects and I/O failures cannot leak budget.
 priv fn hot_release(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, key_id: u64, amount: u64, cost: u64) {
     if amount == 0 && cost == 0 { return }
     std.sync.Shared.with_mutex(store, { mut hot =>
-        for i in 0..hot.reservations.len() {
-            if hot.reservations[i].key_id == key_id && hot.reservations[i].amount == amount && hot.reservations[i].cost == cost {
-                let _ = hot.reservations.swap_remove(i) catch {
-                    std.NotFound { .. } => return
-                }
-                return
-            }
-        }
+        release_reservation_locked(mut hot, key_id, amount, cost)
     })
 }
 
 priv fn hot_admit(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, header: str, request: AdmissionRequest) -> Admission
     needs { Storage, std.sys.Fs, std.sys.Clock } {
     let is_sql = Storage.is_sql()
+    let token = if request.endpoint == "/api/playground/chat" { "" } else { extract_gateway_key(header) ?? "" }
     let timer = std.time.Timer.start()
     loop {
         let last = timer.elapsed_ms() >= RESERVATION_GRACE_MS
@@ -460,9 +507,12 @@ priv fn hot_admit(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: st
             if !is_sql {
                 refresh_store(dir, mut hot) ?? return .Some(Admission { status: 500 })
             }
+            ensure_hot_index(mut hot)
             let attempt = request.clone()
-            attempt.in_flight = hot.reservations.clone()
-            let access = authenticate_request(mut hot.state, header, attempt)
+            if !hot.reservations.is_empty() {
+                attempt.in_flight = hot.reservations.clone()
+            }
+            let access = authenticate_request_indexed(mut hot.state, hot.index, header, token, attempt)
             if access.status == 200 {
                 hot.dirty = true
                 hold_reservation(mut hot, access)
@@ -627,8 +677,13 @@ priv fn persist_log_sql(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, r
     }
 }
 
-priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, move log: RequestLog, usage: Option<TokenUsage>)
-    needs { Storage, std.sys.Clock, std.sys.Fs } {
+priv fn hot_finish(
+    store: view std.sync.Shared<std.sync.Mutex<HotStore>>,
+    dir: str,
+    move log: RequestLog,
+    usage: Option<TokenUsage>,
+    reservation: TokenReservation,
+) needs { Storage, std.sys.Clock, std.sys.Fs } {
     loop {
         let done = std.sync.Shared.with_mutex(store, { mut hot =>
             if hot.draining || hot.shared_files { return false }
@@ -640,10 +695,16 @@ priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
                     completion_tokens: clamp_ingest_u64(tokens.completion_tokens),
                     total_tokens: clamp_ingest_u64(tokens.total_tokens),
                 }
-                apply_usage(mut hot.state, mut entry, clamped)
+                ensure_hot_index(mut hot)
+                if hot.index.key_by_id.lookup(entry.key_id) is .Some(at) {
+                    apply_usage_at(mut hot.state, at, mut entry, clamped)
+                } else {
+                    apply_usage(mut hot.state, mut entry, clamped)
+                }
                 hot.dirty = true
             }
             enqueue(mut hot, move entry)
+            release_reservation_locked(mut hot, reservation.key_id, reservation.amount, reservation.cost)
             true
         })
         if done { return }
@@ -653,9 +714,15 @@ priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir:
             } else {
                 let _ = persist_log(dir, log, usage)
             }
+            hot_release(store, reservation.key_id, reservation.amount, reservation.cost)
             return
         }
     }
+}
+
+priv fn hot_complete(store: view std.sync.Shared<std.sync.Mutex<HotStore>>, dir: str, move log: RequestLog, usage: Option<TokenUsage>)
+    needs { Storage, std.sys.Clock, std.sys.Fs } {
+    hot_finish(store, dir, move log, usage, TokenReservation { key_id: 0, amount: 0, cost: 0 })
 }
 
 priv fn hot_management(store: view std.sync.Shared<std.sync.Mutex<HotStore>>,

@@ -43,6 +43,7 @@ priv fn usage_from_json(payload: str) -> Option<TokenUsage> {
 }
 
 priv fn parse_usage_event(payload: str, previous: Option<TokenUsage>) -> Option<TokenUsage> {
+    if !payload.contains("usage") && !payload.contains("\\u") { return .None }
     let doc = std.json.Doc.parse(payload) catch {
         std.json.Bad { .. } => return .None
     }
@@ -69,6 +70,7 @@ priv fn parse_usage_event(payload: str, previous: Option<TokenUsage>) -> Option<
 }
 
 priv fn extract_usage(payload: str) -> Option<TokenUsage> {
+    if !payload.contains("usage") && !payload.contains("\\u") { return .None }
     let latest: Option<TokenUsage> = .None
     let saw_data = false
     for line in payload.lines() {

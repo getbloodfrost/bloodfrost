@@ -1513,19 +1513,27 @@ priv fn sanitize_zero_log_text(value: str, zero_log: bool) -> str {
     if zero_log { "redacted" } else { value.clone() }
 }
 
+priv fn apply_usage_at(mut state: GatewayState, at: u64, mut log: RequestLog, tokens: TokenUsage) {
+    log.usage_known = true
+    log.prompt_tokens = tokens.prompt_tokens
+    log.completion_tokens = tokens.completion_tokens
+    log.total_tokens = tokens.total_tokens
+    record_limit_completion(mut state, at, log.timestamp, tokens.total_tokens, log.cost_microusd)
+    state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, tokens.prompt_tokens)
+    state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, tokens.completion_tokens)
+    state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, tokens.total_tokens)
+    if log.cost_microusd > 0 {
+        state.keys[at].cost_microusd = sat_add_u64(state.keys[at].cost_microusd, log.cost_microusd)
+    }
+}
+
 priv fn apply_usage(mut state: GatewayState, mut log: RequestLog, tokens: TokenUsage) {
     log.usage_known = true
     log.prompt_tokens = tokens.prompt_tokens
     log.completion_tokens = tokens.completion_tokens
     log.total_tokens = tokens.total_tokens
     if key_index(state, log.key_id) is .Some(at) {
-        record_limit_completion(mut state, at, log.timestamp, tokens.total_tokens, log.cost_microusd)
-        state.keys[at].prompt_tokens = sat_add_u64(state.keys[at].prompt_tokens, tokens.prompt_tokens)
-        state.keys[at].completion_tokens = sat_add_u64(state.keys[at].completion_tokens, tokens.completion_tokens)
-        state.keys[at].total_tokens = sat_add_u64(state.keys[at].total_tokens, tokens.total_tokens)
-        if log.cost_microusd > 0 {
-            state.keys[at].cost_microusd = sat_add_u64(state.keys[at].cost_microusd, log.cost_microusd)
-        }
+        apply_usage_at(mut state, at, mut log, tokens)
     }
 }
 
@@ -2141,34 +2149,7 @@ priv struct TokenEstimate {
     output_limit: u64 = 0,
 }
 
-priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
-    if media_endpoint(endpoint) || count_only_endpoint(endpoint) { return TokenEstimate { required: 0, reserved: 0 } }
-    let raw = body.len() / 4 + 1
-    let has_inline_image = endpoint != "/v1/embeddings" && body.contains("data:image/")
-    let prompt = if has_inline_image && raw > MAX_PROMPT_ESTIMATE {
-        MAX_PROMPT_ESTIMATE
-    } else {
-        raw
-    }
-    let required_prompt = if has_inline_image || body.len() <= PROMPT_FLOOR_MARGIN_BYTES {
-        0u64
-    } else {
-        (body.len() - PROMPT_FLOOR_MARGIN_BYTES) / 4
-    }
-    if endpoint == "/v1/embeddings" {
-        return TokenEstimate { required: required_prompt, reserved: prompt, prompt: prompt }
-    }
-    let doc = std.json.Doc.parse(body) ?? return TokenEstimate {
-        required: required_prompt,
-        reserved: sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS),
-        prompt: prompt,
-    }
-    let explicit_output = 0u64
-    for name in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
-        let limit = doc_u64(doc.root(), name)
-        if limit > explicit_output { explicit_output = limit }
-    }
-    let choices = doc_u64(doc.root(), "n")
+priv fn finish_token_estimate(prompt: u64, required_prompt: u64, explicit_output: u64, choices: u64) -> TokenEstimate {
     let scaled_explicit = if explicit_output > 0 && choices > 1 {
         if explicit_output > std.u64.MAX / choices { std.u64.MAX } else { explicit_output * choices }
     } else {
@@ -2187,6 +2168,167 @@ priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
         prompt: prompt,
         output_limit: scaled_explicit,
     }
+}
+
+priv fn estimate_request_tokens(endpoint: str, body: str) -> TokenEstimate {
+    if media_endpoint(endpoint) || count_only_endpoint(endpoint) { return TokenEstimate { required: 0, reserved: 0 } }
+    let raw = body.len() / 4 + 1
+    let has_inline_image = endpoint != "/v1/embeddings" && body.contains("data:image/")
+    let prompt = if has_inline_image && raw > MAX_PROMPT_ESTIMATE {
+        MAX_PROMPT_ESTIMATE
+    } else {
+        raw
+    }
+    let required_prompt = if has_inline_image || body.len() <= PROMPT_FLOOR_MARGIN_BYTES {
+        0u64
+    } else {
+        (body.len() - PROMPT_FLOOR_MARGIN_BYTES) / 4
+    }
+    if endpoint == "/v1/embeddings" {
+        return TokenEstimate { required: required_prompt, reserved: prompt, prompt: prompt }
+    }
+    let cursor = std.json.Cursor.new(body)
+    let explicit_output = 0u64
+    let choices = 0u64
+    loop {
+        let .Some(field) = cursor.next_field() catch {
+            std.json.Bad { .. } => return TokenEstimate {
+                required: required_prompt,
+                reserved: sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS),
+                prompt: prompt,
+            }
+        } else { break }
+        if field.key_eq("max_tokens") || field.key_eq("max_completion_tokens") || field.key_eq("max_output_tokens") {
+            let limit = field.value.as_u64() ?? 0
+            if limit > explicit_output { explicit_output = limit }
+        } else if field.key_eq("n") {
+            choices = field.value.as_u64() ?? 0
+        }
+    }
+    if !cursor.at_end() {
+        return TokenEstimate {
+            required: required_prompt,
+            reserved: sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS),
+            prompt: prompt,
+        }
+    }
+    finish_token_estimate(prompt, required_prompt, explicit_output, choices)
+}
+
+priv struct InspectedBody {
+    model: str = "",
+    stream: bool = false,
+    estimate: TokenEstimate = TokenEstimate { required: 0, reserved: 0 },
+}
+
+// Single-pass zero-DOM inspection of an inference request body.
+// Produces the exact same model, stream flag, and token estimate as calling
+// model_name, request_wants_stream, and estimate_request_tokens separately,
+// including duplicate-"model" and trailing-data rejection.
+priv fn inspect_inference_body(endpoint: str, body: str) -> InspectedBody {
+    let is_media_or_count = media_endpoint(endpoint) || count_only_endpoint(endpoint)
+    let is_embeddings = endpoint == "/v1/embeddings"
+    let raw = if is_media_or_count { 0u64 } else { body.len() / 4 + 1 }
+    let has_inline_image = !is_media_or_count && !is_embeddings && body.contains("data:image/")
+    let prompt = if is_media_or_count {
+        0u64
+    } else if has_inline_image && raw > MAX_PROMPT_ESTIMATE {
+        MAX_PROMPT_ESTIMATE
+    } else {
+        raw
+    }
+    let required_prompt = if is_media_or_count || has_inline_image || body.len() <= PROMPT_FLOOR_MARGIN_BYTES {
+        0u64
+    } else {
+        (body.len() - PROMPT_FLOOR_MARGIN_BYTES) / 4
+    }
+    let fallback_estimate = if is_media_or_count {
+        TokenEstimate { required: 0, reserved: 0 }
+    } else if is_embeddings {
+        TokenEstimate { required: required_prompt, reserved: prompt, prompt: prompt }
+    } else {
+        TokenEstimate {
+            required: required_prompt,
+            reserved: sat_add_u64(prompt, DEFAULT_OUTPUT_TOKENS),
+            prompt: prompt,
+        }
+    }
+
+    let cursor = std.json.Cursor.new(body)
+    let model = ""
+    let model_seen = false
+    let model_ambiguous = false
+    let stream = false
+    let explicit_output = 0u64
+    let choices = 0u64
+    loop {
+        let .Some(field) = cursor.next_field() catch {
+            std.json.Bad { .. } => return InspectedBody { model: "", stream: false, estimate: fallback_estimate }
+        } else { break }
+        if field.key_eq("model") {
+            if model_seen {
+                model_ambiguous = true
+            } else {
+                model_seen = true
+                if (try field.value.as_str()) is .Ok(s) {
+                    model = s
+                } else {
+                    model_ambiguous = true
+                }
+            }
+        } else if field.key_eq("stream") {
+            stream = field.value.as_bool() ?? false
+        } else if !is_media_or_count && !is_embeddings {
+            if field.key_eq("max_tokens") || field.key_eq("max_completion_tokens") || field.key_eq("max_output_tokens") {
+                let limit = field.value.as_u64() ?? 0
+                if limit > explicit_output { explicit_output = limit }
+            } else if field.key_eq("n") {
+                choices = field.value.as_u64() ?? 0
+            }
+        }
+    }
+    if !cursor.at_end() {
+        return InspectedBody { model: "", stream: false, estimate: fallback_estimate }
+    }
+    let estimate = if is_media_or_count || is_embeddings {
+        fallback_estimate
+    } else {
+        finish_token_estimate(prompt, required_prompt, explicit_output, choices)
+    }
+    InspectedBody {
+        model: if model_ambiguous { "" } else { model },
+        stream: stream,
+        estimate: estimate,
+    }
+}
+
+priv fn inspect_model_and_stream(body: str) -> (str, bool) {
+    let cursor = std.json.Cursor.new(body)
+    let model = ""
+    let model_seen = false
+    let model_ambiguous = false
+    let stream = false
+    loop {
+        let .Some(field) = cursor.next_field() catch {
+            std.json.Bad { .. } => return ("", false)
+        } else { break }
+        if field.key_eq("model") {
+            if model_seen {
+                model_ambiguous = true
+            } else {
+                model_seen = true
+                if (try field.value.as_str()) is .Ok(s) {
+                    model = s
+                } else {
+                    model_ambiguous = true
+                }
+            }
+        } else if field.key_eq("stream") {
+            stream = field.value.as_bool() ?? false
+        }
+    }
+    if !cursor.at_end() { return ("", false) }
+    (if model_ambiguous { "" } else { model }, stream)
 }
 
 priv fn estimate_tokens(endpoint: str, body: str) -> u64 {
@@ -2250,13 +2392,12 @@ priv fn reject_known(state: GatewayState, request: AdmissionRequest, at: u64, st
     }
 }
 
-priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -> Admission
+priv fn admit_key_indexed(mut state: GatewayState, request: AdmissionRequest, at: u64, team_at: u64) -> Admission
     needs { std.sys.Clock } {
     let key = state.keys[at].clone()
     if key.revoked { return Admission {} }
     let now = now_epoch_secs()
     if key.expires_at > 0 && now >= key.expires_at { return Admission { error: "key_expired" } }
-    let .Some(team_at) = team_index(state, key.team_id) else { return Admission {} }
     let team = state.teams[team_at]
     if !owner_active(state, team, key.owner_user_id) { return Admission {} }
     if request.deployment is .Some(binding) && !deployment_current(state, binding, team.id) {
@@ -2320,6 +2461,50 @@ priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -
     state.keys[at].window_start = start
     state.keys[at].window_count = count
     access
+}
+
+priv fn admit_key(mut state: GatewayState, request: AdmissionRequest, at: u64) -> Admission
+    needs { std.sys.Clock } {
+    if state.keys[at].revoked { return Admission {} }
+    let .Some(team_at) = team_index(state, state.keys[at].team_id) else { return Admission {} }
+    admit_key_indexed(mut state, request, at, team_at)
+}
+
+priv fn authenticate_request_indexed(mut state: GatewayState, index: HotIndex, header: str, token: str, request: AdmissionRequest) -> Admission
+    needs { std.sys.Clock } {
+    if request.endpoint == "/api/playground/chat" {
+        return authenticate_request(mut state, header, request)
+    }
+    if token.is_empty() { return Admission {} }
+    let .Some(at) = authenticated_key_index_indexed(state, index, token) else { return Admission {} }
+    let .Some(team_at) = index.team_by_id.lookup(state.keys[at].team_id) else { return Admission {} }
+    admit_key_indexed(mut state, request, at, team_at)
+}
+
+priv fn authenticated_key_index_indexed(state: GatewayState, index: HotIndex, token: str) -> Option<u64> {
+    // Fail closed if any revoked record or duplicate active record shares this secret,
+    // checking both the matching 13-byte prefix bucket and legacy/unindexed keys.
+    let matched_at: Option<u64> = .None
+    if token.len() >= 13 {
+        if index.keys_by_prefix.get_view(token[0..13]) is .Some(bucket) {
+            for i in bucket {
+                if secret_matches_hash(state.keys[i], token) {
+                    if state.keys[i].revoked || matched_at.is_some() { return .None }
+                    matched_at = .Some(i)
+                }
+            }
+        }
+    }
+    for i in index.unindexed_keys {
+        if secret_matches_hash(state.keys[i], token) {
+            if state.keys[i].revoked || matched_at.is_some() { return .None }
+            matched_at = .Some(i)
+        }
+    }
+    if matched_at is .Some(at) && verify_secret(state.keys[at], token) {
+        return .Some(at)
+    }
+    .None
 }
 
 priv fn authenticate_request(mut state: GatewayState, header: str, request: AdmissionRequest) -> Admission
@@ -3358,4 +3543,84 @@ test "demoting or disabling an admin invalidates pending invitations permanently
             assert accept_invitation(dir, "{\"token\":\"$tok_b\",\"password\":\"newpass123\"}", false)?.starts_with("HTTP/1.1 410 Gone")
         })?
     }
+}
+
+test "HotIndex fails closed on duplicate and revoked keys across indexed and legacy buckets" {
+    let secret = "bfrost_abcdef1234567890"
+    let state = GatewayState {
+        users: [],
+        sessions: [],
+        teams: [Team { id: 1, name: "t", allowed_models: ["chat"], members: [] }],
+        keys: [
+            VirtualKey { id: 10, team_id: 1, name: "k1", key_prefix: secret[0..13].clone(), secret_hash: hash_secret(secret, "10"), revoked: false },
+        ],
+        audit_logs: [],
+    }
+    let idx = rebuild_hot_index(state)
+    assert authenticated_key_index_indexed(state, idx, secret) == .Some(0)
+
+    // Duplicate active indexed key sharing the same secret fails closed.
+    let dup_state = state.clone()
+    dup_state.keys.push(VirtualKey { id: 11, team_id: 1, name: "k2", key_prefix: secret[0..13].clone(), secret_hash: hash_secret(secret, "11"), revoked: false })
+    let dup_idx = rebuild_hot_index(dup_state)
+    assert authenticated_key_index_indexed(dup_state, dup_idx, secret).is_none()
+
+    // Revoked legacy (unindexed, empty key_prefix) key sharing the same secret fails closed.
+    let rev_legacy = state.clone()
+    rev_legacy.keys.push(VirtualKey { id: 12, team_id: 1, name: "old", key_prefix: "", secret_hash: hash_secret(secret, "12"), revoked: true })
+    let rev_legacy_idx = rebuild_hot_index(rev_legacy)
+    assert authenticated_key_index_indexed(rev_legacy, rev_legacy_idx, secret).is_none()
+
+    // Revoked indexed key sharing the same secret fails closed.
+    let rev_indexed = state.clone()
+    rev_indexed.keys.push(VirtualKey { id: 13, team_id: 1, name: "old2", key_prefix: secret[0..13].clone(), secret_hash: hash_secret(secret, "13"), revoked: true })
+    let rev_indexed_idx = rebuild_hot_index(rev_indexed)
+    assert authenticated_key_index_indexed(rev_indexed, rev_indexed_idx, secret).is_none()
+
+    // Target key behind 2,000 unrelated keys still authenticates in O(1) via HotIndex.
+    let many = GatewayState {
+        users: [],
+        sessions: [],
+        teams: [Team { id: 1, name: "t", allowed_models: ["chat"], members: [] }],
+        keys: [],
+        audit_logs: [],
+    }
+    for i in 0..2000 {
+        let p = "bfrost_${i}"
+        while p.len() < 13 { p.push("0") }
+        many.keys.push(VirtualKey {
+            id: 1000 + i, team_id: 1, name: "d", key_prefix: p[0..13].clone(),
+            secret_hash: "0000000000000000000000000000000000000000000000000000000000000000", revoked: false,
+        })
+    }
+    many.keys.push(VirtualKey { id: 9999, team_id: 1, name: "target", key_prefix: secret[0..13].clone(), secret_hash: hash_secret(secret, "9999"), revoked: false })
+    let many_idx = rebuild_hot_index(many)
+    assert authenticated_key_index_indexed(many, many_idx, secret) == .Some(2000)
+    assert many_idx.key_by_id.lookup(9999) == .Some(2000)
+}
+
+test "inspect_inference_body matches model, stream, and token estimate semantics" {
+    let normal = r#"{"model":"chat","stream":true,"max_completion_tokens":50,"n":2,"messages":[{"role":"user","content":"hello"}]}"#
+    let r = inspect_inference_body("/v1/chat/completions", normal)
+    assert r.model == "chat"
+    assert r.stream
+    let est = estimate_request_tokens("/v1/chat/completions", normal)
+    assert r.estimate.required == est.required && r.estimate.reserved == est.reserved && r.estimate.output_limit == 100
+
+    // Duplicate "model" selector must be rejected (empty model).
+    let dup = inspect_inference_body("/v1/chat/completions", r#"{"model":"allowed","model":"blocked","stream":true}"#)
+    assert dup.model.is_empty()
+
+    // Non-string "model" must be rejected.
+    let bad_type = inspect_inference_body("/v1/chat/completions", r#"{"model":123,"stream":true}"#)
+    assert bad_type.model.is_empty()
+
+    // Trailing garbage must reject model and stream.
+    let trailing = inspect_inference_body("/v1/chat/completions", r#"{"model":"chat","stream":true} trailing"#)
+    assert trailing.model.is_empty() && !trailing.stream
+
+    // Embeddings endpoint still extracts model while skipping output reservation.
+    let emb = inspect_inference_body("/v1/embeddings", r#"{"model":"embed-1","input":"hello"}"#)
+    assert emb.model == "embed-1" && !emb.stream && emb.estimate.output_limit == 0
+    assert emb.estimate.reserved == emb.estimate.prompt
 }
