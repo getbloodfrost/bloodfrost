@@ -196,12 +196,6 @@ priv fn send_plain_str_deadline(fd: std.os.Fd, data: str, timeout_ms: u64) -> bo
     send_plain_vectored_deadline(fd, data, [], std.time.Timer.start(), timeout_ms)
 }
 
-priv fn send_plain_slice_deadline(fd: std.os.Fd, data: [u8], timeout_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    if data.is_empty() { return true }
-    send_plain_vectored_deadline(fd, data, [], std.time.Timer.start(), timeout_ms)
-}
-
 priv fn send_plain_slice_nb_deadline(fd: std.os.Fd, data: [u8], timeout_ms: u64) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if data.is_empty() { return true }
