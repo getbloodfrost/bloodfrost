@@ -339,7 +339,7 @@ priv fn read_bounded_http_response(move conn: UpstreamConn, timer: std.time.Time
         let (next_conn, status) = upstream_recv(move conn, mut buf)
         conn = next_conn
         match status {
-            .Data { .. } => {},
+            .Data => {},
             .Blocked => continue,
             .Eof => break,
             .Error => return .Err("connection failed while reading release metadata"),

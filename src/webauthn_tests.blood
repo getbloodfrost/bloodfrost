@@ -41,7 +41,7 @@ priv fn signature_257() -> str {
     "O7GufCZT5-XCv7ZmwjnnPqwvAOHCMmVfFNCvDzoNWVdGTlAoZFDxrY2I54KYpLtIVQaLL15VU_K6ecyj0tC7FFITOAO2s2m-gtKpDwynPpoIkRiOx8M-iapjEyr0xL4RuaqvxeLLnCSX8vv3Z1oZvMFtYkxfsHhVVmv8WlMUpI0l8Wjwz5lI6eR44Bd_PFWhCSqdtZBPq3zyf9lJ0BVQF-5uf5gWviReYYTksJ_heC-6627ctJEhp_zobcyNrAfMSz60TsYF4RwWIYzMhimiI_Fb5ej1yWDnRqP_HvjiTkA8wL22Vj8dmiPWP72TXRfyj33xULUXoEf_OEc3UHVuHw"
 }
 
-priv fn check_proof(attestation: str, signed: str, alg: i64) {
+priv fn check_proof(attestation: str, signed: str, alg: i64) needs { crypto.Crypto } {
     let .Some(key) = attested_key((attestation_data(web_bytes(attestation)) ?? .None) ?? [], web_fixture()) ?? .None else { assert false; return }
     assert key.alg == alg && key.credential_id == b64url("key") && key.sign_count == 1
     let .Some(public) = cose_key(web_bytes(key.public_key_cose)) ?? .None else { assert false; return }
@@ -52,9 +52,20 @@ priv fn check_proof(attestation: str, signed: str, alg: i64) {
 }
 
 test "WebAuthn none attestation and signed assertions for ES256 EdDSA and RS256" {
-    check_proof(attestation_7(), signature_7(), -7)
-    check_proof(attestation_8(), signature_8(), -8)
-    check_proof(attestation_257(), signature_257(), -257)
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        check_proof(attestation_7(), signature_7(), -7)
+        check_proof(attestation_8(), signature_8(), -8)
+        check_proof(attestation_257(), signature_257(), -257)
+    }
+    // Strict DER ECDSA decoder rejects malformed, non-minimal, negative, or trailing bytes.
+    let valid_der = web_bytes(signature_7())
+    assert der_ecdsa_p256_to_raw(valid_der).is_some()
+    let trailing = valid_der.clone()
+    trailing.push(0u8)
+    assert der_ecdsa_p256_to_raw(trailing).is_none()
+    assert der_ecdsa_p256_to_raw([48u8, 6u8, 2u8, 1u8, 128u8, 2u8, 1u8, 1u8]).is_none()
+    assert der_ecdsa_p256_to_raw([48u8, 7u8, 2u8, 2u8, 0u8, 1u8, 2u8, 1u8, 1u8]).is_none()
+    assert der_ecdsa_p256_to_raw([48u8, 6u8, 2u8, 1u8, 0u8, 2u8, 1u8, 1u8]).is_none()
 }
 
 test "WebAuthn RP and client data checks reject origin confusion and missing user presence" {
@@ -92,7 +103,7 @@ priv fn assertion_body(handle: str, signature: str) -> str {
 }
 
 test "WebAuthn consumes failed and successful challenges and audits counter rollback" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("passkey_flow", { dir =>
             let state = console_fixture()
             state.users[1].webauthn_handle = "handle"
@@ -211,7 +222,7 @@ test "login options window frees only requests that aged out" {
 }
 
 test "registration refuses a missing UV bit and consumes the challenge" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("registration_uv", { dir =>
             let state = console_fixture()
             let challenge = web_fixture()

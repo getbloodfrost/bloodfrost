@@ -488,7 +488,7 @@ test "impersonated key mutations record admin attribution" {
 }
 
 test "legacy sessions authenticate and expired sessions are pruned on login" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("session_pruning", { dir =>
             let future = now_epoch_secs() + 3600
             let user = make_user(1, NewUser {

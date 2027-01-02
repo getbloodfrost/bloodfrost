@@ -5,7 +5,7 @@ inputs:
   version:
     description: Exact Blood compiler version to install
     required: false
-    default: '0.0.28'
+    default: '0.0.30'
   cache-mode:
     description: >-
       Build mode used to key the Blood object cache (for example release or asan).
@@ -31,7 +31,7 @@ runs:
         BLOOD_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        if [[ "$BLOOD_VERSION" != "0.0.28" ]]; then
+        if [[ "$BLOOD_VERSION" != "0.0.30" ]]; then
           echo "::error::Unsupported pinned Blood version '$BLOOD_VERSION'. Update .github/actions/setup-blood/action.yml with verified SHA-256 checksums."
           exit 1
         fi
@@ -40,15 +40,15 @@ runs:
         case "$platform" in
           "Linux x86_64")
             host="linux-x86_64"
-            sha256="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+            sha256="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
             ;;
           "Linux aarch64")
             host="linux-arm64"
-            sha256="657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
+            sha256="db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387"
             ;;
           "Darwin arm64")
             host="macos-arm64"
-            sha256="67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+            sha256="302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
             ;;
           *)
             echo "::error::Unsupported host platform for Blood $BLOOD_VERSION: $platform"
@@ -68,23 +68,42 @@ runs:
           echo "archive_path=${archive_path}"
         } >> "$GITHUB_OUTPUT"
 
-    - name: Ensure Clang 16+ on Linux
+    - name: Ensure supported Clang on Linux
       if: runner.os == 'Linux'
       shell: bash
       run: |
         set -euo pipefail
-        need_clang=1
-        if command -v clang >/dev/null 2>&1; then
-          major="$(clang --version | head -n 1 | sed -nE 's/.*version ([0-9]+)\..*/\1/p')"
-          if [[ -n "$major" && "$major" -ge 16 ]]; then
-            need_clang=0
-            echo "Using preinstalled $(clang --version | head -n 1)"
-          fi
+        min_major=16
+        if [[ "$(uname -m)" == "aarch64" ]]; then
+          min_major=18
         fi
-        if [[ "$need_clang" -eq 1 ]]; then
+        find_clang() {
+          for cand in clang clang-21 clang-20 clang-19 clang-18 clang-17 clang-16; do
+            if command -v "$cand" >/dev/null 2>&1; then
+              major="$("$cand" --version | head -n 1 | sed -nE 's/.*version ([0-9]+)\..*/\1/p')"
+              if [[ -n "$major" && "$major" -ge "$min_major" ]]; then
+                echo "$cand"
+                return 0
+              fi
+            fi
+          done
+          return 1
+        }
+        chosen=""
+        if chosen="$(find_clang)"; then
+          echo "Using preinstalled $("$chosen" --version | head -n 1)"
+        else
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends clang
-          clang --version | head -n 1
+          if [[ "$min_major" -ge 18 ]]; then
+            sudo apt-get install -y -qq --no-install-recommends clang-19 lld-19 || sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 || sudo apt-get install -y -qq --no-install-recommends clang
+          else
+            sudo apt-get install -y -qq --no-install-recommends clang
+          fi
+          chosen="$(find_clang)"
+          echo "Installed $("$chosen" --version | head -n 1)"
+        fi
+        if [[ "$chosen" != "clang" ]]; then
+          echo "BLOOD_CC=$(command -v "$chosen")" >> "$GITHUB_ENV"
         fi
 
     - name: Cache locked Blood packages

@@ -78,7 +78,7 @@ priv fn prepare_journal(dir: str, limit: u64) -> (HotStore, History)
                     if !ids.contains(item.id) { records.push(item.clone()) }
                 }
                 records.sort_by({ a, b =>
-                    if a.id < b.id { Ordering.Less } else if a.id == b.id { Ordering.Equal } else { Ordering.Greater }
+                    if a.id < b.id { .Less } else if a.id == b.id { .Equal } else { .Greater }
                 })
             }
             // Fold all durable journal records into rollups BEFORE retention trimming!
@@ -114,7 +114,7 @@ priv fn merge_journal(dir: str, mut state: GatewayState, mut records: Vec<Reques
             if !ids.contains(item.id) { records.push(item.clone()) }
         }
         records.sort_by({ a, b =>
-            if a.id < b.id { Ordering.Less } else if a.id == b.id { Ordering.Equal } else { Ordering.Greater }
+            if a.id < b.id { .Less } else if a.id == b.id { .Equal } else { .Greater }
         })
     }
     retain_latest(mut records, limit)

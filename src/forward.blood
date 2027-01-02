@@ -653,8 +653,14 @@ priv fn consume_and_send(client: std.os.Fd, bytes: [u8], mut response: Response,
     (true, done)
 }
 
+@derive(Copy)
+priv struct StatusReadOptions {
+    has_fallback: bool = false,
+    pooled: bool = false,
+}
+
 // A fallback attempt retains bytes only until the status line is known.
-priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, window: ReadWindow, has_fallback: bool, pooled: bool) -> (UpstreamConn, AttemptResult, std.bytes.Bytes)
+priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.sys.Poller, window: ReadWindow, opts: StatusReadOptions) -> (UpstreamConn, AttemptResult, std.bytes.Bytes)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let incoming = std.bytes.Bytes.new()
     let events = Vec.new<std.sys.PollEvent>()
@@ -670,12 +676,12 @@ priv fn read_status(client: std.os.Fd, move conn: UpstreamConn, mut poller: std.
         match status {
             .Blocked => continue,
             .Eof | .Error => return (conn, .Retry, incoming),
-            .Data { .. } => {
+            .Data => {
                 let raw = incoming.view_of()
                 let end = std.bytes.find(raw, 0, raw.len(), "\r\n")
                 if end != raw.len() {
-                    if pooled && http_status(raw, end) == 429 { return (conn, .Throttled, incoming) }
-                    if has_fallback && retryable_status(raw, end) { return (conn, .Retry, incoming) }
+                    if opts.pooled && http_status(raw, end) == 429 { return (conn, .Throttled, incoming) }
+                    if opts.has_fallback && retryable_status(raw, end) { return (conn, .Retry, incoming) }
                     return (conn, .Done, incoming)
                 }
                 if raw.len() > MAX_LINE { return (conn, .Done, incoming) }
@@ -720,7 +726,7 @@ priv fn stream_response_passthrough(
                 return (conn, .Done)
             }
             .Error => return (conn, .Stop),
-            .Data { .. } => {
+            .Data => {
                 let bytes = incoming.view_range(start, incoming.len())
                 let (sent, done) = consume_and_send(client, bytes, mut response, mut line, mut capture)
                 if !sent { return (conn, .Stop) }
@@ -822,7 +828,7 @@ priv fn stream_response_translated(client: std.os.Fd, move conn: UpstreamConn, m
                 break
             }
             .Error => return fail_translated_response(client, move conn, mut capture, sse_started),
-            .Data { .. } => {
+            .Data => {
                 let bytes = incoming.view_range(start, incoming.len())
                 done = consume_decoded_body(mut response, mut line, mut body_buf, bytes)
                 capture.response_bytes = response.response_bytes
@@ -1006,7 +1012,7 @@ priv fn forward_target(
     let pooled = !target.credentials.is_empty()
     if has_fallback || pooled {
         let (next_conn, status, buffered) = read_status(client, move active_conn, mut poller,
-            ReadWindow { timer: std.time.Timer.start() }, has_fallback, pooled)
+            ReadWindow { timer: std.time.Timer.start() }, StatusReadOptions { has_fallback: has_fallback, pooled: pooled })
         active_conn = next_conn
         if !(status is .Done) {
             upstream_poll_deregister(active_conn, mut poller)

@@ -227,10 +227,17 @@ priv fn team_members_json(members: Vec<TeamMember>, include_all: bool, viewer_id
     body
 }
 
-priv fn team_json(state: GatewayState, team: Team, include_all_members: bool, viewer_id: u64, global_admin: bool) -> str needs { std.sys.Clock } {
+@derive(Copy)
+priv struct TeamViewOptions {
+    include_all_members: bool = false,
+    viewer_id: u64 = 0,
+    global_admin: bool = false,
+}
+
+priv fn team_json(state: GatewayState, team: Team, view_opts: TeamViewOptions) -> str needs { std.sys.Clock } {
     let body = "{\"id\":"
     body.push_u64(team.id)
-    if global_admin {
+    if view_opts.global_admin {
         body.push(",\"parent_team_id\":")
         body.push_u64(team.parent_team_id)
         body.push(",\"limit_usage\":")
@@ -243,7 +250,7 @@ priv fn team_json(state: GatewayState, team: Team, include_all_members: bool, vi
     body.push(",\"allowed_models\":")
     body.push(allowed_models_json(team.allowed_models))
     body.push(",\"members\":")
-    body.push(team_members_json(team.members, include_all_members, viewer_id))
+    body.push(team_members_json(team.members, view_opts.include_all_members, view_opts.viewer_id))
     body.push(",\"members_can_create_keys\":")
     body.push(std.json.encode(team.members_can_create_keys))
     body.push(",\"max_keys_per_member\":")
@@ -727,9 +734,16 @@ priv fn auth_status(dir: str, allow_signup: bool, headers: str) -> str
     json_response("200 OK", body)
 }
 
-priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str, updates_disabled_by_env: bool) -> str
-    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
-    if !bootstrap_token_allowed(headers, expected) {
+priv struct BootstrapOptions {
+    headers: str = "",
+    expected_token: str = "",
+    secure: bool = false,
+    updates_disabled_by_env: bool = false,
+}
+
+priv fn bootstrap(dir: str, body: str, opts: BootstrapOptions) -> str
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    if !bootstrap_token_allowed(opts.headers, opts.expected_token) {
         return json_error("403 Forbidden", "bootstrap_token_required", "a valid X-Bootstrap-Token header is required")
     }
     let request: CredentialsRequest = std.json.decode(body)?
@@ -762,7 +776,7 @@ priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str
             prune_expired_sessions(mut state, now_secs)
             state.sessions.push(make_session(id, token.clone(), now_secs + 86400u64))
             state.users.push(user)
-            if request.check_updates && !updates_disabled_by_env {
+            if request.check_updates && !opts.updates_disabled_by_env {
                 state.update_settings.enabled = true
             }
             add_audit(mut state, AuditDetails {
@@ -771,13 +785,13 @@ priv fn bootstrap(dir: str, body: str, secure: bool, headers: str, expected: str
                 target: request.email.clone(),
                 detail: "admin",
             })
-            cookie_response("201 Created", response, token, secure)
+            cookie_response("201 Created", response, token, opts.secure)
         }
     })?
 }
 
 priv fn login(dir: str, body: str, secure: bool) -> str
-    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: CredentialsRequest = std.json.decode(body)?
     let key = login_throttle_key(request.email)
     let now = now_epoch_secs()
@@ -855,7 +869,7 @@ priv fn login(dir: str, body: str, secure: bool) -> str
 }
 
 priv fn change_password(dir: str, header_block: str, body: str) -> str
-    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: PasswordRequest = std.json.decode(body)?
     if !validate_password(request.new_password) { return invalid_password() }
     let token = session_credential(header_block)
@@ -948,7 +962,7 @@ priv fn me(dir: str, header_block: str) -> str
 }
 
 priv fn create_user(dir: str, header_block: str, body: str) -> str
-    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: UserRequest = std.json.decode(body)?
     if !validate_email_length(request.email) { return invalid_email_response() }
     if !validate_password(request.password) { return invalid_password() }
@@ -1116,7 +1130,7 @@ priv fn create_team(dir: str, header_block: str, body: str) -> str
                     default_key_max_tokens: request.default_key_max_tokens,
                     default_key_rpm_limit: request.default_key_rpm_limit,
                 }
-                let response = team_json(state, team, true, actor.id, true)
+                let response = team_json(state, team, TeamViewOptions { include_all_members: true, viewer_id: actor.id, global_admin: true })
                 state.teams.push(team)
                 add_audit(mut state, AuditDetails {
                     actor: actor.email.clone(),
@@ -1162,7 +1176,7 @@ priv fn update_team(dir: str, header_block: str, body: str, team_id: u64) -> str
                 if request.default_key_max_requests is .Some(value) { state.teams[team_at].default_key_max_requests = value }
                 if request.default_key_max_tokens is .Some(value) { state.teams[team_at].default_key_max_tokens = value }
                 if request.default_key_rpm_limit is .Some(value) { state.teams[team_at].default_key_rpm_limit = value }
-                let response = team_json(state, state.teams[team_at], true, actor.id, true)
+                let response = team_json(state, state.teams[team_at], TeamViewOptions { include_all_members: true, viewer_id: actor.id, global_admin: true })
                 add_audit(mut state, AuditDetails {
                     actor: actor.email.clone(),
                     action: "team.update",
@@ -1190,7 +1204,7 @@ priv fn list_teams(state: GatewayState, header_block: str) -> str needs { std.sy
             if admin || member_role.is_some() {
                 if !first { body.push(",") }
                 let show_all = admin || member_role == .Some("admin")
-                body.push(team_json(state, state.teams[i], show_all, actor.id, admin))
+                body.push(team_json(state, state.teams[i], TeamViewOptions { include_all_members: show_all, viewer_id: actor.id, global_admin: admin }))
                 first = false
             }
         }
@@ -1723,7 +1737,7 @@ priv fn get_invitation(dir: str, path: str) -> str
 }
 
 priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
-    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let request: AcceptInviteRequest = std.json.decode(body)?
     if request.token.is_empty() || !validate_password(request.password) {
         return json_error("400 Bad Request", "invalid_invitation", "token and a password of 8 to 128 characters are required")
@@ -1797,16 +1811,16 @@ priv fn accept_invitation(dir: str, body: str, secure: bool) -> str
     })?
 }
 
-priv fn signup(
-    dir: str,
-    body: str,
-    secure: bool,
-    allow_signup: bool,
-    default_signup_team_ids: Vec<u64>,
-    default_signup_team: str,
-) -> str
-    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
-    if !allow_signup {
+priv struct SignupOptions {
+    secure: bool = false,
+    allow_signup: bool = false,
+    default_signup_team_ids: Vec<u64> = [],
+    default_signup_team: str = "",
+}
+
+priv fn signup(dir: str, body: str, opts: SignupOptions) -> str
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    if !opts.allow_signup {
         return json_error("403 Forbidden", "signup_disabled", "self-serve signup is disabled")
     }
     let request: CredentialsRequest = std.json.decode(body)?
@@ -1840,7 +1854,7 @@ priv fn signup(
                     role: "member",
                     password_hash: password_hash.clone(),
                 }, salt.clone())
-                let team_ids = selected_signup_team_ids(state, default_signup_team_ids.clone(), default_signup_team.clone())
+                let team_ids = selected_signup_team_ids(state, opts.default_signup_team_ids.clone(), opts.default_signup_team.clone())
                 state.users.push(user.clone())
                 add_user_to_invitation_teams(mut state, user_id, team_ids)
                 let now_secs = now_epoch_secs()
@@ -1852,7 +1866,7 @@ priv fn signup(
                     target: email.clone(),
                     detail: "member",
                 })
-                cookie_response("201 Created", session_response_json(session_token, user), session_token, secure)
+                cookie_response("201 Created", session_response_json(session_token, user), session_token, opts.secure)
             }
         }
     })?
@@ -1915,7 +1929,7 @@ pub struct ManagementRequest {
 }
 
 pub fn management_response(dir: str, move request: ManagementRequest) -> Option<str>
-    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    needs { Storage, std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto } {
     let ManagementRequest {
         model_aliases,
         max_logs,
@@ -1955,7 +1969,12 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
         } else if method == "POST" && path == "/api/auth/accept-invite" {
             .Some(accept_invitation(dir, body, secure)?)
         } else if method == "POST" && path == "/api/auth/signup" {
-            .Some(signup(dir, body, secure, allow_signup, default_signup_team_ids, default_signup_team)?)
+            .Some(signup(dir, body, SignupOptions {
+                secure: secure,
+                allow_signup: allow_signup,
+                default_signup_team_ids: default_signup_team_ids,
+                default_signup_team: default_signup_team,
+            })?)
         } else if method == "POST" && path == "/api/invitations" {
             .Some(create_invitation(dir, header_block, body)?)
         } else if method == "GET" && path == "/api/invitations" {
@@ -1967,7 +1986,12 @@ pub fn management_response(dir: str, move request: ManagementRequest) -> Option<
                 .Some(json_error("404 Not Found", "not_found", "invitation not found"))
             }
         } else if method == "POST" && path == "/api/auth/bootstrap" {
-            .Some(bootstrap(dir, body, secure, header_block, bootstrap_token, updates_disabled_by_env)?)
+            .Some(bootstrap(dir, body, BootstrapOptions {
+                headers: header_block,
+                expected_token: bootstrap_token,
+                secure: secure,
+                updates_disabled_by_env: updates_disabled_by_env,
+            })?)
         } else if method == "POST" && path == "/api/auth/login" {
             .Some(login(dir, body, secure)?)
         } else if method == "POST" && path == "/api/auth/logout" {
@@ -2542,7 +2566,7 @@ test "shared team isolates member keys usage and logs while team admin sees all"
 }
 
 test "team model updates member removal and auth status work end to end" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_team_lifecycle", { dir =>
             // Before bootstrap: status reports bootstrapped:false
             let pre_status = management_response(dir, ManagementRequest {
@@ -2672,7 +2696,7 @@ test "team model updates member removal and auth status work end to end" {
 }
 
 test "invitation lifecycle hides secrets accepts users and isolates keys" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_invitation_lifecycle", { dir =>
             let state = GatewayState {
                 users: [User {
@@ -2753,7 +2777,7 @@ test "invitation lifecycle hides secrets accepts users and isolates keys" {
 }
 
 test "invitation validation revocation expiration and admin authorization" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_invitation_guards", { dir =>
             let state = GatewayState {
                 users: [
@@ -2836,7 +2860,7 @@ test "invitation validation revocation expiration and admin authorization" {
 }
 
 test "auth status and optional self serve signup join configured teams" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_signup", { dir =>
             save_state(dir, empty_state())?
             let initial_status = management_response(dir, ManagementRequest {
@@ -2957,7 +2981,7 @@ test "zero expiry invitations are expired" {
 }
 
 test "login throttles normalized account failures and records an audit event" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_login_throttle", { dir =>
             let user = make_user(1, NewUser {
                 email: "user@example.test", password: "correct-password", role: "member",
@@ -3020,18 +3044,20 @@ test "login failure tracking is bounded and keeps active lockouts" {
 }
 
 test "addresses that differ only in case keep their own accounts" {
-    let upper = make_user(1, NewUser { email: "User@example.test", password: "upper-password", role: "admin" }, "a")
-    let lower = make_user(2, NewUser { email: "user@example.test", password: "lower-password", role: "member" }, "b")
-    let state = GatewayState { users: [upper, lower], sessions: [], teams: [], keys: [], audit_logs: [], next_id: 3 }
-    for (email, id) in [("User@example.test", 1u64), ("user@example.test", 2u64), ("USER@example.test", 1u64)] {
-        let .Some(user) = login_user(state, email) else {
-            assert false
-            return
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let upper = make_user(1, NewUser { email: "User@example.test", password: "upper-password", role: "admin" }, "a")
+        let lower = make_user(2, NewUser { email: "user@example.test", password: "lower-password", role: "member" }, "b")
+        let state = GatewayState { users: [upper, lower], sessions: [], teams: [], keys: [], audit_logs: [], next_id: 3 }
+        for (email, id) in [("User@example.test", 1u64), ("user@example.test", 2u64), ("USER@example.test", 1u64)] {
+            let .Some(user) = login_user(state, email) else {
+                assert false
+                return
+            }
+            assert user.id == id
         }
-        assert user.id == id
+        assert login_user(state, "nobody@example.test").is_none()
+        assert email_taken(state, " USER@EXAMPLE.TEST ")
     }
-    assert login_user(state, "nobody@example.test").is_none()
-    assert email_taken(state, " USER@EXAMPLE.TEST ")
 }
 
 test "teams with legacy names stay editable" {
@@ -3068,7 +3094,7 @@ test "admission estimates follow the requested output" {
 }
 
 test "a configured bootstrap token guards the management route" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_bootstrap_token", { dir =>
             let body = "{\"email\":\"admin@example.test\",\"password\":\"admin-password\"}"
             for (header, status) in [("", "403"), ("X-Bootstrap-Token: wrong\r\n", "403"), ("X-Bootstrap-Token: secret\r\n", "201")] {
@@ -3152,21 +3178,21 @@ test "bootstrap token comparison rejects missing and duplicate headers" {
 }
 
 test "bootstrap rejects short and overlong passwords" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_password_policy", { dir =>
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"short\"}", false, "", "", false)?.starts_with("HTTP/1.1 400 Bad Request")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"short\"}", BootstrapOptions {})?.starts_with("HTTP/1.1 400 Bad Request")
             let long_password = ""
             for _ in 0..129u64 { long_password.push("a") }
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"$long_password\"}", false, "", "", false)?.starts_with("HTTP/1.1 400 Bad Request")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"$long_password\"}", BootstrapOptions {})?.starts_with("HTTP/1.1 400 Bad Request")
             assert load_state(dir)?.users.is_empty()
-            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"12345678\"}", false, "", "", false)?.starts_with("HTTP/1.1 201 Created")
-            assert bootstrap(dir, "{\"email\":\"duplicate@example.test\",\"password\":\"short\"}", false, "", "", false)?.starts_with("HTTP/1.1 409 Conflict")
+            assert bootstrap(dir, "{\"email\":\"admin@example.test\",\"password\":\"12345678\"}", BootstrapOptions {})?.starts_with("HTTP/1.1 201 Created")
+            assert bootstrap(dir, "{\"email\":\"duplicate@example.test\",\"password\":\"short\"}", BootstrapOptions {})?.starts_with("HTTP/1.1 409 Conflict")
         })?
     }
 }
 
 test "all password routes reject short and overlong passwords" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_password_routes", { dir =>
             let future = now_epoch_secs() + 3600
             let admin = make_user(1, NewUser {
@@ -3191,8 +3217,8 @@ test "all password routes reject short and overlong passwords" {
             assert change_password(dir, header, "{\"current_password\":\"admin-password\",\"new_password\":\"$long_password\"}")?.starts_with("HTTP/1.1 400 Bad Request")
             assert accept_invitation(dir, "{\"token\":\"invite-token\",\"password\":\"short\"}", false)?.starts_with("HTTP/1.1 400 Bad Request")
             assert accept_invitation(dir, "{\"token\":\"invite-token\",\"password\":\"$long_password\"}", false)?.starts_with("HTTP/1.1 400 Bad Request")
-            assert signup(dir, "{\"email\":\"self@example.test\",\"password\":\"short\"}", false, true, [], "")?.starts_with("HTTP/1.1 400 Bad Request")
-            assert signup(dir, "{\"email\":\"self@example.test\",\"password\":\"$long_password\"}", false, true, [], "")?.starts_with("HTTP/1.1 400 Bad Request")
+            assert signup(dir, "{\"email\":\"self@example.test\",\"password\":\"short\"}", SignupOptions { allow_signup: true })?.starts_with("HTTP/1.1 400 Bad Request")
+            assert signup(dir, "{\"email\":\"self@example.test\",\"password\":\"$long_password\"}", SignupOptions { allow_signup: true })?.starts_with("HTTP/1.1 400 Bad Request")
             let saved = load_state(dir)?
             assert saved.users.len() == 1 && saved.invitations[0].accepted_at == 0
         })?
@@ -3264,7 +3290,7 @@ test "duplicate or revoked legacy keys sharing a secret fail closed" {
 }
 
 test "demoting or disabling an admin invalidates pending invitations permanently" {
-    provide { std.sys.Host, FileStorage } {
+    provide { std.sys.Host, FileStorage, crypto.awslc.Sys, crypto.awslc.Live } {
         std.test.with_temp_dir("mini_proxy_inviter_revocation", { dir =>
             let future = now_epoch_secs() + 3600
             let root = make_user(1, NewUser { email: "root@example.test", password: "root-password", role: "admin" }, "s1")

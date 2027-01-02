@@ -21,7 +21,7 @@ Closes #
 
 ## Verification
 
-Run inside `src/` on Blood 0.0.28 and paste or confirm results:
+Run inside `src/` on Blood 0.0.30 and paste or confirm results:
 
 - [ ] `TERM=dumb blood check` passes
 - [ ] `TERM=dumb blood --json lint` reports `count: 0` (`errors: 0`, `warnings: 0`, `advice: 0`)

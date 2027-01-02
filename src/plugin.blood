@@ -661,7 +661,8 @@ priv fn invalid_signature_license() -> LicenseVerification {
 
 /// Verifies a signed `bflic1.<base64url_payload>.<base64url_ed25519_sig>` license envelope
 /// using a caller-supplied 32-byte Ed25519 public key and Unix timestamp in seconds.
-pub fn verify_license_envelope(public_key: [u8; 32], raw_token: str, now_epoch: u64) -> LicenseVerification {
+pub fn verify_license_envelope(public_key: [u8; 32], raw_token: str, now_epoch: u64) -> LicenseVerification
+    needs { crypto.Crypto } {
     let .Some((prefix, payload_b64, sig_b64)) = split_license_parts(raw_token) else {
         return malformed_license()
     }
@@ -669,10 +670,10 @@ pub fn verify_license_envelope(public_key: [u8; 32], raw_token: str, now_epoch: 
     let sig_bytes = std.enc.base64_decode_vec(sig_b64, .UrlNoPad) catch {
         std.Malformed { .. } => return malformed_license()
     }
-    if sig_bytes.len() != 64 { return invalid_signature_license() }
+    let sig = crypto.ed25519.Signature.from_bytes(sig_bytes) ?? return invalid_signature_license()
     let signing_input = "bflic1.$payload_b64"
-    let check = std.crypto.ed25519_verify_bytes(public_key, signing_input, sig_bytes)
-    if !(check is .Valid) { return invalid_signature_license() }
+    let pk = crypto.ed25519.PublicKey.new(public_key)
+    if !pk.verify(signing_input, sig) { return invalid_signature_license() }
     let payload_bytes = std.enc.base64_decode_vec(payload_b64, .UrlNoPad) catch {
         std.Malformed { .. } => return malformed_license()
     }
@@ -1153,55 +1154,57 @@ test "custom routes reject cookie mutations without same-origin evidence" {
 }
 
 test "signed ed25519 license envelope verifies active, grace, expired, and tampered tokens" {
-    let seed = sample_seed()
-    let pub_key = std.crypto.ed25519_public(seed)
-    let wrong_pub_key = std.crypto.ed25519_public(alt_seed())
-    let claims = LicenseClaims {
-        version: 1,
-        license_id: "lic_test_001",
-        customer: "Acme Corp",
-        tier: "enterprise",
-        issued_at: 1000,
-        expires_at: 2000,
-        grace_secs: 500,
-        max_nodes: 8,
-        features: ["sso.oidc", "guardrails"],
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let seed = sample_seed()
+        let pub_key = std.crypto.ed25519_public(seed)
+        let wrong_pub_key = std.crypto.ed25519_public(alt_seed())
+        let claims = LicenseClaims {
+            version: 1,
+            license_id: "lic_test_001",
+            customer: "Acme Corp",
+            tier: "enterprise",
+            issued_at: 1000,
+            expires_at: 2000,
+            grace_secs: 500,
+            max_nodes: 8,
+            features: ["sso.oidc", "guardrails"],
+        }
+        let token = sign_test_license(seed, claims)
+
+        let active = verify_license_envelope(pub_key, "  $token\n", 1500)
+        assert active.status == .Active
+        let active_ent = entitlements_from_verification(active)
+        assert active_ent.tier == "enterprise"
+        assert !active_ent.grace_period
+        assert has_entitlement(active_ent, "sso.oidc")
+        assert has_entitlement(active_ent, "guardrails")
+        assert !has_entitlement(active_ent, "scim")
+
+        let grace = verify_license_envelope(pub_key, token, 2250)
+        assert grace.status == .GracePeriod
+        let grace_ent = entitlements_from_verification(grace)
+        assert grace_ent.grace_period
+        assert has_entitlement(grace_ent, "sso.oidc")
+
+        let expired = verify_license_envelope(pub_key, token, 2501)
+        assert expired.status == .Expired
+        let expired_ent = entitlements_from_verification(expired)
+        assert expired_ent.tier == "oss"
+        assert !has_entitlement(expired_ent, "sso.oidc")
+
+        let future = verify_license_envelope(pub_key, token, 999)
+        assert future.status == .NotYetValid
+        assert !has_entitlement(entitlements_from_verification(future), "sso.oidc")
+
+        let wrong_key = verify_license_envelope(wrong_pub_key, token, 1500)
+        assert wrong_key.status == .InvalidSignature
+        assert wrong_key.claims.is_none()
+
+        let tampered = "${token}A"
+        assert verify_license_envelope(pub_key, tampered, 1500).status != .Active
+        assert verify_license_envelope(pub_key, "bflic2.abc.def", 1500).status == .Malformed
+        assert verify_license_envelope(pub_key, "not-a-license", 1500).status == .Malformed
     }
-    let token = sign_test_license(seed, claims)
-
-    let active = verify_license_envelope(pub_key, "  $token\n", 1500)
-    assert active.status == .Active
-    let active_ent = entitlements_from_verification(active)
-    assert active_ent.tier == "enterprise"
-    assert !active_ent.grace_period
-    assert has_entitlement(active_ent, "sso.oidc")
-    assert has_entitlement(active_ent, "guardrails")
-    assert !has_entitlement(active_ent, "scim")
-
-    let grace = verify_license_envelope(pub_key, token, 2250)
-    assert grace.status == .GracePeriod
-    let grace_ent = entitlements_from_verification(grace)
-    assert grace_ent.grace_period
-    assert has_entitlement(grace_ent, "sso.oidc")
-
-    let expired = verify_license_envelope(pub_key, token, 2501)
-    assert expired.status == .Expired
-    let expired_ent = entitlements_from_verification(expired)
-    assert expired_ent.tier == "oss"
-    assert !has_entitlement(expired_ent, "sso.oidc")
-
-    let future = verify_license_envelope(pub_key, token, 999)
-    assert future.status == .NotYetValid
-    assert !has_entitlement(entitlements_from_verification(future), "sso.oidc")
-
-    let wrong_key = verify_license_envelope(wrong_pub_key, token, 1500)
-    assert wrong_key.status == .InvalidSignature
-    assert wrong_key.claims.is_none()
-
-    let tampered = "${token}A"
-    assert verify_license_envelope(pub_key, tampered, 1500).status != .Active
-    assert verify_license_envelope(pub_key, "bflic2.abc.def", 1500).status == .Malformed
-    assert verify_license_envelope(pub_key, "not-a-license", 1500).status == .Malformed
 }
 
 test "default PluginHost.Noop layer is pure and passes through" {
@@ -1267,53 +1270,55 @@ pub fn main() -> u8 {
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     ]
-    let verified = mini_proxy.verify_license_envelope(key, "", 0)
-    let ent = mini_proxy.entitlements_from_verification(verified)
-    let _ = mini_proxy.has_entitlement(ent, "")
-    let _ = mini_proxy.oss_entitlements()
-    let empty = mini_proxy.empty_plugin_pipeline()
-    let _ = mini_proxy.pipeline_is_empty(empty)
-    let pipeline = mini_proxy.plugin_pipeline_with_entitlements(move ent)
-    let _ = mini_proxy.register_plugin(mut pipeline, mini_proxy.Plugin { name: "noop" })
-    let _ = mini_proxy.run_custom_routes(pipeline, mini_proxy.CustomRouteRequest {
-        method: "GET",
-        path: "/api/enterprise/license",
-        header_block: "",
-        body: "",
-    })
-    let _ = mini_proxy.run_before_auth(pipeline, mini_proxy.HookRequest {
-        method: "POST",
-        path: "/v1/chat/completions",
-        header_block: "",
-        body: "{}",
-        model: "",
-    })
-    let _ = mini_proxy.run_before_route(pipeline, mini_proxy.RouteContext {
-        method: "POST",
-        path: "/v1/chat/completions",
-        requested_model: "",
-        upstream: "",
-        upstream_model: "",
-    })
-    let fwd = mini_proxy.run_before_forward(pipeline, mini_proxy.ForwardContext {
-        path: "/v1/chat/completions",
-        upstream: "",
-        model: "",
-        body: "",
-    })
-    let _ = mini_proxy.run_after_response(pipeline, mini_proxy.ResponseContext {
-        path: "/v1/chat/completions",
-        upstream: "",
-        model: "",
-        status_code: 200,
-        streaming: true,
-    }, fwd.executed)
-    let _ = mini_proxy.run_on_audit(pipeline, mini_proxy.AuditContext {
-        id: 0,
-        actor: "",
-        action: "",
-        target: "",
-        detail: "",
-    })
-    0
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let verified = mini_proxy.verify_license_envelope(key, "", 0)
+        let ent = mini_proxy.entitlements_from_verification(verified)
+        let _ = mini_proxy.has_entitlement(ent, "")
+        let _ = mini_proxy.oss_entitlements()
+        let empty = mini_proxy.empty_plugin_pipeline()
+        let _ = mini_proxy.pipeline_is_empty(empty)
+        let pipeline = mini_proxy.plugin_pipeline_with_entitlements(move ent)
+        let _ = mini_proxy.register_plugin(mut pipeline, mini_proxy.Plugin { name: "noop" })
+        let _ = mini_proxy.run_custom_routes(pipeline, mini_proxy.CustomRouteRequest {
+            method: "GET",
+            path: "/api/enterprise/license",
+            header_block: "",
+            body: "",
+        })
+        let _ = mini_proxy.run_before_auth(pipeline, mini_proxy.HookRequest {
+            method: "POST",
+            path: "/v1/chat/completions",
+            header_block: "",
+            body: "{}",
+            model: "",
+        })
+        let _ = mini_proxy.run_before_route(pipeline, mini_proxy.RouteContext {
+            method: "POST",
+            path: "/v1/chat/completions",
+            requested_model: "",
+            upstream: "",
+            upstream_model: "",
+        })
+        let fwd = mini_proxy.run_before_forward(pipeline, mini_proxy.ForwardContext {
+            path: "/v1/chat/completions",
+            upstream: "",
+            model: "",
+            body: "",
+        })
+        let _ = mini_proxy.run_after_response(pipeline, mini_proxy.ResponseContext {
+            path: "/v1/chat/completions",
+            upstream: "",
+            model: "",
+            status_code: 200,
+            streaming: true,
+        }, fwd.executed)
+        let _ = mini_proxy.run_on_audit(pipeline, mini_proxy.AuditContext {
+            id: 0,
+            actor: "",
+            action: "",
+            target: "",
+            detail: "",
+        })
+        0
+    }
 }
